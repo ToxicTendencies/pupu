@@ -1,4 +1,6 @@
 import { createRoomState, handleRoomCommand, RoomRuleViolation } from './room-engine.mjs';
+import { createInviteToken, createPasswordVerifier, evaluateAdmission, hashInviteToken } from './admission.mjs';
+import crypto from 'node:crypto';
 
 const RECONNECT_TIMEOUT_MS = 35_000;
 const ROOM_GRACE_PERIOD_MS = 10 * 60 * 1000;
@@ -17,27 +19,92 @@ export class RoomRegistry {
   has(roomId) { return this.#rooms.has(roomId); }
   roomCount() { return this.#rooms.size; }
 
-  create({ roomId, owner, connection }) {
+  create({ roomId, owner, connection, settings, password = null, permissions = null }) {
     if (this.#rooms.has(roomId)) throw new RoomRuleViolation('ROOM_EXISTS', 'Room already exists');
     const atMs = this.now();
     const normalizedOwner = { ...owner, joinedAtMs: atMs, presence: 'CONNECTED' };
-    const state = createRoomState({ roomId, owner: normalizedOwner, atMs });
-    this.#rooms.set(roomId, { state, connections: new Map([[normalizedOwner.id, connection]]) });
+    const state = createRoomState({ roomId, owner: normalizedOwner, atMs, settings, permissions: permissions ?? undefined });
+    const passwordVerifier = state.settings.passwordRequired ? createPasswordVerifier(password) : null;
+    this.#rooms.set(roomId, {
+      state,
+      connections: new Map([[normalizedOwner.id, connection]]),
+      admission: { passwordVerifier, inviteTokenHashes: new Set(), pending: new Map() },
+    });
     this.#bindConnection(connection, roomId, normalizedOwner.id);
     return state;
   }
 
-  join({ roomId, participantId, nickname, connection }) {
+  join({ roomId, participantId, nickname, password = null, inviteToken = null, connection }) {
     const room = this.#requireRoom(roomId);
+    if (Object.values(room.state.participants).some((p) => p.installationId === connection.installationId)) {
+      throw new RoomRuleViolation('INSTALLATION_ALREADY_JOINED', 'Installation already has a participant in this room');
+    }
+    for (const pending of room.admission.pending.values()) {
+      if (pending.installationId === connection.installationId) {
+        throw new RoomRuleViolation('ADMISSION_ALREADY_PENDING', 'Join request is already pending');
+      }
+    }
+    const candidate = {
+      requestId: crypto.randomUUID(),
+      participantId,
+      installationId: connection.installationId,
+      sessionId: connection.sessionId,
+      nickname,
+      requestedAtMs: this.now(),
+      connection,
+    };
+    const disposition = evaluateAdmission({ state: room.state, admission: room.admission, candidate, password, inviteToken });
+    if (disposition === 'PENDING') {
+      room.admission.pending.set(candidate.requestId, candidate);
+      return { status: 'PENDING', request: publicAdmissionRequest(candidate), state: room.state };
+    }
+    return { status: 'JOINED', ...this.#commitJoin(roomId, room, candidate) };
+  }
+
+  decideAdmission({ roomId, requestId, approve, connection }) {
+    const room = this.#requireRoom(roomId);
+    this.#requireAdminConnection(room, connection);
+    const request = room.admission.pending.get(requestId);
+    if (!request) throw new RoomRuleViolation('ADMISSION_NOT_FOUND', 'Join request not found');
+    room.admission.pending.delete(requestId);
+    if (!approve) {
+      return { status: 'REJECTED', request: publicAdmissionRequest(request), applicantConnection: request.connection, state: room.state };
+    }
+    if (!request.connection?.authenticated) {
+      throw new RoomRuleViolation('APPLICANT_DISCONNECTED', 'Applicant is no longer connected');
+    }
+    const result = this.#commitJoin(roomId, room, request);
+    return { status: 'APPROVED', request: publicAdmissionRequest(request), applicantConnection: request.connection, ...result };
+  }
+
+  pendingAdmissions({ roomId, connection }) {
+    const room = this.#requireRoom(roomId);
+    this.#requireAdminConnection(room, connection);
+    return [...room.admission.pending.values()].map(publicAdmissionRequest);
+  }
+
+  createInvite({ roomId, connection }) {
+    const room = this.#requireRoom(roomId);
+    this.#requireAdminConnection(room, connection);
+    const token = createInviteToken();
+    room.admission.inviteTokenHashes.add(hashInviteToken(token));
+    return token;
+  }
+
+  setPassword({ roomId, password, connection }) {
+    const room = this.#requireRoom(roomId);
+    const participantId = connection.rooms?.get(roomId);
+    if (!participantId || !room.state.participants[participantId]) {
+      throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not a participant of this room');
+    }
+    const required = typeof password === 'string' && password.length > 0;
+    const nextVerifier = required ? createPasswordVerifier(password) : null;
     const result = handleRoomCommand(room.state, {
-      type: 'join', participantId, installationId: connection.installationId, sessionId: connection.sessionId,
-      nickname, atMs: this.now(),
+      type: 'set_password_required', actorInstallationId: connection.installationId, required,
     });
     room.state = result.state;
-    room.connections.set(participantId, connection);
-    this.#bindConnection(connection, roomId, participantId);
-    this.#clearDestroyTimer(roomId);
-    this.#notify(roomId, result.events, room.state);
+    room.admission.passwordVerifier = nextVerifier;
+    this.#afterMutation(roomId, result);
     return result;
   }
 
@@ -97,6 +164,11 @@ export class RoomRegistry {
   }
 
   connectionClosed(connection) {
+    for (const room of this.#rooms.values()) {
+      for (const [requestId, request] of room.admission.pending.entries()) {
+        if (request.connection === connection) room.admission.pending.delete(requestId);
+      }
+    }
     const memberships = [...(connection.rooms?.entries() ?? [])];
     connection.rooms?.clear();
     for (const [roomId, participantId] of memberships) {
@@ -116,6 +188,28 @@ export class RoomRegistry {
   snapshotFor(roomId) { return structuredClone(this.#requireRoom(roomId).state); }
   connectionsFor(roomId) { return [...this.#requireRoom(roomId).connections.values()]; }
   connectionForParticipant(roomId, participantId) { return this.#requireRoom(roomId).connections.get(participantId) ?? null; }
+  adminConnectionsFor(roomId) {
+    const room = this.#requireRoom(roomId);
+    return [...room.connections.entries()]
+      .filter(([participantId]) => {
+        const p = room.state.participants[participantId];
+        return p && (p.installationId === room.state.primaryOwnerInstallationId || p.installationId === room.state.temporaryOwnerInstallationId);
+      })
+      .map(([, connection]) => connection);
+  }
+
+  #commitJoin(roomId, room, candidate) {
+    const result = handleRoomCommand(room.state, {
+      type: 'join', participantId: candidate.participantId, installationId: candidate.installationId,
+      sessionId: candidate.sessionId, nickname: candidate.nickname, atMs: this.now(),
+    });
+    room.state = result.state;
+    room.connections.set(candidate.participantId, candidate.connection);
+    this.#bindConnection(candidate.connection, roomId, candidate.participantId);
+    this.#clearDestroyTimer(roomId);
+    this.#notify(roomId, result.events, room.state);
+    return result;
+  }
 
   #afterMutation(roomId, result) {
     this.#notify(roomId, result.events, result.state);
@@ -138,6 +232,16 @@ export class RoomRegistry {
 
   #requireBoundParticipant(connection, roomId, participantId) {
     if (connection.rooms?.get(roomId) !== participantId) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not bound to participant');
+  }
+
+  #requireAdminConnection(room, connection) {
+    const participantId = connection.rooms?.get(room.state.id);
+    const participant = participantId ? room.state.participants[participantId] : null;
+    if (!participant) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
+    const installationId = participant.installationId;
+    if (installationId !== room.state.primaryOwnerInstallationId && installationId !== room.state.temporaryOwnerInstallationId) {
+      throw new RoomRuleViolation('ADMIN_REQUIRED', 'Administrative permission required');
+    }
   }
 
   #scheduleReconnectExpiry(roomId, participantId) {
@@ -198,6 +302,16 @@ export class RoomRegistry {
   }
 }
 
+function publicAdmissionRequest(request) {
+  return {
+    requestId: request.requestId,
+    participantId: request.participantId,
+    installationId: request.installationId,
+    nickname: request.nickname,
+    requestedAtMs: request.requestedAtMs,
+  };
+}
+
 function normalizeClientCommand(command, actorInstallationId, atMs) {
   if (!command || typeof command !== 'object' || typeof command.type !== 'string') {
     throw new RoomRuleViolation('BAD_COMMAND', 'Invalid room command');
@@ -207,6 +321,10 @@ function normalizeClientCommand(command, actorInstallationId, atMs) {
     case 'ban': return { type: 'ban', actorInstallationId, targetParticipantId: requireString(command.targetParticipantId), atMs };
     case 'unban': return { type: 'unban', actorInstallationId, targetInstallationId: requireString(command.targetInstallationId) };
     case 'transfer_ownership': return { type: 'transfer_ownership', actorInstallationId, targetParticipantId: requireString(command.targetParticipantId) };
+    case 'set_room_name': return { type: 'set_room_name', actorInstallationId, name: requireString(command.name, 120) };
+    case 'set_visibility': return { type: 'set_visibility', actorInstallationId, visibility: requireString(command.visibility) };
+    case 'set_access_mode': return { type: 'set_access_mode', actorInstallationId, accessMode: requireString(command.accessMode) };
+    case 'set_manual_approval': return { type: 'set_manual_approval', actorInstallationId, required: Boolean(command.required) };
     case 'set_default_permission': return { type: 'set_default_permission', actorInstallationId, permission: requireString(command.permission), allowed: Boolean(command.allowed) };
     case 'set_individual_permission': return {
       type: 'set_individual_permission', actorInstallationId, targetInstallationId: requireString(command.targetInstallationId),
@@ -216,7 +334,7 @@ function normalizeClientCommand(command, actorInstallationId, atMs) {
   }
 }
 
-function requireString(value) {
-  if (typeof value !== 'string' || value.length < 1 || value.length > 128) throw new RoomRuleViolation('BAD_COMMAND', 'Invalid command field');
+function requireString(value, max = 128) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > max) throw new RoomRuleViolation('BAD_COMMAND', 'Invalid command field');
   return value;
 }

@@ -1,94 +1,129 @@
-# Архитектура — baseline этапа 0
+# Архитектура проекта
 
-## 1. Границы
+## 1. Границы модулей
 
-### `core` — общее клиентское ядро
+### `core`
 
-Kotlin без UI. Его используют Windows- и Android-клиенты. Здесь находятся правила продукта и переносимый JVM/Android networking foundation: криптографическая идентичность установки/сессии, комната, роли, права, состояния, источники как модели, reconnect, версия протокола, WebSocket-клиент и LAN discovery.
+Общее Kotlin-ядро без UI. Оно содержит installation/session identity, правила комнаты, роли, права, lifecycle, storage, protocol model, internet WebSocket client и автономный защищённый LAN transport.
 
-Ключевое правило: UI не имеет права самостоятельно решать, кто владелец, кому можно банить, когда уничтожить комнату и т. п. UI только вызывает ядро и отображает состояние.
+UI не решает самостоятельно, кто владелец, кому разрешено действие или когда уничтожать комнату. Он отображает authoritative state и вызывает controller/core.
 
-### Платформенные клиенты — позже
+### `client-common`
 
-Android и Windows подключают к `core` реализации:
+Platform-neutral прикладной слой Stage 1:
 
-- постоянного локального хранилища;
-- WebSocket/LAN transport;
-- проигрывателя;
-- захвата экрана/приложения/области;
-- файлового выбора;
-- фонового режима;
-- системных разрешений.
+- `RoomClientController`;
+- переключение internet/LAN transport;
+- reconnect/migration wiring;
+- guest profile;
+- шаблон «Новые комнаты»;
+- UI state и status messages.
 
-Это позволяет учитывать ограничения ОС без разветвления продуктовой логики.
+Windows и Android должны использовать этот слой, чтобы продуктовые правила не расходились.
+
+### `desktop`
+
+Windows/JVM Stage-1 shell. Сейчас это функциональный Swing UI для проверки комнат. Финальная визуальная система и медиаплеер появятся позже; installer/self-contained portable будут отдельным packaging шагом.
+
+### `android-app`
+
+Android Stage-1 shell поверх тех же `core` + `client-common`. Android-specific обязанности: runtime permissions, `WifiManager.MulticastLock`, позже foreground/background service, capture/media APIs и PiP/overlay.
 
 ### `backend`
 
-Node.js runtime, потому что первая интернет-версия обязана запускаться на Layero Free. Backend не передаёт YouTube/VK-видео; он координирует комнату, события, права и синхронизацию.
+Node.js, потому что первая интернет-версия разворачивается на Layero Free. Backend authoritative для интернет-комнаты, но не является архитектурной зависимостью продуктовой модели: endpoint конфигурируемый, protocol versioned, LAN работает без него.
 
-Backend не считается архитектурным владельцем продукта: endpoint конфигурируемый, protocol versioned, поэтому его можно перенести на VPS/другого провайдера.
+Backend не проксирует основной видеопоток YouTube/VK.
 
-## 2. Состояние комнаты
+## 2. Identity
+
+Installation identity — локальная P-256 keypair. `installationId` детерминированно выводится из public key; private key остаётся на устройстве. Каждое соединение получает новый session ID.
+
+Это позволяет восстановить права после reconnect, не доверяя строке «я владелец».
+
+Portable Windows identity живёт в portable `data/`; AppData-версия — в стандартном app-data каталоге. Удаление identity означает новую гостевую установку.
+
+## 3. Room state
 
 `CREATING -> ACTIVE -> EMPTY_GRACE_PERIOD -> DESTROYED`.
 
-`EMPTY_GRACE_PERIOD` длится 10 минут. Краткая потеря соединения не считается выходом: участник сначала становится `RECONNECTING`; только истечение reconnect-таймаута превращает его в фактический уход.
+Grace period — 10 минут. Краткий разрыв сначала даёт presence `RECONNECTING`; только reconnect timeout превращает его в фактический уход.
 
-Основной владелец определяется по `installationId`, а не по конкретному сокету. Поэтому новый `sessionId` после восстановления сети не лишает пользователя комнаты.
+`RoomState` содержит room settings, permissions, participants, primary/temporary owner, bans, sources model и revision.
 
-## 3. Владелец и временный владелец
+## 4. Privacy/admission
 
-Временный владелец выбирается детерминированно из подключённых участников: раньше вошедший участник имеет приоритет, затем используется `installationId` как стабильный tie-breaker.
+Независимые измерения:
 
-Возврат исходной installation identity автоматически снимает временное владение.
+- `VISIBLE/HIDDEN`;
+- `OPEN/CLOSED`;
+- optional password;
+- optional manual approval.
 
-Постоянная передача владения разрешена только основному владельцу.
+`CLOSED` требует invite token. Password и invite проверяются до admission. Pending admission не получает membership/rights.
 
-## 4. Права
+Password plaintext не хранится в state. Internet backend хранит salted PBKDF2 verifier. LAN authoritative host получает verifier; при host migration служебный verifier/invite material передаётся следующему host только через уже защищённый LAN transport.
 
-Есть defaults комнаты и индивидуальные overrides. Индивидуальное правило всегда имеет приоритет. Административные операции дополнительно проверяются ядром/сервером; клиентское заявление «я владелец» не является доказательством.
+Скрытая LAN-комната не отображается в обычном LAN-каталоге, но internal discovery может использовать beacon для разрешения известного room code/link. Следовательно `HIDDEN` — скрытие из UI-каталога, не сетевой stealth-механизм.
 
-## 5. Сеть
+## 5. Owner и права
 
-Wire protocol использует versioned JSON envelope. Совместимость определяется по `major`; `minor` расширяет возможности обратно совместимо.
+Primary owner определяется по installation identity, не по socket. Temporary owner выбирается детерминированно из подключённых участников. Возврат primary owner автоматически возвращает полномочия.
 
-Состояния клиента:
+Permissions состоят из room defaults и individual overrides; override имеет приоритет. Critical commands проверяет authoritative engine.
+
+## 6. Internet transport
+
+Versioned JSON protocol, current `1.2`.
+
+Состояния UI:
 
 - `CONNECTING`;
-- `STARTING_BACKEND` — отдельное UX-состояние Layero cold start;
+- `STARTING_BACKEND`;
 - `CONNECTED`;
 - `RECONNECTING`;
 - `FAILED`.
 
-Первый WebSocket message — `hello` с installation/session identity и публичным ключом установки. Backend выдаёт одноразовый challenge, клиент подтверждает possession приватного ключа через `hello_proof`, после чего backend отвечает `hello_ack` и capability list. Критические права привязаны к проверенной identity, а не к строке, заявленной командой.
+`InternetRoomSession` переживает обрыв: создаёт новый session ID, повторно доказывает installation private key и выполняет `room_resume` прежнего participant ID. Stale callbacks старого socket отбрасываются generation token.
 
+Primary + fallback endpoints конфигурируются без изменения room model.
 
-### Автоматическое интернет-переподключение
+## 7. Layero
 
-`InternetRoomSession` является долгоживущей оболочкой над отдельными WebSocket-соединениями. Неожиданный разрыв переводит UI в `RECONNECTING`; следующая попытка создаёт новый `sessionId`, повторно доказывает ту же installation identity и отправляет `room_resume` для уже существующего participant ID. Старые socket callbacks отбрасываются по generation token, поэтому закрытие предыдущего транспорта не может откатить состояние уже восстановленного соединения.
+Backend слушает `PORT`, предоставляет `/health` и `/ws`. Cold start Layero отражается отдельным пользовательским состоянием «Запускаем сервер комнаты…». Технические термины пользователю не показываются.
 
-Retry ограничен по времени и использует primary/fallback endpoints. Сервер держит reconnecting membership дольше клиентского reconnect window, чтобы клиент не пытался восстановить уже истёкшую membership.
+## 8. LAN
 
-## 6. Layero
+Multicast discovery находит комнаты без ручного IP. После discovery подключается локальный authoritative TCP host.
 
-Backend слушает `PORT`, имеет `/health` и `/ws`, не требует базы для первого среза. Layero используется только как текущий способ запуска интернет-backend. Долгоживущий WebSocket держит runtime активным; после закрытия соединений runtime может снова уснуть.
+Secure handshake:
 
-## 7. LAN
+- mutual installation proof;
+- ephemeral P-256 ECDH;
+- HKDF-SHA256;
+- раздельные directional AES-256-GCM keys;
+- monotonic sequence numbers.
 
-Центральный backend для LAN-комнаты не требуется. Multicast discovery реализован общим Kotlin-кодом; beacon содержит `hostInstallationId`, к которому клиент привязывает последующий handshake.
+Actor critical command берётся из аутентифицированной peer identity.
 
-Сам room transport реализован как локальный authoritative TCP host. До допуска команд обе стороны взаимно подтверждают installation identity. Для каждого соединения создаются ephemeral P-256 ECDH-ключи, из которых через HKDF-SHA256 выводятся раздельные ключи направлений; дальнейшие кадры защищаются AES-256-GCM и sequence numbers. Это не зависит от интернет-backend.
+### LAN host migration
 
-Ограничение первой реализации: discovery в открытой LAN не имеет внешнего центра доверия. Подмена уже заявленной `hostInstallationId` ломается на криптографическом handshake, но злоумышленник в той же сети теоретически может объявить отдельную поддельную комнату с похожим названием и собственной identity. Для первой версии это решается UI-идентификацией комнаты/паролем; не следует выдавать discovery как глобально доверенный каталог.
+При потере transport-host оставшиеся клиенты используют последний authoritative snapshot и детерминированно выбирают нового transport-host. Новый host восстанавливает snapshot, переводит старые socket memberships в `RECONNECTING`, публикует себя и принимает `resume`.
 
-При потере transport-host клиенты используют последний authoritative room snapshot и одну детерминированную функцию выбора следующего host-кандидата. Identity исчезнувшего host исключается из выборов. Победитель поднимает новый `LanRoomHost`, публикует новую advertisement со своей identity, а остальные находят именно ожидаемого победителя и выполняют `resume`. Если кандидат не появляется за election timeout, все участники переходят к следующему кандидату тем же порядком.
+Admission connection после успешного join теперь передаётся `LanRoomSession` напрямую; второго скрытого connect/resume нет. Последний authoritative snapshot хранится клиентом и не может быть перезаписан старым snapshot во время handoff.
 
-При миграции все membership старого TCP-транспорта сначала переводятся в `RECONNECTING`; новый host немедленно восстанавливает собственную membership с новым session ID, остальные делают это после подключения. Унаследованные reconnecting-участники получают expiry timers, поэтому исчезнувшее устройство не остаётся в комнате навсегда.
+Полный network partition теоретически может породить временный split-brain; без центрального арбитра полностью исключить это в автономной LAN невозможно.
 
-Это обеспечивает автоматическое восстановление при обычном исчезновении одного host-устройства в единой LAN. Полный сетевой partition может временно породить независимые стороны комнаты; без центрального арбитра полностью исключить split-brain при физическом разделении LAN невозможно. После появления интернет-инфраструктуры такой случай можно дополнительно согласовывать, не делая её обязательной для LAN.
+### Android LAN
 
-На Android во время multicast discovery потребуется `WifiManager.MulticastLock`; это обязанность платформенного слоя.
+Платформенный слой удерживает `WifiManager.MulticastLock`. Для Android 17 / target SDK 37 прямой local-network access запрашивается runtime только при LAN-действии, а не на старте приложения.
 
-## 8. Защита от расхождения LAN и Internet
+## 9. Storage
 
-Правила комнаты на клиентском Kotlin-ядре и интернет-backend должны проходить одинаковые conformance-сценарии. Любое новое критическое правило сначала фиксируется тест-кейсом, затем реализуется в обеих средах. Это сознательный компромисс ради Layero: Layero runtime не предоставляет JVM, поэтому backend не может напрямую исполнять Kotlin-ядро.
+Файловые store предназначены для app-private Android directory, Windows AppData и portable `data/`.
+
+Profile/template и identity разделены логически. Room password не сохраняется в шаблоне новых комнат.
+
+## 10. Защита от расхождения Kotlin и Node
+
+Критические room rules проверяются общими machine-readable conformance fixtures. Новое правило должно сопровождаться тестом и реализацией в Kotlin room engine и Node authoritative engine.

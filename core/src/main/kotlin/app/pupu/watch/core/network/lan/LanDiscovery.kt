@@ -7,6 +7,8 @@ import app.pupu.watch.core.network.long
 import app.pupu.watch.core.network.optionalString
 import app.pupu.watch.core.network.string
 import app.pupu.watch.core.protocol.Protocol
+import app.pupu.watch.core.room.RoomVisibility
+import app.pupu.watch.core.room.RoomAccessMode
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -21,6 +23,8 @@ data class LanRoomAdvertisement(
     val hostInstallationId: InstallationId,
     val requiresPassword: Boolean,
     val requiresApproval: Boolean,
+    val visibility: RoomVisibility = RoomVisibility.VISIBLE,
+    val accessMode: RoomAccessMode = RoomAccessMode.OPEN,
 )
 
 data class DiscoveredLanRoom(
@@ -39,6 +43,8 @@ object LanDiscoveryCodec {
         "hostInstallationId" to value.hostInstallationId.value,
         "requiresPassword" to value.requiresPassword,
         "requiresApproval" to value.requiresApproval,
+        "visibility" to value.visibility.name,
+        "accessMode" to value.accessMode.name,
     )).toByteArray(Charsets.UTF_8)
 
     fun decode(bytes: ByteArray): LanRoomAdvertisement {
@@ -59,6 +65,8 @@ object LanDiscoveryCodec {
             hostInstallationId = InstallationId(value.string("hostInstallationId")),
             requiresPassword = value["requiresPassword"] as? Boolean ?: false,
             requiresApproval = value["requiresApproval"] as? Boolean ?: false,
+            visibility = value.optionalString("visibility")?.let(RoomVisibility::valueOf) ?: RoomVisibility.VISIBLE,
+            accessMode = value.optionalString("accessMode")?.let(RoomAccessMode::valueOf) ?: RoomAccessMode.OPEN,
         )
     }
 

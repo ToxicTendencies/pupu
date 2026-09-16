@@ -7,8 +7,11 @@ import app.pupu.watch.core.network.ConnectionState
 import app.pupu.watch.core.network.InternetRoomClient
 import app.pupu.watch.core.network.InternetRoomConnector
 import app.pupu.watch.core.network.InternetRoomEntry
+import app.pupu.watch.core.network.InternetRoomCreateOptions
 import app.pupu.watch.core.network.InternetRoomSession
 import app.pupu.watch.core.rights.Permission
+import app.pupu.watch.core.rights.PermissionPolicy
+import app.pupu.watch.core.room.RoomSettings
 
 fun main(args: Array<String>) {
     val endpoint = requireNotNull(args.firstOrNull()) { "WebSocket endpoint argument required" }
@@ -37,9 +40,14 @@ fun main(args: Array<String>) {
         identityService = identities,
         timeoutPerEndpointMs = 1_500,
     ).use { owner ->
-        val ownerSnapshot = owner.connect(InternetRoomEntry.CREATE)
+        val initialPermissions = PermissionPolicy().withDefault(Permission.SERVICE_VIDEO, true)
+        val ownerSnapshot = owner.connect(
+            InternetRoomEntry.CREATE,
+            createOptions = InternetRoomCreateOptions(RoomSettings(), null, initialPermissions),
+        )
         check(owner.connectionState == ConnectionState.CONNECTED)
         check(ownerSnapshot.primaryOwnerInstallationId == ownerIdentity.installationId)
+        check(ownerSnapshot.permissions.defaults.getValue(Permission.SERVICE_VIDEO))
 
         InternetRoomClient(endpoint, guestIdentity, identities.createSessionId()).use { guest ->
             guest.connectAndAuthenticate()

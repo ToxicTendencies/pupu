@@ -12,6 +12,8 @@ import app.pupu.watch.core.room.Participant
 import app.pupu.watch.core.room.RoomCommand
 import app.pupu.watch.core.room.RoomEngine
 import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.RoomVisibility
+import app.pupu.watch.core.room.RoomAccessMode
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -53,6 +55,10 @@ private fun decodeCommand(value: Map<String, Any?>): RoomCommand = when (value.s
     "ban" -> RoomCommand.Ban(InstallationId(value.string("actorInstallationId")), ParticipantId(value.string("targetParticipantId")), value.long("atMs"))
     "unban" -> RoomCommand.Unban(InstallationId(value.string("actorInstallationId")), InstallationId(value.string("targetInstallationId")))
     "transfer_ownership" -> RoomCommand.TransferOwnership(InstallationId(value.string("actorInstallationId")), ParticipantId(value.string("targetParticipantId")))
+    "set_room_name" -> RoomCommand.SetRoomName(InstallationId(value.string("actorInstallationId")), value.string("name"))
+    "set_visibility" -> RoomCommand.SetVisibility(InstallationId(value.string("actorInstallationId")), RoomVisibility.valueOf(value.string("visibility")))
+    "set_access_mode" -> RoomCommand.SetAccessMode(InstallationId(value.string("actorInstallationId")), RoomAccessMode.valueOf(value.string("accessMode")))
+    "set_manual_approval" -> RoomCommand.SetManualApproval(InstallationId(value.string("actorInstallationId")), value.boolean("required"))
     "set_default_permission" -> RoomCommand.SetDefaultPermission(InstallationId(value.string("actorInstallationId")), Permission.valueOf(value.string("permission")), value.boolean("allowed"))
     "tick" -> RoomCommand.Tick(value.long("atMs"))
     else -> error("Unsupported conformance command ${value["type"]}")
@@ -74,6 +80,12 @@ private fun assertExpected(state: RoomState, expected: Map<String, Any?>, index:
     (expected["presence"] as? Map<*, *>)?.forEach { (id, presence) ->
         val actual = state.participants[ParticipantId(id as String)]?.presence?.name
         if (actual != presence) fail("presence[$id]", actual, presence)
+    }
+    (expected["settings"] as? Map<*, *>)?.let { settings ->
+        settings["name"]?.let { if (state.settings.name != it) fail("settings.name", state.settings.name, it) }
+        settings["visibility"]?.let { if (state.settings.visibility.name != it) fail("settings.visibility", state.settings.visibility.name, it) }
+        settings["accessMode"]?.let { if (state.settings.accessMode.name != it) fail("settings.accessMode", state.settings.accessMode.name, it) }
+        settings["manualApproval"]?.let { if (state.settings.manualApproval != it) fail("settings.manualApproval", state.settings.manualApproval, it) }
     }
     (expected["defaultPermission"] as? Map<*, *>)?.forEach { (permission, allowed) ->
         val actual = state.permissions.defaults.getValue(Permission.valueOf(permission as String))

@@ -1,44 +1,68 @@
 # Pupu Watch
 
-Приложение совместного просмотра для Windows и Android. Главный продуктовый контракт проекта — пользовательский `Master-spec v2.1`; реализация идёт по его этапам, начиная с фундамента, а не с декоративного UI.
+Приложение совместного просмотра для Windows и Android. Главный продуктовый контракт — `docs/MASTER-SPEC-v2.1.md`. Разработка идёт последовательно по этапам master-spec.
 
-## Текущий срез
+## Модули
 
-- `core/` — общее Kotlin-ядро: криптографическая installation identity, session identity, комнаты, роли, права, хранение, WebSocket/LAN transport, автоматический internet resume и LAN host migration.
-- `backend/` — Node.js backend для Layero: `/health`, WebSocket, криптографический handshake, heartbeat, authoritative room engine и репликация состояния комнаты.
-- `protocol/` — версия и описание независимого сетевого контракта.
-- `docs/` — архитектура, продуктовые решения и фактический статус.
+- `core/` — общее Kotlin-ядро: identity, room model/rules, права, storage, WebSocket, защищённый LAN transport, reconnect и LAN host migration.
+- `client-common/` — общий controller и локальные пользовательские настройки для Windows/Android UI.
+- `desktop/` — Windows/JVM Stage-1 development shell.
+- `android-app/` — Android Stage-1 shell, использующий тот же controller.
+- `backend/` — Layero-совместимый Node.js backend `/health` + `/ws`, authoritative room engine, privacy/admission и replication.
+- `protocol/` — versioned wire contract.
+- `conformance/` — общие сценарии правил Kotlin/Node.
+- `docs/` — master-spec, изменения, журнал разработки, архитектура и фактический статус.
 
-Backend не передаёт видеопоток YouTube/VK. Он отвечает за состояние комнаты, права и синхронизацию. Видео сервисов клиенты будут получать непосредственно от видеосервисов, как определено master-spec.
+Backend не передаёт основной видеопоток YouTube/VK. Он координирует интернет-комнату; сервисное видео позже будет получаться клиентами напрямую от видеосервиса.
 
-## Проверка
+## Текущий этап
 
-Полная локальная проверка текущего среза:
+Stage 0 завершён. Stage 1 (комнаты) в работе.
+
+Уже реализованы privacy, password, closed-room invites, manual approval, права, kick/ban/unban, owner/temp owner, transfer ownership, guest profile, room template, Windows shell и Android source shell.
+
+Точный список готового/непроверенного: `docs/STATUS.md`.
+
+## Полная JVM/backend проверка
 
 ```bash
 ./scripts/verify-all.sh
 ```
 
-Она запускает:
+Она запускает core/conformance, LAN transport, LAN admission, client controller, profile/template, user-level admission, LAN host migration, Node backend tests и настоящий Kotlin ↔ Node WebSocket integration/reconnect scenario.
 
-1. проверку Kotlin-ядра;
-2. общий Kotlin/Node conformance-сценарий правил комнаты;
-3. защищённый LAN client ↔ local host integration test;
-4. трёхсторонний тест автоматической LAN host migration;
-5. Node-тесты backend;
-6. настоящий интеграционный сценарий Kotlin-клиент ↔ WebSocket backend, включая fallback endpoint и автоматический resume после принудительного обрыва.
+## Windows development build
 
-`verify-core.sh` использует установленный `kotlinc`, поэтому не зависит от Gradle. Gradle-конфигурация остаётся основной конфигурацией проекта для IDE и будущих клиентских приложений.
+```bash
+./scripts/build-desktop-dev.sh
+```
 
-## Windows-дистрибуция
+Выход по умолчанию: `dist/pupu-watch-desktop-dev.jar`.
 
-Планируются две формы одного клиента:
+Запуск обычного режима:
 
-- обычная устанавливаемая версия — основной вариант;
-- portable-версия, запускаемая без установки.
+```bash
+java -jar dist/pupu-watch-desktop-dev.jar
+```
 
-Функционально они должны быть максимально одинаковыми. Различаться будут в основном хранение данных, обновление и системные интеграции Windows.
+Portable development mode:
+
+```bash
+java -jar dist/pupu-watch-desktop-dev.jar --portable
+```
+
+Portable mode хранит постоянные данные в `data/` рядом с рабочим каталогом. `data/` содержит installation private key и **не должна попадать в Git/публичные архивы**.
+
+Development JAR пока не является финальным self-contained portable package и требует JVM. Финальные installer + portable входят в обязательную Windows-дистрибуцию проекта.
+
+## Android
+
+`android-app/` настроен на target/compile SDK 37 и общий controller. Backend URL задаётся Gradle property `PUPU_BACKEND_URL`; emulator development default — `ws://10.0.2.2:8080/ws`.
+
+В среде текущего снимка Android SDK отсутствует, поэтому исходники Android ещё не считаются build/device-verified. См. `android-app/README.md` и `docs/STATUS.md`.
 
 ## История и архивирование
 
-Каждый передаваемый рабочий архив содержит master-spec, исходники, тесты и документацию. Пользовательские правки фиксируются в `docs/CHANGES.md` и явно маркируются как **«Изменение»**. Ход технической разработки ведётся отдельно в `docs/WORKLOG.md`.
+Каждый передаваемый ZIP содержит master-spec, исходники, тесты, документацию и `.git/`.
+
+Пользовательские правки фиксируются только в `docs/CHANGES.md` и явно маркируются **«Изменение»**. Технический ход работы ведётся отдельно в `docs/WORKLOG.md`.

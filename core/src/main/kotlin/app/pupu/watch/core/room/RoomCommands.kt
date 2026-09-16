@@ -26,6 +26,11 @@ sealed interface RoomCommand {
     data class Ban(val actor: InstallationId, val target: ParticipantId, val atMs: Long) : RoomCommand
     data class Unban(val actor: InstallationId, val targetInstallation: InstallationId) : RoomCommand
     data class TransferOwnership(val actor: InstallationId, val target: ParticipantId) : RoomCommand
+    data class SetRoomName(val actor: InstallationId, val name: String) : RoomCommand
+    data class SetVisibility(val actor: InstallationId, val visibility: RoomVisibility) : RoomCommand
+    data class SetAccessMode(val actor: InstallationId, val accessMode: RoomAccessMode) : RoomCommand
+    data class SetManualApproval(val actor: InstallationId, val required: Boolean) : RoomCommand
+    data class SetPasswordRequired(val actor: InstallationId, val required: Boolean) : RoomCommand
     data class SetDefaultPermission(
         val actor: InstallationId,
         val permission: Permission,

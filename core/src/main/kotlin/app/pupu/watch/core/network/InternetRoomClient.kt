@@ -9,6 +9,7 @@ import app.pupu.watch.core.network.ws.SimpleWebSocketClient
 import app.pupu.watch.core.network.ws.WebSocketListener
 import app.pupu.watch.core.protocol.Protocol
 import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.RoomSettings
 import java.net.URI
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -105,11 +106,46 @@ class InternetRoomClient(
         check(connectionState == ConnectionState.CONNECTED) { "Authentication did not reach CONNECTED state" }
     }
 
-    fun createRoom(roomId: RoomId, participantId: String, nickname: String): String =
-        sendEnvelope("room_create", mapOf("roomId" to roomId.value, "participantId" to participantId, "nickname" to nickname))
+    fun createRoom(
+        roomId: RoomId,
+        participantId: String,
+        nickname: String,
+        settings: RoomSettings = RoomSettings(),
+        password: String? = null,
+        permissions: app.pupu.watch.core.rights.PermissionPolicy = app.pupu.watch.core.rights.PermissionPolicy(),
+    ): String = sendEnvelope("room_create", buildMap {
+        put("roomId", roomId.value)
+        put("participantId", participantId)
+        put("nickname", nickname)
+        put("settings", encodeSettings(settings))
+        put("permissions", permissions.defaults.mapKeys { it.key.name })
+        if (password != null) put("password", password)
+    })
 
-    fun joinRoom(roomId: RoomId, participantId: String, nickname: String): String =
-        sendEnvelope("room_join", mapOf("roomId" to roomId.value, "participantId" to participantId, "nickname" to nickname))
+    fun joinRoom(
+        roomId: RoomId,
+        participantId: String,
+        nickname: String,
+        password: String? = null,
+        inviteToken: String? = null,
+    ): String = sendEnvelope("room_join", buildMap {
+        put("roomId", roomId.value)
+        put("participantId", participantId)
+        put("nickname", nickname)
+        if (password != null) put("password", password)
+        if (inviteToken != null) put("inviteToken", inviteToken)
+    })
+
+    fun decideAdmission(roomId: RoomId, requestId: String, approve: Boolean): String =
+        sendEnvelope("room_admission_decision", mapOf("roomId" to roomId.value, "requestId" to requestId, "approve" to approve))
+
+    fun requestPendingAdmissions(roomId: RoomId): String =
+        sendEnvelope("room_pending_requests", mapOf("roomId" to roomId.value))
+
+    fun createInvite(roomId: RoomId): String = sendEnvelope("room_invite_create", mapOf("roomId" to roomId.value))
+
+    fun setRoomPassword(roomId: RoomId, password: String?): String =
+        sendEnvelope("room_password_set", mapOf("roomId" to roomId.value, "password" to password))
 
     fun resumeRoom(roomId: RoomId, participantId: String): String =
         sendEnvelope("room_resume", mapOf("roomId" to roomId.value, "participantId" to participantId))
@@ -200,6 +236,14 @@ class InternetRoomClient(
         inbox.offer(message)
         listener.onMessage(message)
     }
+
+    private fun encodeSettings(settings: RoomSettings): Map<String, Any?> = linkedMapOf(
+        "name" to settings.name,
+        "visibility" to settings.visibility.name,
+        "accessMode" to settings.accessMode.name,
+        "passwordRequired" to settings.passwordRequired,
+        "manualApproval" to settings.manualApproval,
+    )
 
     private fun sendEnvelope(type: String, payload: Map<String, Any?>): String {
         if (::webSocket.isInitialized.not() && type != "hello") throw IllegalStateException("WebSocket is not initialized")

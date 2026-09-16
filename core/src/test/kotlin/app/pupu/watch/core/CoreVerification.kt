@@ -6,6 +6,7 @@ import app.pupu.watch.core.network.ConnectionState
 import app.pupu.watch.core.network.lan.LanDiscoveryCodec
 import app.pupu.watch.core.network.lan.LanRoomAdvertisement
 import app.pupu.watch.core.network.ConnectionSupervisor
+import app.pupu.watch.core.invite.RoomLocator
 import app.pupu.watch.core.protocol.ProtocolVersion
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.storage.FileIdentityStore
@@ -115,6 +116,34 @@ fun main() {
     check(reconnectGroup.lifecycle == RoomLifecycle.ACTIVE) { "A reconnecting participant still counts as present" }
     reconnectGroup = engine.handle(reconnectGroup, RoomCommand.Reconnect(ParticipantId("rg2"), SessionId("rg-s2-new"), 40_001))
     check(reconnectGroup.temporaryOwnerInstallationId == InstallationId("rg-u2")) { "Returning participant must regain temporary ownership when primary is absent" }
+
+
+    val protectedSettings = RoomSettings(
+        name = "Protected",
+        visibility = RoomVisibility.HIDDEN,
+        accessMode = RoomAccessMode.CLOSED,
+        passwordRequired = true,
+        manualApproval = true,
+    )
+    var protectedRoom = engine.create(RoomId("protected"), participant("protected-owner", "protected-install", 0), 0, protectedSettings)
+    val verifier = RoomPassword.create("password")
+    val invite = RoomInvite.createToken()
+    val candidate = AdmissionCandidate(
+        "request-1", ParticipantId("protected-guest"), InstallationId("protected-guest-install"),
+        SessionId("protected-session"), "Guest", 1,
+    )
+    check(RoomAdmission.evaluate(protectedRoom, RoomAdmissionSecrets(verifier), candidate, "password", null) ==
+        AdmissionDecision.Reject(AdmissionRejectionReason.CLOSED_ROOM))
+    val pendingDecision = RoomAdmission.evaluate(
+        protectedRoom, RoomAdmissionSecrets(verifier, setOf(RoomInvite.hashToken(invite))), candidate, "password", invite
+    )
+    check(pendingDecision is AdmissionDecision.Pending)
+    protectedRoom = engine.handle(protectedRoom, RoomCommand.SetRoomName(InstallationId("protected-install"), "Renamed"))
+    check(protectedRoom.settings.name == "Renamed")
+
+    val generatedRoomId = RoomLocator.newRoomId()
+    val parsedLocator = RoomLocator.parse(RoomLocator.link(generatedRoomId, "invite-token"))
+    check(parsedLocator.roomId == generatedRoomId && parsedLocator.inviteToken == "invite-token")
 
     val identityService = IdentityService()
     val localIdentity = identityService.createInstallation(GuestProfile("Tester", "avatar.png", "description"))

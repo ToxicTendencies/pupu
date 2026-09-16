@@ -10,6 +10,9 @@ import app.pupu.watch.core.rights.PermissionPolicy
 import app.pupu.watch.core.room.Participant
 import app.pupu.watch.core.room.Presence
 import app.pupu.watch.core.room.RoomLifecycle
+import app.pupu.watch.core.room.RoomSettings
+import app.pupu.watch.core.room.RoomVisibility
+import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.source.ContentSource
 import app.pupu.watch.core.source.SourceState
@@ -32,6 +35,13 @@ object RoomWireCodec {
             )
         },
         "bannedInstallations" to value.bannedInstallations.map { it.value }.sorted(),
+        "settings" to linkedMapOf(
+            "name" to value.settings.name,
+            "visibility" to value.settings.visibility.name,
+            "accessMode" to value.settings.accessMode.name,
+            "passwordRequired" to value.settings.passwordRequired,
+            "manualApproval" to value.settings.manualApproval,
+        ),
         "permissions" to linkedMapOf(
             "defaults" to value.permissions.defaults.mapKeys { it.key.name },
             "individual" to value.permissions.individual.mapKeys { it.key.value }.mapValues { (_, rules) ->
@@ -102,6 +112,15 @@ object RoomWireCodec {
             bannedInstallations = value.array("bannedInstallations").map {
                 InstallationId(it as? String ?: throw WireFormatException("Ban id must be string"))
             }.toSet(),
+            settings = value["settings"]?.asObject("settings")?.let { settings ->
+                RoomSettings(
+                    name = settings.string("name"),
+                    visibility = RoomVisibility.valueOf(settings.string("visibility")),
+                    accessMode = RoomAccessMode.valueOf(settings.string("accessMode")),
+                    passwordRequired = settings.boolean("passwordRequired"),
+                    manualApproval = settings.boolean("manualApproval"),
+                )
+            } ?: RoomSettings(),
             permissions = PermissionPolicy(defaults, individual),
             sources = sources,
             emptySinceMs = value.optionalLong("emptySinceMs"),
@@ -112,24 +131,24 @@ object RoomWireCodec {
 }
 
 @Suppress("UNCHECKED_CAST")
-internal fun Any?.asObject(label: String): Map<String, Any?> =
+fun Any?.asObject(label: String): Map<String, Any?> =
     this as? Map<String, Any?> ?: throw WireFormatException("Expected $label object")
 
-internal fun Map<String, Any?>.obj(key: String): Map<String, Any?> = this[key].asObject(key)
-internal fun Map<String, Any?>.array(key: String): List<Any?> = this[key] as? List<Any?> ?: throw WireFormatException("Expected $key array")
-internal fun Map<String, Any?>.string(key: String): String = this[key] as? String ?: throw WireFormatException("Expected $key string")
-internal fun Map<String, Any?>.optionalString(key: String): String? = when (val value = this[key]) {
+fun Map<String, Any?>.obj(key: String): Map<String, Any?> = this[key].asObject(key)
+fun Map<String, Any?>.array(key: String): List<Any?> = this[key] as? List<Any?> ?: throw WireFormatException("Expected $key array")
+fun Map<String, Any?>.string(key: String): String = this[key] as? String ?: throw WireFormatException("Expected $key string")
+fun Map<String, Any?>.optionalString(key: String): String? = when (val value = this[key]) {
     null -> null
     is String -> value
     else -> throw WireFormatException("Expected $key string or null")
 }
-internal fun Map<String, Any?>.boolean(key: String): Boolean = this[key] as? Boolean ?: throw WireFormatException("Expected $key boolean")
-internal fun Map<String, Any?>.long(key: String): Long = when (val value = this[key]) {
+fun Map<String, Any?>.boolean(key: String): Boolean = this[key] as? Boolean ?: throw WireFormatException("Expected $key boolean")
+fun Map<String, Any?>.long(key: String): Long = when (val value = this[key]) {
     is Long -> value
     is Int -> value.toLong()
     is Double -> if (value % 1.0 == 0.0) value.toLong() else throw WireFormatException("Expected integer $key")
     else -> throw WireFormatException("Expected $key integer")
 }
-internal fun Map<String, Any?>.optionalLong(key: String): Long? = if (this[key] == null) null else long(key)
+fun Map<String, Any?>.optionalLong(key: String): Long? = if (this[key] == null) null else long(key)
 
 class WireFormatException(message: String) : IllegalArgumentException(message)

@@ -20,6 +20,11 @@ sealed interface RoomEvent {
     data class InstallationUnbanned(val installationId: InstallationId) : RoomEvent
     data class TemporaryOwnerChanged(val installationId: InstallationId?) : RoomEvent
     data class PrimaryOwnerChanged(val installationId: InstallationId) : RoomEvent
+    data class RoomNameChanged(val name: String) : RoomEvent
+    data class VisibilityChanged(val visibility: RoomVisibility) : RoomEvent
+    data class AccessModeChanged(val accessMode: RoomAccessMode) : RoomEvent
+    data class ManualApprovalChanged(val required: Boolean) : RoomEvent
+    data class PasswordRequirementChanged(val required: Boolean) : RoomEvent
     data class DefaultPermissionChanged(val permission: Permission, val allowed: Boolean) : RoomEvent
     data class IndividualPermissionChanged(
         val installationId: InstallationId,

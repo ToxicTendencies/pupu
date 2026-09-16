@@ -1,6 +1,6 @@
 import { envelope, PROTOCOL, validateEnvelope } from './protocol.mjs';
 import { RoomRegistry } from './room-registry.mjs';
-import { RoomRuleViolation } from './room-engine.mjs';
+import { normalizeRoomSettings, RoomRuleViolation } from './room-engine.mjs';
 import { AUTH_CHALLENGE_TTL_MS, createAuthChallenge, validateHelloIdentity, verifyAuthProof } from './auth.mjs';
 
 export class ConnectionHub {
@@ -73,6 +73,10 @@ export class ConnectionHub {
           break;
         case 'room_create': this.#createRoom(connection, message); break;
         case 'room_join': this.#joinRoom(connection, message); break;
+        case 'room_admission_decision': this.#admissionDecision(connection, message); break;
+        case 'room_pending_requests': this.#pendingRequests(connection, message); break;
+        case 'room_invite_create': this.#createInvite(connection, message); break;
+        case 'room_password_set': this.#setPassword(connection, message); break;
         case 'room_resume': this.#resumeRoom(connection, message); break;
         case 'room_leave': this.#leaveRoom(connection, message); break;
         case 'room_command': this.#roomCommand(connection, message); break;
@@ -143,7 +147,10 @@ export class ConnectionHub {
     connection.peer.sendJson(envelope('hello_ack', {
       protocol: PROTOCOL,
       serverTimeMs: Date.now(),
-      features: ['room-core-v1', 'reconnect-v1', 'room-replication-v1', 'installation-proof-v1'],
+      features: [
+        'room-core-v1', 'reconnect-v1', 'room-replication-v1', 'installation-proof-v1',
+        'room-privacy-v1', 'room-admission-v1', 'room-invite-v1', 'room-template-permissions-v1',
+      ],
     }, message.messageId));
   }
 
@@ -152,10 +159,17 @@ export class ConnectionHub {
     requireId(payload.roomId, 'roomId');
     requireId(payload.participantId, 'participantId');
     requireNickname(payload.nickname);
+    const settings = normalizeRoomSettings(payload.settings ?? {});
+    if (settings.passwordRequired && (typeof payload.password !== 'string' || payload.password.length === 0)) {
+      throw new RoomRuleViolation('PASSWORD_REQUIRED', 'Password must be supplied when room password protection is enabled');
+    }
     const state = this.#rooms.create({
       roomId: payload.roomId,
       owner: participantFromConnection(connection, payload.participantId, payload.nickname),
       connection,
+      settings,
+      password: payload.password ?? null,
+      permissions: payload.permissions ?? null,
     });
     connection.peer.sendJson(envelope('room_created', { roomId: state.id, revision: state.revision }, message.messageId));
     connection.peer.sendJson(envelope('room_snapshot', { room: state }));
@@ -167,9 +181,89 @@ export class ConnectionHub {
     requireId(payload.participantId, 'participantId');
     requireNickname(payload.nickname);
     const result = this.#rooms.join({
-      roomId: payload.roomId, participantId: payload.participantId, nickname: payload.nickname, connection,
+      roomId: payload.roomId,
+      participantId: payload.participantId,
+      nickname: payload.nickname,
+      password: typeof payload.password === 'string' ? payload.password : null,
+      inviteToken: typeof payload.inviteToken === 'string' ? payload.inviteToken : null,
+      connection,
     });
+    if (result.status === 'PENDING') {
+      connection.peer.sendJson(envelope('room_join_pending', {
+        roomId: payload.roomId,
+        requestId: result.request.requestId,
+      }, message.messageId));
+      for (const admin of this.#rooms.adminConnectionsFor(payload.roomId)) {
+        admin.peer.sendJson(envelope('room_join_request', { roomId: payload.roomId, request: result.request }));
+      }
+      return;
+    }
     connection.peer.sendJson(envelope('room_joined', { roomId: payload.roomId, revision: result.state.revision }, message.messageId));
+    connection.peer.sendJson(envelope('room_snapshot', { room: result.state }));
+  }
+
+  #admissionDecision(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    requireId(payload.requestId, 'requestId');
+    if (typeof payload.approve !== 'boolean') throw new RoomRuleViolation('BAD_REQUEST', 'approve must be boolean');
+    const result = this.#rooms.decideAdmission({
+      roomId: payload.roomId,
+      requestId: payload.requestId,
+      approve: payload.approve,
+      connection,
+    });
+    connection.peer.sendJson(envelope('room_admission_decision_ack', {
+      roomId: payload.roomId,
+      requestId: payload.requestId,
+      approved: result.status === 'APPROVED',
+      revision: result.state.revision,
+    }, message.messageId));
+    if (result.status === 'APPROVED') {
+      result.applicantConnection.peer.sendJson(envelope('room_joined', {
+        roomId: payload.roomId,
+        revision: result.state.revision,
+        requestId: payload.requestId,
+      }));
+      result.applicantConnection.peer.sendJson(envelope('room_snapshot', { room: result.state }));
+    } else {
+      result.applicantConnection.peer.sendJson(envelope('room_join_rejected', {
+        roomId: payload.roomId,
+        requestId: payload.requestId,
+        reason: 'REJECTED_BY_OWNER',
+      }));
+    }
+  }
+
+  #pendingRequests(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    const requests = this.#rooms.pendingAdmissions({ roomId: payload.roomId, connection });
+    connection.peer.sendJson(envelope('room_pending_requests', { roomId: payload.roomId, requests }, message.messageId));
+  }
+
+  #createInvite(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    const token = this.#rooms.createInvite({ roomId: payload.roomId, connection });
+    connection.peer.sendJson(envelope('room_invite_created', {
+      roomId: payload.roomId,
+      inviteToken: token,
+    }, message.messageId));
+  }
+
+  #setPassword(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    if (payload.password != null && typeof payload.password !== 'string') {
+      throw new RoomRuleViolation('BAD_REQUEST', 'password must be string or null');
+    }
+    const result = this.#rooms.setPassword({ roomId: payload.roomId, password: payload.password ?? null, connection });
+    connection.peer.sendJson(envelope('room_password_set_ack', {
+      roomId: payload.roomId,
+      passwordRequired: result.state.settings.passwordRequired,
+      revision: result.state.revision,
+    }, message.messageId));
   }
 
   #resumeRoom(connection, message) {
@@ -230,8 +324,6 @@ export class ConnectionHub {
         revision: state.revision,
         events,
       }));
-      // Stage 0 safety net: authoritative snapshot follows every mutation.
-      // Later this can be reduced to periodic snapshots once event conformance is mature.
       connection.peer.sendJson(envelope('room_snapshot', { room: state }));
     }
   }

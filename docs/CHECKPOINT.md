@@ -2,33 +2,35 @@
 
 Дата: 2026-09-16
 
-Срез: `stage0-complete-reconnect-migration`
+Срез: `stage1-rooms-shell-checkpoint`
 
-Последняя полная автоматическая проверка перед упаковкой:
+Статус: **этап 1 ещё не завершён**. Логика комнат и Windows development shell работают; Android shell присутствует в исходниках, но ещё не собран/не проверен на Android SDK и устройствах.
+
+Проверенный JVM/backend контур:
 
 - `CORE_VERIFICATION_OK`;
 - `CONFORMANCE_KOTLIN_OK`;
 - `LAN_NETWORK_INTEGRATION_OK`;
+- `LAN_ADMISSION_INTEGRATION_OK`;
+- `CLIENT_CONTROLLER_INTEGRATION_OK`;
+- `CLIENT_PREFERENCES_OK`;
+- `CLIENT_ADMISSION_INTEGRATION_OK`;
 - `LAN_HOST_MIGRATION_OK`;
-- Node backend: 8/8 tests passed;
+- Node backend: 9/9 tests;
 - `NETWORK_INTEGRATION_OK`.
 
-Ключевые готовые части этого снимка:
+Ключевые части снимка:
 
-- криптографическая guest installation identity;
-- server-authoritative интернет-комнаты;
-- Layero-совместимый Node backend;
-- WebSocket Kotlin client;
-- автоматический internet reconnect с новой session identity и `room_resume`;
-- fallback backend endpoints;
-- LAN multicast discovery;
-- защищённый LAN TCP transport без центрального сервера;
-- локальный authoritative LAN room host;
-- автоматическая LAN transport-host migration;
-- room lifecycle/roles/permissions/reconnect/grace period;
-- постоянное локальное хранение identity и room snapshot;
-- общий Kotlin/Node conformance fixture;
-- документация изменений, процесса и статуса;
-- Git-история проекта.
-
-По критерию готовности master-spec этап 0 завершён. Следующая разработка начинается с этапа 1 — пользовательские комнаты на Windows и Android.
+- весь завершённый Stage-0 foundation;
+- room privacy/admission/password/invite;
+- room settings и права;
+- локальный гостевой профиль;
+- шаблон «Новые комнаты»;
+- общий Windows/Android client controller;
+- Windows Stage-1 development shell;
+- Android Stage-1 source shell;
+- protocol 1.2;
+- тесты закрытых/скрытых комнат и admission;
+- исправленный LAN session handoff и shutdown;
+- исправленный cleanup integration backend;
+- master-spec, CHANGES, WORKLOG, STATUS и Git-история.

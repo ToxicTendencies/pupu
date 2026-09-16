@@ -5,10 +5,14 @@ import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.identity.IdentityService
 import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.network.ConnectionState
+import app.pupu.watch.core.network.ConnectionStateListener
+import app.pupu.watch.core.network.RoomCommandWireCodec
 import app.pupu.watch.core.network.asObject
 import app.pupu.watch.core.network.string
 import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.RoomAdmissionSecrets
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -26,6 +30,12 @@ class LanRoomSession(
     private val directory: LanMigrationDirectory = MulticastLanMigrationDirectory(),
     private val hostOptions: LanRoomHostOptions = LanRoomHostOptions(),
     private val electionRoundTimeoutMs: Long = 2_500,
+    initialSnapshot: RoomState? = null,
+    initialAdmissionSecrets: RoomAdmissionSecrets = RoomAdmissionSecrets(),
+    private val wireListener: LanRoomWireListener = LanRoomWireListener {},
+    private val stateListener: LanRoomStateListener = LanRoomStateListener {},
+    private val admissionListener: LanAdmissionRequestListener = LanAdmissionRequestListener {},
+    private val connectionListener: ConnectionStateListener = ConnectionStateListener {},
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     private val migrating = AtomicBoolean(false)
@@ -40,22 +50,78 @@ class LanRoomSession(
     @Volatile private var advertiser: AutoCloseable? = null
     @Volatile var connectionState: ConnectionState = ConnectionState.DISCONNECTED
         private set
-    @Volatile var lastSnapshot: RoomState? = null
+    @Volatile var lastSnapshot: RoomState? = initialSnapshot
         private set
     @Volatile var migrationCount: Long = 0
+        private set
+    @Volatile var admissionSecrets: RoomAdmissionSecrets = initialAdmissionSecrets
         private set
     @Volatile var isTransportHost: Boolean = false
         private set
 
-    fun join(timeoutMs: Long = 5_000): RoomState {
+
+    /**
+     * Adopts an already authenticated/joined LAN connection. This avoids a second transport
+     * reconnect between interactive admission and the long-lived migration-aware session.
+     * If the host disappears during the hand-off, the post-handoff liveness check starts
+     * migration from the authoritative snapshot instead of failing the room entry.
+     */
+    fun adoptConnectedClient(existing: LanRoomClient, snapshot: RoomState): RoomState {
         check(!closed.get()) { "LAN room session is closed" }
-        connectionState = ConnectionState.CONNECTING
-        val snapshot = connectToHost(initialRoom, resume = false, timeoutMs = timeoutMs)
-        connectionState = ConnectionState.CONNECTED
+        val freshest = existing.latestSnapshot()?.takeIf { it.id == snapshot.id && it.revision >= snapshot.revision } ?: snapshot
+        existing.latestAdmissionSecrets()?.let { admissionSecrets = it }
+        synchronized(lock) {
+            check(client == null && host == null) { "LAN room session already has a transport" }
+            client = existing
+            currentHostInstallationId = initialRoom.advertisement.hostInstallationId
+            lastSnapshot = freshest
+            isTransportHost = false
+        }
+        existing.replaceListeners(
+            LanRoomWireListener(::handleMessage),
+            LanDisconnectListener(::onTransportLost),
+        )
+        // Re-read after callback hand-off: a final in-flight snapshot may have arrived while listeners changed.
+        val postHandoff = existing.latestSnapshot()?.takeIf { it.id == freshest.id && it.revision > freshest.revision } ?: freshest
+        if (postHandoff.revision > freshest.revision) lastSnapshot = postHandoff
+        existing.latestAdmissionSecrets()?.let { admissionSecrets = it }
+        runCatching { stateListener.onState(postHandoff) }
+        if (existing.isConnected()) {
+            updateConnectionState(ConnectionState.CONNECTED)
+        } else {
+            onTransportLost()
+        }
+        return postHandoff
+    }
+
+    fun join(
+        timeoutMs: Long = 5_000,
+        password: String? = null,
+        inviteToken: String? = null,
+    ): RoomState {
+        check(!closed.get()) { "LAN room session is closed" }
+        updateConnectionState(ConnectionState.CONNECTING)
+        val snapshot = connectToHost(initialRoom, resume = false, timeoutMs = timeoutMs, password = password, inviteToken = inviteToken)
+        updateConnectionState(ConnectionState.CONNECTED)
         return snapshot
     }
 
-    private fun connectToHost(room: DiscoveredLanRoom, resume: Boolean, timeoutMs: Long): RoomState {
+    fun resume(timeoutMs: Long = 5_000): RoomState {
+        check(!closed.get()) { "LAN room session is closed" }
+        require(lastSnapshot != null) { "Initial room snapshot is required for resume" }
+        updateConnectionState(ConnectionState.CONNECTING)
+        val snapshot = connectToHost(initialRoom, resume = true, timeoutMs = timeoutMs)
+        updateConnectionState(ConnectionState.CONNECTED)
+        return snapshot
+    }
+
+    private fun connectToHost(
+        room: DiscoveredLanRoom,
+        resume: Boolean,
+        timeoutMs: Long,
+        password: String? = null,
+        inviteToken: String? = null,
+    ): RoomState {
         val sessionId = identityService.createSessionId()
         val next = LanRoomClient(
             room.hostAddress,
@@ -67,8 +133,17 @@ class LanRoomSession(
         )
         next.connect(timeoutMs.toInt())
         if (resume) next.resume(room.advertisement.roomId, participantId)
-        else next.join(room.advertisement.roomId, participantId, nickname)
+        else next.join(room.advertisement.roomId, participantId, nickname, password, inviteToken)
         val ack = if (resume) "room_resumed" else "room_joined"
+        if (!resume) {
+            next.awaitMessage("room_join_rejected", 50)?.let { rejected ->
+                val reason = rejected["payload"].asObject("payload")["reason"] as? String ?: "REJECTED"
+                error("LAN room join rejected: $reason")
+            }
+            next.awaitMessage("room_join_pending", 50)?.let {
+                error("LAN room requires manual approval; use LanRoomClient for interactive admission flow")
+            }
+        }
         requireNotNull(next.awaitMessage(ack, timeoutMs)) { "$ack timed out" }
         val snapshotMessage = requireNotNull(next.awaitMessage("room_snapshot", timeoutMs)) { "LAN room snapshot timed out" }
         val snapshot = next.decodeSnapshot(snapshotMessage)
@@ -79,38 +154,51 @@ class LanRoomSession(
             old?.close()
         }
         lastSnapshot = snapshot
+        runCatching { stateListener.onState(snapshot) }
         return snapshot
     }
 
     private fun handleMessage(message: Map<String, Any?>) {
-        if (message.string("type") == "room_snapshot") {
-            runCatching { app.pupu.watch.core.network.RoomWireCodec.decodeSnapshot(message["payload"].asObject("payload")) }
-                .onSuccess { lastSnapshot = it }
+        when (message.string("type")) {
+            "room_snapshot" -> runCatching { app.pupu.watch.core.network.RoomWireCodec.decodeSnapshot(message["payload"].asObject("payload")) }
+                .onSuccess {
+                    lastSnapshot = it
+                    runCatching { stateListener.onState(it) }
+                }
+            "room_host_material" -> runCatching {
+                LanAdmissionWireCodec.decode(message["payload"].asObject("payload")["admissionSecrets"].asObject("admissionSecrets"))
+            }.onSuccess { admissionSecrets = it }
         }
+        runCatching { wireListener.onMessage(message) }
     }
 
     private fun onTransportLost() {
         if (closed.get() || !migrating.compareAndSet(false, true)) return
-        connectionState = ConnectionState.RECONNECTING
-        worker.execute {
-            try {
-                migrateAfterHostLoss()
-            } finally {
-                migrating.set(false)
+        updateConnectionState(ConnectionState.RECONNECTING)
+        try {
+            worker.execute {
+                try {
+                    migrateAfterHostLoss()
+                } finally {
+                    migrating.set(false)
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            migrating.set(false)
+            if (!closed.get()) updateConnectionState(ConnectionState.FAILED)
         }
     }
 
     private fun migrateAfterHostLoss() {
         var state = lastSnapshot ?: run {
-            connectionState = ConnectionState.FAILED
+            updateConnectionState(ConnectionState.FAILED)
             return
         }
         val excluded = linkedSetOf(currentHostInstallationId)
         while (!closed.get()) {
             when (val decision = LanHostMigration.decide(state, identity.installationId, excluded)) {
                 LanMigrationDecision.NoCandidate -> {
-                    connectionState = ConnectionState.FAILED
+                    updateConnectionState(ConnectionState.FAILED)
                     return
                 }
                 is LanMigrationDecision.BecomeHost -> {
@@ -130,7 +218,14 @@ class LanRoomSession(
                     }
                     val migrated = migratedResult.getOrThrow()
                     val newHostResult = runCatching {
-                        LanRoomHost(migrated, identity, newSessionId, options = hostOptions).also { it.start() }
+                        LanRoomHost(
+                            migrated, identity, newSessionId, initialAdmissionSecrets = admissionSecrets, options = hostOptions,
+                            admissionListener = admissionListener,
+                            stateListener = LanRoomStateListener { nextState ->
+                                lastSnapshot = nextState
+                                runCatching { stateListener.onState(nextState) }
+                            },
+                        ).also { it.start() }
                     }
                     if (newHostResult.isFailure) {
                         excluded += decision.installationId
@@ -138,7 +233,7 @@ class LanRoomSession(
                         continue
                     }
                     val newHost = newHostResult.getOrThrow()
-                    val adProvider = { newHost.advertisement(initialRoom.advertisement.name, initialRoom.advertisement.requiresPassword, initialRoom.advertisement.requiresApproval) }
+                    val adProvider = { newHost.advertisement() }
                     val newAdvertiser = directory.advertise(adProvider)
                     synchronized(lock) {
                         client?.close()
@@ -150,7 +245,8 @@ class LanRoomSession(
                     lastSnapshot = newHost.snapshot()
                     isTransportHost = true
                     migrationCount++
-                    connectionState = ConnectionState.CONNECTED
+                    runCatching { stateListener.onState(newHost.snapshot()) }
+                    updateConnectionState(ConnectionState.CONNECTED)
                     return
                 }
                 is LanMigrationDecision.WaitForHost -> {
@@ -165,7 +261,7 @@ class LanRoomSession(
                         lastSnapshot = state
                         isTransportHost = false
                         migrationCount++
-                        connectionState = ConnectionState.CONNECTED
+                        updateConnectionState(ConnectionState.CONNECTED)
                         return
                     }
                     excluded += decision.installationId
@@ -174,7 +270,67 @@ class LanRoomSession(
         }
     }
 
+    fun roomCommand(command: Map<String, Any?>, expectedRevision: Long? = snapshot()?.revision) {
+        if (isTransportHost) {
+            val decoded = RoomCommandWireCodec.decode(command, identity.installationId, System.currentTimeMillis())
+            host?.executeLocal(decoded) ?: error("LAN host is unavailable")
+        } else {
+            client?.roomCommand(initialRoom.advertisement.roomId, participantId, command, expectedRevision)
+                ?: error("LAN client is unavailable")
+        }
+    }
+
+    fun decideAdmission(requestId: String, approve: Boolean) {
+        if (isTransportHost) host?.decideAdmissionLocal(requestId, approve)
+            ?: error("LAN host is unavailable")
+        else client?.decideAdmission(initialRoom.advertisement.roomId, requestId, approve)
+            ?: error("LAN client is unavailable")
+    }
+
+    fun createInviteToken(timeoutMs: Long = 3_000): String {
+        if (isTransportHost) return host?.createInviteLocal() ?: error("LAN host is unavailable")
+        val active = client ?: error("LAN client is unavailable")
+        active.createInvite(initialRoom.advertisement.roomId)
+        val response = requireNotNull(active.awaitMessage("room_invite_created", timeoutMs)) { "LAN invite creation timed out" }
+        return response["payload"].asObject("payload").string("inviteToken")
+    }
+
+    fun setRoomPassword(password: String?, timeoutMs: Long = 3_000) {
+        if (isTransportHost) {
+            host?.setRoomPasswordLocal(password) ?: error("LAN host is unavailable")
+            return
+        }
+        val active = client ?: error("LAN client is unavailable")
+        active.setRoomPassword(initialRoom.advertisement.roomId, password)
+        requireNotNull(active.awaitMessage("room_password_set_ack", timeoutMs)) { "LAN password update timed out" }
+    }
+
+    fun requestPendingAdmissions() {
+        if (isTransportHost) return
+        client?.requestPendingAdmissions(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun leave(timeoutMs: Long = 2_000) {
+        if (closed.get()) return
+        runCatching {
+            if (isTransportHost) {
+                host?.executeLocal(app.pupu.watch.core.room.RoomCommand.Leave(participantId, System.currentTimeMillis()))
+            } else {
+                client?.let { active ->
+                    active.leave(initialRoom.advertisement.roomId, participantId)
+                    active.awaitMessage("room_left", timeoutMs)
+                }
+            }
+        }
+        close()
+    }
+
     fun snapshot(): RoomState? = if (isTransportHost) host?.snapshot() else lastSnapshot
+
+    private fun updateConnectionState(next: ConnectionState) {
+        connectionState = next
+        runCatching { connectionListener.onStateChanged(next) }
+    }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -188,6 +344,6 @@ class LanRoomSession(
         }
         worker.shutdownNow()
         worker.awaitTermination(1, TimeUnit.SECONDS)
-        connectionState = ConnectionState.DISCONNECTED
+        updateConnectionState(ConnectionState.DISCONNECTED)
     }
 }

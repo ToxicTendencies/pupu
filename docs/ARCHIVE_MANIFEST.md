@@ -9,7 +9,7 @@
 - `docs/ARCHITECTURE.md` — актуальная архитектура;
 - `docs/PRODUCT_DECISIONS.md` — разъяснения продуктовых решений;
 - `protocol/PROTOCOL.md` — сетевой контракт;
-- `core/`, `backend/`, будущие клиентские модули и тесты;
+- `core/`, `client-common/`, `desktop/`, `android-app/`, `backend/` и тесты;
 - скрипты проверки;
 - `.git/` — локальная история контрольных снимков исходников.
 

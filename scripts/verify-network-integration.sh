@@ -14,7 +14,7 @@ PY
 LOG="${TMPDIR:-/tmp}/pupu-backend-integration.log"
 (
   cd "$ROOT/backend"
-  HOST=127.0.0.1 PORT="$PORT" node src/main.mjs >"$LOG" 2>&1
+  exec env HOST=127.0.0.1 PORT="$PORT" node src/main.mjs >"$LOG" 2>&1
 ) &
 SERVER_PID=$!
 cleanup() {

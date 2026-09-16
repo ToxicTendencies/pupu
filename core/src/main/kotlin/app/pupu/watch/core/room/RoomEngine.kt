@@ -13,11 +13,15 @@ class RoomEngine(
         roomId: RoomId,
         owner: Participant,
         atMs: Long,
+        settings: RoomSettings = RoomSettings(),
+        permissions: app.pupu.watch.core.rights.PermissionPolicy = app.pupu.watch.core.rights.PermissionPolicy(),
     ): RoomState = RoomState(
         id = roomId,
         lifecycle = RoomLifecycle.ACTIVE,
         primaryOwnerInstallationId = owner.installationId,
         participants = mapOf(owner.id to owner),
+        settings = settings,
+        permissions = permissions,
         createdAtMs = atMs,
         revision = 1,
     )
@@ -45,6 +49,28 @@ class RoomEngine(
                 listOf(RoomEvent.InstallationUnbanned(command.targetInstallation))
             }
             is RoomCommand.TransferOwnership -> decideTransfer(state, command)
+            is RoomCommand.SetRoomName -> {
+                requireSettingsPermission(state, command.actor)
+                val normalized = command.name.trim()
+                if (normalized.isEmpty() || normalized.length > 120) throw RoomRuleViolation("Invalid room name")
+                listOf(RoomEvent.RoomNameChanged(normalized))
+            }
+            is RoomCommand.SetVisibility -> {
+                requireSettingsPermission(state, command.actor)
+                listOf(RoomEvent.VisibilityChanged(command.visibility))
+            }
+            is RoomCommand.SetAccessMode -> {
+                requireSettingsPermission(state, command.actor)
+                listOf(RoomEvent.AccessModeChanged(command.accessMode))
+            }
+            is RoomCommand.SetManualApproval -> {
+                requireSettingsPermission(state, command.actor)
+                listOf(RoomEvent.ManualApprovalChanged(command.required))
+            }
+            is RoomCommand.SetPasswordRequired -> {
+                requireSettingsPermission(state, command.actor)
+                listOf(RoomEvent.PasswordRequirementChanged(command.required))
+            }
             is RoomCommand.SetDefaultPermission -> {
                 requireAdmin(state, command.actor)
                 listOf(RoomEvent.DefaultPermissionChanged(command.permission, command.allowed))
@@ -207,6 +233,14 @@ class RoomEngine(
         }
     }
 
+    private fun requireSettingsPermission(state: RoomState, actor: InstallationId) {
+        val role = state.roleOf(actor)
+        if (role == RoomRole.PRIMARY_OWNER || role == RoomRole.TEMPORARY_OWNER) return
+        if (!state.permissions.isAllowed(actor, app.pupu.watch.core.rights.Permission.CHANGE_ROOM_SETTINGS)) {
+            throw RoomRuleViolation("Room settings permission required")
+        }
+    }
+
     private fun selectTemporaryOwner(connected: List<Participant>): InstallationId? =
         connected.minWithOrNull(
             compareBy<Participant> { it.joinedAtMs }.thenBy { it.installationId.value }
@@ -249,6 +283,11 @@ class RoomEngine(
             is RoomEvent.PrimaryOwnerChanged -> state.copy(
                 primaryOwnerInstallationId = event.installationId,
             )
+            is RoomEvent.RoomNameChanged -> state.copy(settings = state.settings.copy(name = event.name))
+            is RoomEvent.VisibilityChanged -> state.copy(settings = state.settings.copy(visibility = event.visibility))
+            is RoomEvent.AccessModeChanged -> state.copy(settings = state.settings.copy(accessMode = event.accessMode))
+            is RoomEvent.ManualApprovalChanged -> state.copy(settings = state.settings.copy(manualApproval = event.required))
+            is RoomEvent.PasswordRequirementChanged -> state.copy(settings = state.settings.copy(passwordRequired = event.required))
             is RoomEvent.DefaultPermissionChanged -> state.copy(
                 permissions = state.permissions.withDefault(event.permission, event.allowed),
             )

@@ -89,3 +89,68 @@
 - у нового LAN-host теперь запускаются reconnect-expiry timers и для участников, уже унаследованных в состоянии `RECONNECTING`;
 - multicast browser исправлен так, чтобы `SO_REUSEADDR` задавался до bind — это важно для одновременного discovery/migration на одной машине;
 - добавлен трёхсторонний интеграционный тест: host A исчезает, B автоматически становится transport-host, C автоматически восстанавливается, A удаляется после reconnect timeout.
+
+## 2026-09-16 — этап 1: privacy и admission
+
+- добавлена модель `RoomSettings`: название, видимость, access mode, password-required и manual approval;
+- добавлены закрытые комнаты с отдельными invite token;
+- добавлен salted PBKDF2 password verifier на backend; plaintext password не входит в room snapshot;
+- admission pipeline одинаково реализован для интернет-backend и автономного LAN-host;
+- pending admission не создаёт участника и не выдаёт ему права до подтверждения;
+- добавлены команды изменения названия, видимости, режима доступа, подтверждения и пароля;
+- protocol поднят до 1.1.
+
+## 2026-09-16 — этап 1: общий client controller и Windows shell
+
+- создан `client-common` с platform-neutral `RoomClientController`;
+- controller связывает UI с internet/LAN transport и authoritative room state;
+- добавлен Windows development shell на Swing;
+- реализованы создание/вход/выход, LAN-список, код/ссылка, заявки, приглашения, участники, права, kick/ban/unban и передача владения;
+- обычный Windows режим хранит данные в AppData, portable режим — в локальной `data/` при `--portable`;
+- Layero cold-start state отображается как «Запускаем сервер комнаты…», а не как мгновенная ошибка.
+
+## 2026-09-16 — этап 1: LAN controller handoff
+
+- пользовательский controller подключён к автоматической LAN host migration;
+- обнаружена гонка сразу после успешного LAN join: controller закрывал admission-соединение и открывал второе для `resume`;
+- `LanRoomSession` теперь принимает уже установленный защищённый канал и не создаёт лишнее окно недоступности;
+- `LanRoomClient` хранит последний authoritative snapshot/admission material, поэтому более свежий snapshot ухода host не перезаписывается старым join snapshot;
+- интеграционный controller-сценарий ухода LAN-host снова проходит.
+
+## 2026-09-16 — этап 1: гостевой профиль и шаблон новых комнат
+
+- добавлено постоянное хранение локального guest profile;
+- добавлен шаблон «Новые комнаты»;
+- шаблон содержит visibility/access/manual approval и default permissions;
+- пароль комнаты сознательно не сохраняется в шаблоне;
+- default permissions применяются непосредственно при создании комнаты в LAN и internet, а не постфактум;
+- protocol поднят до 1.2;
+- добавлены тесты persistence профиля/шаблона и применения стартовых прав.
+
+## 2026-09-16 — этап 1: пользовательские admission-тесты
+
+- добавлен controller-level сценарий `hidden + closed + password + invite + manual approval`;
+- скрытая LAN-комната фильтруется из обычного пользовательского списка, но находится внутренним locator по коду/ссылке;
+- подтверждён полный путь от запроса входа до решения владельца через тот же controller, который использует UI.
+
+## 2026-09-16 — этап 1: Android shell
+
+- добавлен `android-app`, использующий тот же `core` и `client-common`, что Windows;
+- добавлены создание/вход, LAN list, участники, роли, admission, приглашения, профиль, шаблон новых комнат, настройки комнаты/пароля, права, ban/unban и transfer ownership;
+- LAN-разрешения запрашиваются только при первом LAN-действии;
+- multicast удерживается через `WifiManager.MulticastLock`;
+- для target SDK 37 заложено `ACCESS_LOCAL_NETWORK`;
+- текущая среда не имеет Android SDK, поэтому Android source пока не отмечается как platform-verified.
+
+## 2026-09-16 — стабилизация тестовой инфраструктуры этапа 1
+
+- устранён `RejectedExecutionException` при позднем LAN disconnect callback во время закрытия `LanRoomSession`;
+- integration backend теперь запускается через `exec`, поэтому cleanup убивает сам Node-процесс, а не только породившую его shell-оболочку;
+- удалены накопившиеся фоновые test backend processes;
+- JVM/backend suite снова проходит без фоновых исключений.
+
+## 2026-09-16 — Android identity/transport hardening
+
+- системный Android backup текущей безаккаунтной версии отключён, чтобы переустановка не восстанавливала старую installation private key вопреки гостевой identity-модели master-spec;
+- cleartext traffic запрещён в main/release manifest;
+- cleartext разрешается только debug manifest для локального `ws://10.0.2.2` development backend; production endpoint должен использовать `wss://`.

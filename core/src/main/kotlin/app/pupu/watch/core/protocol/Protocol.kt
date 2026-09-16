@@ -22,7 +22,11 @@ data class VersionedEnvelope<T>(
 )
 
 object Protocol {
-    val CURRENT = ProtocolVersion(1, 0)
+    val CURRENT = ProtocolVersion(1, 2)
     const val FEATURE_ROOM_CORE = "room-core-v1"
     const val FEATURE_RECONNECT = "reconnect-v1"
+    const val FEATURE_ROOM_PRIVACY = "room-privacy-v1"
+    const val FEATURE_ROOM_ADMISSION = "room-admission-v1"
+    const val FEATURE_ROOM_INVITE = "room-invite-v1"
+    const val FEATURE_ROOM_TEMPLATE_PERMISSIONS = "room-template-permissions-v1"
 }

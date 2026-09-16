@@ -28,6 +28,7 @@ data class RoomState(
     val temporaryOwnerInstallationId: InstallationId? = null,
     val participants: Map<ParticipantId, Participant> = emptyMap(),
     val bannedInstallations: Set<InstallationId> = emptySet(),
+    val settings: RoomSettings = RoomSettings(),
     val permissions: PermissionPolicy = PermissionPolicy(),
     val sources: Map<SourceId, ContentSource> = emptyMap(),
     val emptySinceMs: Long? = null,

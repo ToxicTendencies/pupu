@@ -31,6 +31,7 @@ function assertExpected(state, expected, index) {
   if ('emptySinceMs' in expected) assert.equal(state.emptySinceMs, expected.emptySinceMs, `${prefix} emptySinceMs`);
   if ('bannedContains' in expected) assert.ok(state.bannedInstallations.includes(expected.bannedContains), `${prefix} bannedContains`);
   if ('bannedNotContains' in expected) assert.ok(!state.bannedInstallations.includes(expected.bannedNotContains), `${prefix} bannedNotContains`);
+  for (const [key, value] of Object.entries(expected.settings ?? {})) assert.equal(state.settings[key], value, `${prefix} setting ${key}`);
   for (const [id, presence] of Object.entries(expected.presence ?? {})) assert.equal(state.participants[id]?.presence, presence, `${prefix} presence ${id}`);
   for (const [permission, allowed] of Object.entries(expected.defaultPermission ?? {})) assert.equal(state.permissions.defaults[permission], allowed, `${prefix} permission ${permission}`);
 }

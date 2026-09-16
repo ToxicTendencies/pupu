@@ -31,14 +31,32 @@ class LanRoomClient(
     private val advertisement: LanRoomAdvertisement,
     private val identity: LocalIdentity,
     private val sessionId: SessionId,
-    private val listener: LanRoomWireListener = LanRoomWireListener {},
-    private val disconnectListener: LanDisconnectListener = LanDisconnectListener {},
+    listener: LanRoomWireListener = LanRoomWireListener {},
+    disconnectListener: LanDisconnectListener = LanDisconnectListener {},
 ) : AutoCloseable {
     private val running = AtomicBoolean(false)
     private val closing = AtomicBoolean(false)
     private val inbox = LinkedBlockingQueue<Map<String, Any?>>()
+    @Volatile private var listener: LanRoomWireListener = listener
+    @Volatile private var disconnectListener: LanDisconnectListener = disconnectListener
     private var channel: LanSecureChannel? = null
     private var readerThread: Thread? = null
+    @Volatile private var latestSnapshot: RoomState? = null
+    @Volatile private var latestAdmissionSecrets: app.pupu.watch.core.room.RoomAdmissionSecrets? = null
+
+    fun replaceListeners(
+        listener: LanRoomWireListener,
+        disconnectListener: LanDisconnectListener,
+    ) {
+        this.listener = listener
+        this.disconnectListener = disconnectListener
+    }
+
+    fun isConnected(): Boolean = running.get() && !closing.get()
+
+    fun latestSnapshot(): RoomState? = latestSnapshot
+
+    fun latestAdmissionSecrets(): app.pupu.watch.core.room.RoomAdmissionSecrets? = latestAdmissionSecrets
 
     fun connect(timeoutMs: Int = 5_000) {
         check(running.compareAndSet(false, true)) { "LAN client already connected" }
@@ -56,6 +74,14 @@ class LanRoomClient(
                 try {
                     while (running.get()) {
                         val message = channel?.receive() ?: break
+                        when (message["type"]) {
+                            "room_snapshot" -> runCatching {
+                                RoomWireCodec.decodeSnapshot(message["payload"].asObject("payload"))
+                            }.onSuccess { latestSnapshot = it }
+                            "room_host_material" -> runCatching {
+                                decodeHostMaterial(message)
+                            }.onSuccess { latestAdmissionSecrets = it }
+                        }
                         inbox.offer(message)
                         listener.onMessage(message)
                     }
@@ -73,11 +99,19 @@ class LanRoomClient(
         }
     }
 
-    fun join(roomId: RoomId, participantId: ParticipantId, nickname: String) = send("room_join", mapOf(
-        "roomId" to roomId.value,
-        "participantId" to participantId.value,
-        "nickname" to nickname,
-    ))
+    fun join(
+        roomId: RoomId,
+        participantId: ParticipantId,
+        nickname: String,
+        password: String? = null,
+        inviteToken: String? = null,
+    ) = send("room_join", buildMap {
+        put("roomId", roomId.value)
+        put("participantId", participantId.value)
+        put("nickname", nickname)
+        if (password != null) put("password", password)
+        if (inviteToken != null) put("inviteToken", inviteToken)
+    })
 
     fun resume(roomId: RoomId, participantId: ParticipantId) = send("room_resume", mapOf(
         "roomId" to roomId.value,
@@ -102,6 +136,24 @@ class LanRoomClient(
     })
 
     fun requestSnapshot(roomId: RoomId) = send("room_snapshot_request", mapOf("roomId" to roomId.value))
+
+    fun decideAdmission(roomId: RoomId, requestId: String, approve: Boolean) = send(
+        "room_admission_decision", mapOf("roomId" to roomId.value, "requestId" to requestId, "approve" to approve)
+    )
+
+    fun requestPendingAdmissions(roomId: RoomId) = send("room_pending_requests", mapOf("roomId" to roomId.value))
+
+    fun createInvite(roomId: RoomId) = send("room_invite_create", mapOf("roomId" to roomId.value))
+
+    fun setRoomPassword(roomId: RoomId, password: String?) = send(
+        "room_password_set", mapOf("roomId" to roomId.value, "password" to password)
+    )
+
+    fun decodeHostMaterial(message: Map<String, Any?>): app.pupu.watch.core.room.RoomAdmissionSecrets {
+        require(message.string("type") == "room_host_material")
+        val payload = message["payload"].asObject("payload")
+        return LanAdmissionWireCodec.decode(payload["admissionSecrets"].asObject("admissionSecrets"))
+    }
 
     fun ping() = send("ping", emptyMap())
 

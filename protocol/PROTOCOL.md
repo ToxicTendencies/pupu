@@ -1,4 +1,4 @@
-# Pupu Watch wire protocol v1
+# Pupu Watch wire protocol v1.2
 
 ## Envelope
 
@@ -6,7 +6,7 @@
 
 ```json
 {
-  "protocol": { "major": 1, "minor": 0 },
+  "protocol": { "major": 1, "minor": 2 },
   "messageId": "unique-per-sender",
   "sentAtMs": 0,
   "type": "hello",
@@ -15,6 +15,10 @@
 ```
 
 Совместимость определяется по `major`. Различающийся `major` отклоняется. `minor` предназначен для обратно совместимых расширений.
+
+- `1.0` — foundation room/reconnect protocol;
+- `1.1` — privacy, password/invite admission и ручное подтверждение;
+- `1.2` — начальная матрица прав при создании комнаты и client room template support.
 
 ## Installation authentication
 
@@ -28,171 +32,190 @@ Installation identity не является простой доверенной 
 
 Handshake каждого нового WebSocket-соединения:
 
-1. client → `hello`
+1. client → `hello` с `installationId`, `sessionId`, `publicKey`;
+2. server сверяет `installationId` с публичным ключом и отвечает `hello_challenge` со случайным `nonce`;
+3. client подписывает `pupu-watch-auth-v1\n<nonce>\n<installationId>\n<sessionId>` алгоритмом ECDSA/SHA-256;
+4. client → `hello_proof` с подписью;
+5. server проверяет подпись и отвечает `hello_ack`.
 
-```json
-{
-  "installationId": "i_...",
-  "sessionId": "...",
-  "publicKey": "Base64URL X.509 SPKI"
-}
-```
-
-2. server проверяет, что `installationId` соответствует публичному ключу, и отвечает `hello_challenge` с криптографически случайным `nonce`;
-3. client подписывает материал:
-
-```text
-pupu-watch-auth-v1\n<nonce>\n<installationId>\n<sessionId>
-```
-
-алгоритмом ECDSA/SHA-256;
-4. client → `hello_proof` с Base64URL signature;
-5. server проверяет подпись и только после этого отвечает `hello_ack`.
-
-Это не делает гостевой бан неустранимым: удаление локальной identity/переустановка создаёт новую установку, что соответствует master-spec. Но знание чужого `installationId` само по себе не позволяет выдать себя за владельца комнаты.
+Знание чужого `installationId` не позволяет выдать себя за владельца комнаты. Полное удаление локальной identity/переустановка создаёт новую гостевую установку, как предусмотрено master-spec.
 
 ## Transport messages
 
-- `hello`
-- `hello_challenge`
-- `hello_proof`
-- `hello_ack`
-- `ping`
-- `pong`
-- `error`
+- `hello`;
+- `hello_challenge`;
+- `hello_proof`;
+- `hello_ack`;
+- `ping`;
+- `pong`;
+- `error`.
 
-Текущие feature flags:
+Текущие feature flags backend:
 
-- `room-core-v1`
-- `reconnect-v1`
-- `room-replication-v1`
-- `installation-proof-v1`
+- `room-core-v1`;
+- `reconnect-v1`;
+- `room-replication-v1`;
+- `installation-proof-v1`;
+- `room-privacy-v1`;
+- `room-admission-v1`;
+- `room-invite-v1`;
+- `room-template-permissions-v1`.
 
-## Room messages
+## Room settings
 
-### Создание
+Состояние комнаты содержит:
 
-client → `room_create`
+- `name`;
+- `visibility`: `VISIBLE` / `HIDDEN`;
+- `accessMode`: `OPEN` / `CLOSED`;
+- `passwordRequired`;
+- `manualApproval`;
+- default permissions и individual permission overrides.
+
+Пароль комнаты никогда не хранится в `RoomState` и не рассылается участникам открытым текстом.
+
+## Создание комнаты
+
+client → `room_create`:
 
 ```json
 {
   "roomId": "...",
   "participantId": "...",
-  "nickname": "..."
-}
-```
-
-server → `room_created`, затем `room_snapshot`.
-
-### Вход
-
-client → `room_join`
-
-server → `room_joined`.
-
-После мутации всем текущим участникам отправляются:
-
-1. `room_events`;
-2. `room_snapshot`.
-
-Полный snapshot после каждой мутации — намеренная страховка этапа 0. Позже snapshots можно сделать периодическими, сохранив event replication.
-
-### Переподключение
-
-После сетевого обрыва участник остаётся `RECONNECTING`. Новое соединение проходит обычный криптографический handshake, после чего клиент отправляет:
-
-client → `room_resume`
-
-```json
-{
-  "roomId": "...",
-  "participantId": "..."
-}
-```
-
-Backend проверяет совпадение installation identity. Успешный ответ: `room_resumed`.
-
-### Выход
-
-client → `room_leave`.
-
-### Административные команды
-
-client → `room_command`
-
-```json
-{
-  "roomId": "...",
-  "expectedRevision": 12,
-  "command": {
-    "type": "ban",
-    "targetParticipantId": "..."
+  "nickname": "...",
+  "settings": {
+    "name": "Комната",
+    "visibility": "VISIBLE",
+    "accessMode": "OPEN",
+    "passwordRequired": true,
+    "manualApproval": false
+  },
+  "password": "only-on-create-if-enabled",
+  "permissions": {
+    "CHAT": true,
+    "SERVICE_VIDEO": false
   }
 }
 ```
 
-`actorInstallationId` клиент не передаёт как доверенное поле. Backend берёт actor из уже аутентифицированного WebSocket-соединения.
+Backend создаёт salted PBKDF2 verifier пароля; plaintext не входит в snapshot. После создания отвечает `room_created`, затем `room_snapshot`.
 
-Поддерживаемые сейчас команды:
+## Вход и admission pipeline
+
+client → `room_join` передаёт `roomId`, `participantId`, `nickname`, а при необходимости `password` и `inviteToken`.
+
+Проверки выполняются сервером/локальным authoritative LAN-host в следующем порядке:
+
+1. ban;
+2. существование комнаты;
+3. пароль, если включён;
+4. invite token для `CLOSED` комнаты;
+5. ручное подтверждение, если включено.
+
+Если подтверждение не требуется — `room_joined` + `room_snapshot`.
+
+Если требуется подтверждение:
+
+- входящий клиент получает `room_join_pending`;
+- владелец/временный владелец получает pending request;
+- до подтверждения пользователь **не является участником комнаты** и не получает права комнаты;
+- администратор отправляет решение admission;
+- после принятия клиент получает полноценное участие и snapshot; после отказа — rejection.
+
+## Закрытые комнаты и приглашения
+
+`CLOSED` не означает «достаточно знать код». Для входа нужен отдельный invite token.
+
+Invite token:
+
+- генерируется только полномочным участником;
+- клиент может передавать его отдельно либо получать из ссылки-приглашения;
+- backend/LAN-host хранит только verifier/hash, достаточный для проверки;
+- обычная ссылка/код без invite token не обходят `CLOSED`.
+
+## Переподключение
+
+После сетевого обрыва участник остаётся `RECONNECTING`. Новое соединение получает новый `sessionId`, повторно проходит installation challenge/proof и отправляет `room_resume` для прежнего `participantId`.
+
+Backend/LAN-host сверяет installation identity. Успешный ответ: `room_resumed` + актуальный snapshot.
+
+## Выход
+
+client → `room_leave`.
+
+Краткий разрыв транспорта не эквивалентен `room_leave`.
+
+## Команды комнаты
+
+client → `room_command` содержит `roomId`, `expectedRevision` и команду. Actor не передаётся как доверенное поле: authoritative сторона берёт его из уже аутентифицированного соединения.
+
+Поддерживаются:
 
 - `kick`;
 - `ban`;
 - `unban`;
 - `transfer_ownership`;
 - `set_default_permission`;
-- `set_individual_permission`.
+- `set_individual_permission`;
+- `set_room_name`;
+- `set_visibility`;
+- `set_access_mode`;
+- `set_manual_approval`.
 
-При конфликте `expectedRevision` backend отвечает `REVISION_CONFLICT`.
+Смена/отключение пароля идёт отдельной авторизованной операцией, потому что пароль не является частью открытого snapshot.
 
-### Snapshot
+При конфликте `expectedRevision` authoritative сторона возвращает `REVISION_CONFLICT`.
 
-client → `room_snapshot_request` доступен только участнику комнаты.
+После подтверждённой мутации текущая реализация рассылает `room_events` и полный `room_snapshot`. Snapshot после каждой мутации пока сознательно оставлен как страховка согласованности ранней версии.
 
-server → `room_snapshot`.
+## Snapshot
 
-## Ограничения транспорта
+`room_snapshot_request` доступен только полноценному участнику комнаты. Ответ: `room_snapshot`.
 
-- клиентские WebSocket frames обязаны быть masked;
-- максимальный client text payload на backend: 256 KiB;
-- несовместимая версия протокола отклоняется;
+## Ограничения WebSocket transport
+
+- клиентские WebSocket frames masked;
+- максимальный client text payload backend: 256 KiB;
 - malformed JSON отклоняется;
+- несовместимый protocol major отклоняется до входа в комнату;
 - heartbeat закрывает stale connection;
-- TLS-проверка в Kotlin `wss`-клиенте не отключается.
+- TLS hostname verification в Kotlin `wss`-клиенте не отключается.
 
 ## LAN discovery
 
-Видимая LAN-комната периодически публикует небольшой multicast beacon `pupu-room-v1` с:
+LAN discovery использует multicast beacon `pupu-room-v1` с:
 
-- версией протокола;
+- protocol major/minor;
 - `roomId`;
 - названием;
-- TCP port будущего локального room transport;
+- TCP port room transport;
+- `hostInstallationId`;
+- visibility/access mode;
 - признаками password/approval.
 
-Beacon не является авторизацией и не даёт права на вход. Защищённый LAN room transport проектируется отдельно поверх уже общей room model.
+`VISIBLE` комнаты выводятся пользователю в разделе локальной сети. `HIDDEN` beacon может оставаться доступным внутреннему locator-механизму, чтобы вход по коду/ссылке работал без центрального сервера, но такая комната не попадает в обычный LAN-список. Поэтому `HIDDEN` — продуктовая скрытость из каталога, а не обещание сетевой невидимости от анализатора трафика в той же LAN.
+
+Beacon не является авторизацией.
 
 ## LAN secure transport v1
 
-LAN-room не зависит от internet backend.
-
-Discovery beacon `pupu-room-v1` содержит:
-
-- protocol major/minor;
-- room ID;
-- отображаемое имя;
-- TCP port;
-- `hostInstallationId`;
-- password/approval flags.
-
 После TCP connect выполняется `pupu-lan-secure-v1` handshake:
 
-1. client сообщает installation/session identity, public identity key, ephemeral P-256 public key и nonce;
+1. client сообщает installation/session identity, identity public key, ephemeral P-256 key и nonce;
 2. host отвечает собственной identity, ephemeral key, nonce и ECDSA-подписью transcript;
-3. client проверяет, что host identity совпадает с discovery beacon, проверяет подпись и подписывает тот же transcript;
+3. client проверяет host identity против discovery beacon и подпись, затем подписывает transcript;
 4. host проверяет client proof;
 5. стороны выводят directional keys через ECDH + HKDF-SHA256;
-6. дальнейшие JSON messages передаются только в AES-256-GCM frames.
+6. дальнейшие JSON messages передаются в AES-256-GCM frames.
 
-Каждое направление имеет независимые key/nonce-prefix и монотонный 64-bit sequence number. Кадр с неожиданным sequence number отклоняется.
+Каждое направление имеет независимые key/nonce-prefix и монотонный 64-bit sequence number. Неожиданный sequence number отклоняется.
 
-Room host является authoritative: actor критической команды берётся из аутентифицированной peer identity, а не из произвольного поля клиента.
+LAN-host является authoritative: права проверяются по аутентифицированной installation identity.
+
+Для автоматической host migration по уже защищённому каналу передаётся только служебный admission material, необходимый следующему authoritative host: password verifier и verifier/hash приглашений, а не plaintext password. Это позволяет LAN-комнате продолжить работу после смены transport-host без центрального сервера.
+
+## LAN host migration
+
+При потере transport-host клиенты используют последний authoritative snapshot и одну детерминированную election-функцию. Новый host восстанавливает комнату, переводит старые socket memberships в `RECONNECTING`, восстанавливает собственную membership и публикует новую advertisement. Остальные находят ожидаемую host identity и выполняют `resume`.
+
+Передача уже установленного защищённого LAN-канала из admission-клиента в долгоживущую room session выполняется без второго скрытого connect/resume; это исключает окно потери комнаты сразу после успешного входа.

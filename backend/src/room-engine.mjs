@@ -8,7 +8,7 @@ export class RoomRuleViolation extends Error {
   }
 }
 
-export function createRoomState({ roomId, owner, atMs }) {
+export function createRoomState({ roomId, owner, atMs, settings = defaultRoomSettings(), permissions = defaultPermissions() }) {
   return {
     id: roomId,
     lifecycle: 'ACTIVE',
@@ -16,8 +16,9 @@ export function createRoomState({ roomId, owner, atMs }) {
     temporaryOwnerInstallationId: null,
     participants: { [owner.id]: owner },
     bannedInstallations: [],
+    settings: normalizeRoomSettings(settings),
     permissions: {
-      defaults: defaultPermissions(),
+      defaults: normalizePermissionDefaults(permissions),
       individual: {},
     },
     sources: {},
@@ -52,6 +53,25 @@ export function decideRoomCommand(state, command, { gracePeriodMs = GRACE_PERIOD
       requireAdmin(state, command.actorInstallationId);
       return [{ type: 'installation_unbanned', installationId: command.targetInstallationId }];
     case 'transfer_ownership': return decideTransfer(state, command);
+    case 'set_room_name': {
+      requireSettingsPermission(state, command.actorInstallationId);
+      const name = normalizeRoomName(command.name);
+      return [{ type: 'room_name_changed', name }];
+    }
+    case 'set_visibility':
+      requireSettingsPermission(state, command.actorInstallationId);
+      requireEnum(command.visibility, ['VISIBLE', 'HIDDEN'], 'visibility');
+      return [{ type: 'visibility_changed', visibility: command.visibility }];
+    case 'set_access_mode':
+      requireSettingsPermission(state, command.actorInstallationId);
+      requireEnum(command.accessMode, ['OPEN', 'CLOSED'], 'accessMode');
+      return [{ type: 'access_mode_changed', accessMode: command.accessMode }];
+    case 'set_manual_approval':
+      requireSettingsPermission(state, command.actorInstallationId);
+      return [{ type: 'manual_approval_changed', required: Boolean(command.required) }];
+    case 'set_password_required':
+      requireSettingsPermission(state, command.actorInstallationId);
+      return [{ type: 'password_requirement_changed', required: Boolean(command.required) }];
     case 'set_default_permission':
       requireAdmin(state, command.actorInstallationId);
       requirePermissionName(command.permission);
@@ -212,6 +232,14 @@ function requireAdmin(state, installationId) {
   }
 }
 
+function requireSettingsPermission(state, installationId) {
+  const role = roleOf(state, installationId);
+  if (role === 'PRIMARY_OWNER' || role === 'TEMPORARY_OWNER') return;
+  const individual = state.permissions.individual[installationId]?.CHANGE_ROOM_SETTINGS;
+  const allowed = individual ?? state.permissions.defaults.CHANGE_ROOM_SETTINGS;
+  if (!allowed) throw new RoomRuleViolation('ROOM_SETTINGS_PERMISSION_REQUIRED', 'Room settings permission required');
+}
+
 function selectTemporaryOwner(participants) {
   const sorted = [...participants].sort((a, b) => a.joinedAtMs - b.joinedAtMs || a.installationId.localeCompare(b.installationId));
   return sorted[0]?.installationId ?? null;
@@ -250,6 +278,11 @@ export function applyRoomEvent(state, event) {
       break;
     case 'temporary_owner_changed': next = { ...state, temporaryOwnerInstallationId: event.installationId }; break;
     case 'primary_owner_changed': next = { ...state, primaryOwnerInstallationId: event.installationId }; break;
+    case 'room_name_changed': next = { ...state, settings: { ...state.settings, name: event.name } }; break;
+    case 'visibility_changed': next = { ...state, settings: { ...state.settings, visibility: event.visibility } }; break;
+    case 'access_mode_changed': next = { ...state, settings: { ...state.settings, accessMode: event.accessMode } }; break;
+    case 'manual_approval_changed': next = { ...state, settings: { ...state.settings, manualApproval: event.required } }; break;
+    case 'password_requirement_changed': next = { ...state, settings: { ...state.settings, passwordRequired: event.required } }; break;
     case 'default_permission_changed':
       next = { ...state, permissions: { ...state.permissions, defaults: { ...state.permissions.defaults, [event.permission]: event.allowed } } };
       break;
@@ -287,6 +320,45 @@ function defaultPermissions() {
   return result;
 }
 
+
+export function normalizePermissionDefaults(value = {}) {
+  const defaults = defaultPermissions();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults;
+  for (const permission of PERMISSIONS) {
+    if (Object.hasOwn(value, permission)) defaults[permission] = Boolean(value[permission]);
+  }
+  return defaults;
+}
+
 function requirePermissionName(permission) {
   if (!PERMISSIONS.includes(permission)) throw new RoomRuleViolation('BAD_PERMISSION', 'Unknown permission');
+}
+
+
+export function defaultRoomSettings() {
+  return { name: 'Комната', visibility: 'VISIBLE', accessMode: 'OPEN', passwordRequired: false, manualApproval: false };
+}
+
+export function normalizeRoomSettings(value = {}) {
+  const name = normalizeRoomName(value.name ?? 'Комната');
+  const visibility = value.visibility ?? 'VISIBLE';
+  const accessMode = value.accessMode ?? 'OPEN';
+  requireEnum(visibility, ['VISIBLE', 'HIDDEN'], 'visibility');
+  requireEnum(accessMode, ['OPEN', 'CLOSED'], 'accessMode');
+  return {
+    name, visibility, accessMode,
+    passwordRequired: Boolean(value.passwordRequired),
+    manualApproval: Boolean(value.manualApproval),
+  };
+}
+
+function normalizeRoomName(value) {
+  if (typeof value !== 'string') throw new RoomRuleViolation('BAD_ROOM_NAME', 'Invalid room name');
+  const name = value.trim();
+  if (name.length < 1 || name.length > 120) throw new RoomRuleViolation('BAD_ROOM_NAME', 'Invalid room name');
+  return name;
+}
+
+function requireEnum(value, allowed, field) {
+  if (!allowed.includes(value)) throw new RoomRuleViolation('BAD_ROOM_SETTING', `Invalid ${field}`);
 }

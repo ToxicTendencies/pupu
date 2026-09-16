@@ -4,103 +4,121 @@
 
 ## Этап 0 — фундамент
 
-**Статус: готов по критерию master-spec этапа 0.**
+**Статус: завершён по критерию master-spec.**
 
-Ядро комнаты, права, идентичность и сетевые сценарии можно автоматически проверять без полноценного UI. Дальнейшая платформенная интеграция Windows/Android относится к переходу к пользовательскому этапу 1 и последующим медиэтапам.
+Работают и автоматически проверяются: installation/session identity, server-authoritative комнаты, права, lifecycle/grace period, WebSocket backend, автоматический internet resume, защищённый LAN transport, LAN discovery, автоматическая LAN host migration, постоянное локальное хранение и Kotlin/Node conformance.
 
-### Готово
+## Этап 1 — комнаты
 
-- базовая структура проекта;
-- installation identity с локальной парой ключей P-256;
-- `installationId`, криптографически связанный с публичным ключом;
-- отдельная session identity на каждое подключение;
-- challenge/proof-аутентификация установки при WebSocket-подключении;
-- приватный ключ установки никогда не отправляется backend;
-- модель комнаты и жизненный цикл;
+**Статус: в работе; основная логика и Windows shell реализованы, Android shell реализован в исходниках, но ещё не подтверждён реальной Android-сборкой/устройством.**
+
+### Готово и автоматически проверено в общем коде/сетевом контуре
+
+- создание интернет- и LAN-комнат;
+- вход/выход;
+- вход по коду и ссылке;
+- видимая/скрытая комната;
+- открытая/закрытая комната;
+- отдельный invite token закрытой комнаты;
+- пароль;
+- ручное подтверждение входа;
+- композиция `hidden + closed + password + approval`;
+- pending admission не создаёт полноценного участника до принятия;
+- kick;
+- ban/unban;
 - основной и временный владелец;
-- детерминированный выбор временного владельца;
-- восстановление основного владельца после reconnect;
-- корректная работа, когда несколько участников одновременно находятся в `RECONNECTING`;
 - постоянная передача владения;
-- kick как выход без бана;
-- room-local ban/unban по installation identity;
 - общие и индивидуальные права;
-- reconnect как состояние, не мгновенный выход;
-- 10-минутный empty grace period;
-- модель универсального источника и его состояний;
-- versioned JSON envelope;
-- конфигурируемые backend endpoints;
-- connection state machine с отдельным `STARTING_BACKEND` для Layero;
-- in-memory и постоянные файловые хранилища identity/room snapshot;
-- файловое хранилище подходит для app-private каталога Android, AppData Windows и отдельной portable-папки;
-- dependency-free JSON codec;
-- dependency-free WebSocket-клиент на Kotlin/JVM APIs с `ws`/`wss`, TLS hostname verification, masking, ping/pong и frame limits;
-- Kotlin internet client: handshake, create/join/resume/leave, команды комнаты, snapshot request;
-- долгоживущий `InternetRoomSession` с автоматическим transport reconnect и `room_resume`;
-- защита от stale callbacks старого WebSocket после замены транспорта;
-- Layero-совместимый Node backend `/health` + `/ws`;
-- server-authoritative room engine;
-- сервер не доверяет заявленному клиентом actor/owner для критических действий;
-- room command/event replication через backend;
-- authoritative snapshot после каждой мутации как страховка этапа 0;
-- heartbeat и лимит сообщения;
-- UDP multicast discovery для видимых LAN-комнат;
-- version check в LAN beacon;
-- discovery beacon содержит identity текущего LAN transport host;
-- защищённый LAN TCP transport без центрального сервера;
-- mutual installation-identity proof в LAN;
-- ephemeral ECDH + AES-256-GCM для LAN сообщений;
-- локальный authoritative room host с проверкой прав;
-- LAN join/resume/leave/commands/snapshot и reconnect timeout;
-- автоматическая миграция LAN transport-host после внезапного ухода текущего host;
-- детерминированные election rounds с переходом к следующему кандидату, если предыдущий не появился;
-- новый LAN-host восстанавливает room snapshot и переводит потерянные transport memberships через `RECONNECTING`/`resume`;
-- автоматические reconnect-expiry timers для унаследованных reconnecting LAN-участников;
-- автоматические тесты Kotlin-ядра и Node backend;
-- сквозной тест настоящего Kotlin WebSocket-клиента против Node backend, включая принудительный обрыв и автоматический resume;
-- сквозной тест защищённого LAN client ↔ local host;
-- трёхсторонний тест автоматической LAN host migration;
-- автоматический failover primary backend → fallback endpoints;
-- общий machine-readable conformance fixture для Kotlin и Node room engine.
+- настройка названия/видимости/access mode/manual approval;
+- смена и отключение пароля;
+- локальный гостевой профиль;
+- шаблон «Новые комнаты» с приватностью, admission и default permissions;
+- пароль намеренно не сохраняется в шаблоне;
+- скрытая LAN-комната не показывается в обычном списке, но разрешается по коду/ссылке;
+- автоматический LAN host migration работает через реальный пользовательский controller;
+- отдельное UX-состояние `STARTING_BACKEND` / «Запускаем сервер комнаты…»;
+- protocol `1.2`.
 
-### Осознанно остаётся платформенным/следующим этапам
+### Windows shell
 
-- Android должен держать `WifiManager.MulticastLock` во время multicast discovery/advertising;
-- полноценные Windows и Android application modules и пользовательский UI создаются на этапе 1;
-- источники пока представлены архитектурной моделью; их запуск/ownership/медиа реализуются на соответствующих этапах;
-- conformance fixtures будут расширяться вместе с новыми командами;
-- CI на чистом runner будет добавлен после появления application targets.
+Реализован запускаемый development-клиент на Swing поверх общего controller:
 
-## Следующий этап
-
-**Этап 1 — комнаты.**
-
-Ближайшая разработка:
-
-- application shell для Windows и Android поверх общего `core`;
-- создание/вход/выход комнаты;
-- LAN список без ручного IP;
-- ссылка/код интернет-комнаты;
-- модель видимости и доступа;
-- пароль и ручное подтверждение;
-- пользовательское управление правами;
+- главная;
+- LAN-список;
+- создание и вход;
+- комната и участники;
+- отображение основного/временного владельца;
+- заявки на вход;
+- приглашения и копирование ссылки;
+- настройки комнаты и пароль;
+- общие/индивидуальные права;
 - kick/ban/unban;
-- передача основного владения;
-- UI состояний подключения, включая «Запускаем сервер комнаты…».
+- передача владения;
+- профиль;
+- шаблон «Новые комнаты»;
+- обычное AppData-хранилище;
+- portable-хранилище `data/` рядом с приложением при `--portable`.
 
-## Проверено автоматически
+Development JAR собирается скриптом `scripts/build-desktop-dev.sh`. Это **не финальный installer/portable package** и пока требует JVM.
 
-Текущая команда:
+### Android shell
+
+Добавлен модуль `android-app` на том же `core` + `client-common` controller. В исходниках реализованы:
+
+- создание/вход интернет- и LAN-комнат;
+- список LAN-комнат;
+- runtime-запрос доступа к локальной сети только при LAN-действии;
+- `WifiManager.MulticastLock`;
+- профиль;
+- шаблон «Новые комнаты»;
+- комната, роли и участники;
+- pending admission;
+- приглашения;
+- настройки комнаты и пароля;
+- общие/индивидуальные права;
+- kick/ban/unban;
+- передача владения.
+
+Текущая рабочая среда не содержит Android SDK/Gradle executable, поэтому **APK здесь ещё не собран и Android shell нельзя считать platform-verified**. Это следующий обязательный контроль до завершения этапа 1.
+
+Для target SDK 37 предусмотрено runtime-разрешение `ACCESS_LOCAL_NETWORK`; multicast lock остаётся отдельным системным требованием Android.
+
+## Исправленные пограничные дефекты этапа 1
+
+- убран второй скрытый LAN reconnect сразу после успешного join: рабочий защищённый канал передаётся долгоживущей session;
+- устранено перезаписывание нового authoritative snapshot устаревшим snapshot во время этой передачи;
+- устранён shutdown race, при котором LAN reader мог попытаться запустить миграцию после остановки executor;
+- исправлен integration-test cleanup: Node backend теперь гарантированно завершается и не остаётся фоновым процессом.
+
+## Автоматическая проверка текущего JVM/backend среза
+
+Команда:
 
 ```bash
 ./scripts/verify-all.sh
 ```
 
-Ожидаемый результат:
+Проверяет:
 
 - `CORE_VERIFICATION_OK`;
 - `CONFORMANCE_KOTLIN_OK`;
 - `LAN_NETWORK_INTEGRATION_OK`;
+- `LAN_ADMISSION_INTEGRATION_OK`;
+- `CLIENT_CONTROLLER_INTEGRATION_OK`;
+- `CLIENT_PREFERENCES_OK`;
+- `CLIENT_ADMISSION_INTEGRATION_OK`;
 - `LAN_HOST_MIGRATION_OK`;
-- 8/8 Node tests;
+- Node backend: 9/9 tests;
 - `NETWORK_INTEGRATION_OK`.
+
+## Что ещё нужно для завершения этапа 1
+
+- реально собрать Android app с Android SDK 37 и устранить возможные platform/build issues;
+- прогнать Windows ↔ Android, Android ↔ Windows и Android ↔ Android на устройствах/эмуляторах;
+- проверить Android LAN discovery/permission/multicast на реальных версиях ОС;
+- подключить фактический Layero endpoint вместо локального development backend и проверить cold start;
+- упаковать Windows в настоящий installer и self-contained portable distribution;
+- зарегистрировать/проверить открытие room links на платформах;
+- финальная UX-полировка Stage-1 экранов после функциональной проверки.
+
+Этап 2 (чат) не следует считать начатым до завершения этих контрольных пунктов этапа 1.

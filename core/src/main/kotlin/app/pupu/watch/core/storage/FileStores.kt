@@ -13,6 +13,9 @@ import app.pupu.watch.core.room.Participant
 import app.pupu.watch.core.room.Presence
 import app.pupu.watch.core.room.RoomLifecycle
 import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.RoomSettings
+import app.pupu.watch.core.room.RoomVisibility
+import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.source.ContentSource
 import app.pupu.watch.core.source.SourceState
 import app.pupu.watch.core.source.SourceType
@@ -64,7 +67,8 @@ class FileRoomSnapshotStore(private val directory: File) : RoomSnapshotStore {
         val file = roomFile(roomId)
         if (!file.isFile) return null
         val p = Properties().also { FileInputStream(file).use(it::load) }
-        if (p.getProperty("format") != ROOM_FORMAT) return null
+        val format = p.getProperty("format")
+        if (format != ROOM_FORMAT && format != LEGACY_ROOM_FORMAT) return null
         return decodeRoom(p)
     }
 
@@ -89,6 +93,11 @@ class FileRoomSnapshotStore(private val directory: File) : RoomSnapshotStore {
         state.emptySinceMs?.let { setProperty("emptySinceMs", it.toString()) }
         setProperty("createdAtMs", state.createdAtMs.toString())
         setProperty("revision", state.revision.toString())
+        setProperty("settings.name", state.settings.name)
+        setProperty("settings.visibility", state.settings.visibility.name)
+        setProperty("settings.accessMode", state.settings.accessMode.name)
+        setProperty("settings.passwordRequired", state.settings.passwordRequired.toString())
+        setProperty("settings.manualApproval", state.settings.manualApproval.toString())
 
         val participants = state.participants.values.sortedBy { it.id.value }
         setProperty("participants.count", participants.size.toString())
@@ -178,6 +187,13 @@ class FileRoomSnapshotStore(private val directory: File) : RoomSnapshotStore {
             temporaryOwnerInstallationId = p.optional("temporaryOwner")?.let(::InstallationId),
             participants = participants,
             bannedInstallations = bans,
+            settings = RoomSettings(
+                name = p.optional("settings.name") ?: "Комната",
+                visibility = p.optional("settings.visibility")?.let(RoomVisibility::valueOf) ?: RoomVisibility.VISIBLE,
+                accessMode = p.optional("settings.accessMode")?.let(RoomAccessMode::valueOf) ?: RoomAccessMode.OPEN,
+                passwordRequired = p.optional("settings.passwordRequired")?.toBooleanStrict() ?: false,
+                manualApproval = p.optional("settings.manualApproval")?.toBooleanStrict() ?: false,
+            ),
             permissions = PermissionPolicy(defaults, individual.mapValues { it.value.toMap() }),
             sources = sources,
             emptySinceMs = p.optional("emptySinceMs")?.toLong(),
@@ -186,7 +202,10 @@ class FileRoomSnapshotStore(private val directory: File) : RoomSnapshotStore {
         )
     }
 
-    companion object { private const val ROOM_FORMAT = "pupu-room-snapshot-v1" }
+    companion object {
+        private const val ROOM_FORMAT = "pupu-room-snapshot-v2"
+        private const val LEGACY_ROOM_FORMAT = "pupu-room-snapshot-v1"
+    }
 }
 
 private fun atomicStore(file: File, properties: Properties) {
