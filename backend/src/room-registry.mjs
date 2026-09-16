@@ -1,6 +1,6 @@
 import { createRoomState, handleRoomCommand, RoomRuleViolation } from './room-engine.mjs';
 
-const RECONNECT_TIMEOUT_MS = 20_000;
+const RECONNECT_TIMEOUT_MS = 35_000;
 const ROOM_GRACE_PERIOD_MS = 10 * 60 * 1000;
 
 export class RoomRegistry {

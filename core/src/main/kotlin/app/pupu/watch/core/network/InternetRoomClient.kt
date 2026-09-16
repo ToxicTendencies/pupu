@@ -20,6 +20,10 @@ fun interface RoomWireListener {
     fun onMessage(message: WireMessage)
 }
 
+fun interface ConnectionStateListener {
+    fun onStateChanged(state: ConnectionState)
+}
+
 data class WireMessage(
     val type: String,
     val messageId: String,
@@ -34,6 +38,7 @@ class InternetRoomClient(
     private val sessionId: SessionId,
     private val identityService: IdentityService = IdentityService(),
     private val listener: RoomWireListener = RoomWireListener {},
+    private val stateListener: ConnectionStateListener = ConnectionStateListener {},
 ) : AutoCloseable {
     private val endpointUri = URI(endpoint)
     private val authenticated = CountDownLatch(1)
@@ -44,9 +49,15 @@ class InternetRoomClient(
     @Volatile var connectionState: ConnectionState = ConnectionState.DISCONNECTED
         private set
 
+    private fun setConnectionState(value: ConnectionState) {
+        if (connectionState == value) return
+        connectionState = value
+        stateListener.onStateChanged(value)
+    }
+
     fun connectAndAuthenticate(timeoutMs: Long = 15_000) {
         check(connectionState == ConnectionState.DISCONNECTED || connectionState == ConnectionState.FAILED)
-        connectionState = ConnectionState.CONNECTING
+        setConnectionState(ConnectionState.CONNECTING)
         webSocket = SimpleWebSocketClient(endpointUri, object : WebSocketListener {
             override fun onOpen() {
                 sendEnvelope("hello", mapOf(
@@ -59,14 +70,14 @@ class InternetRoomClient(
             override fun onText(text: String) {
                 runCatching { handleIncoming(text) }.onFailure {
                     failure.compareAndSet(null, it)
-                    connectionState = ConnectionState.FAILED
+                    setConnectionState(if (connectionState == ConnectionState.CONNECTED) ConnectionState.RECONNECTING else ConnectionState.FAILED)
                     authenticated.countDown()
                 }
             }
 
             override fun onClosed(code: Int, reason: String) {
-                if (connectionState == ConnectionState.CONNECTED) connectionState = ConnectionState.RECONNECTING
-                else if (connectionState != ConnectionState.DISCONNECTED) connectionState = ConnectionState.FAILED
+                if (connectionState == ConnectionState.CONNECTED) setConnectionState(ConnectionState.RECONNECTING)
+                else if (connectionState != ConnectionState.DISCONNECTED) setConnectionState(ConnectionState.FAILED)
                 if (connectionState == ConnectionState.FAILED) {
                     failure.compareAndSet(null, IllegalStateException("WebSocket closed: $code $reason"))
                     authenticated.countDown()
@@ -75,18 +86,18 @@ class InternetRoomClient(
 
             override fun onFailure(error: Throwable) {
                 failure.compareAndSet(null, error)
-                connectionState = ConnectionState.FAILED
+                setConnectionState(if (connectionState == ConnectionState.CONNECTED) ConnectionState.RECONNECTING else ConnectionState.FAILED)
                 authenticated.countDown()
             }
         })
         try {
             webSocket.connect()
         } catch (t: Throwable) {
-            connectionState = ConnectionState.FAILED
+            setConnectionState(ConnectionState.FAILED)
             throw t
         }
         if (!authenticated.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-            connectionState = ConnectionState.FAILED
+            setConnectionState(ConnectionState.FAILED)
             close()
             throw IllegalStateException("Backend authentication timed out")
         }
@@ -136,8 +147,13 @@ class InternetRoomClient(
         return RoomWireCodec.decodeSnapshot(message.payload)
     }
 
+    /** Abruptly drops only the transport; used by reconnect orchestration and integration tests. */
+    internal fun abortTransport() {
+        if (::webSocket.isInitialized) webSocket.abort()
+    }
+
     override fun close() {
-        connectionState = ConnectionState.DISCONNECTED
+        setConnectionState(ConnectionState.DISCONNECTED)
         if (::webSocket.isInitialized) webSocket.close()
     }
 
@@ -161,7 +177,7 @@ class InternetRoomClient(
                 sendEnvelope("hello_proof", mapOf("signature" to signature))
             }
             "hello_ack" -> {
-                connectionState = ConnectionState.CONNECTED
+                setConnectionState(ConnectionState.CONNECTED)
                 authenticated.countDown()
                 publish(WireMessage(type, messageId, payload, sentAtMs))
             }
@@ -172,7 +188,7 @@ class InternetRoomClient(
                     val code = payload.optionalString("code") ?: "AUTH_ERROR"
                     val detail = payload.optionalString("message") ?: "Authentication failed"
                     failure.compareAndSet(null, IllegalStateException("$code: $detail"))
-                    connectionState = ConnectionState.FAILED
+                    setConnectionState(if (connectionState == ConnectionState.CONNECTED) ConnectionState.RECONNECTING else ConnectionState.FAILED)
                     authenticated.countDown()
                 }
             }

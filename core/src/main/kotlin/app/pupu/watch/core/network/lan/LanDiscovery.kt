@@ -113,8 +113,11 @@ class LanRoomBrowser(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         val group = InetAddress.getByName(GROUP)
-        val s = MulticastSocket(PORT).also {
+        val s = MulticastSocket(null).also {
+            // Must be configured before bind so multiple room browsers/migration waiters can
+            // coexist on Windows/Android on the same multicast discovery port.
             it.reuseAddress = true
+            it.bind(InetSocketAddress(PORT))
             @Suppress("DEPRECATION")
             it.joinGroup(group)
         }

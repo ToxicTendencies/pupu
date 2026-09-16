@@ -7,6 +7,7 @@ KOTLIN_TEST_JAR="${TMPDIR:-/tmp}/pupu-kotlin-tests-all.jar"
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.CoreVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.ConformanceVerificationKt "$ROOT/conformance/room-core-v1.json"
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanNetworkIntegrationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanHostMigrationIntegrationKt
 
 (cd "$ROOT/backend" && npm test)
 

@@ -22,14 +22,20 @@ fun interface LanRoomWireListener {
     fun onMessage(message: Map<String, Any?>)
 }
 
+fun interface LanDisconnectListener {
+    fun onDisconnected()
+}
+
 class LanRoomClient(
     private val address: InetAddress,
     private val advertisement: LanRoomAdvertisement,
     private val identity: LocalIdentity,
     private val sessionId: SessionId,
     private val listener: LanRoomWireListener = LanRoomWireListener {},
+    private val disconnectListener: LanDisconnectListener = LanDisconnectListener {},
 ) : AutoCloseable {
     private val running = AtomicBoolean(false)
+    private val closing = AtomicBoolean(false)
     private val inbox = LinkedBlockingQueue<Map<String, Any?>>()
     private var channel: LanSecureChannel? = null
     private var readerThread: Thread? = null
@@ -56,7 +62,8 @@ class LanRoomClient(
                 } catch (_: java.io.EOFException) {
                 } catch (_: java.net.SocketException) {
                 } finally {
-                    running.set(false)
+                    val wasRunning = running.getAndSet(false)
+                    if (wasRunning && !closing.get()) disconnectListener.onDisconnected()
                 }
             }
         } catch (e: Throwable) {
@@ -130,6 +137,7 @@ class LanRoomClient(
     }
 
     override fun close() {
+        closing.set(true)
         running.set(false)
         runCatching { channel?.close() }
         readerThread?.interrupt()
@@ -140,8 +148,11 @@ class LanRoomClient(
 
 object LanHostElection {
     /** Candidate used when a LAN transport host must be re-established from an existing room snapshot. */
-    fun preferredHost(state: RoomState): app.pupu.watch.core.InstallationId? {
-        val connected = state.connectedParticipants()
+    fun preferredHost(
+        state: RoomState,
+        excludedInstallations: Set<app.pupu.watch.core.InstallationId> = emptySet(),
+    ): app.pupu.watch.core.InstallationId? {
+        val connected = state.connectedParticipants().filter { it.installationId !in excludedInstallations }
         if (connected.isEmpty()) return null
         connected.firstOrNull { it.installationId == state.primaryOwnerInstallationId }?.let { return it.installationId }
         state.temporaryOwnerInstallationId?.let { temporary ->

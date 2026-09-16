@@ -69,6 +69,12 @@ class SimpleWebSocketClient(
 
     override fun close() { close(1000, "") }
 
+    /** Closes the underlying socket without a WebSocket close frame, modelling a real network loss. */
+    fun abort() {
+        if (closed) return
+        closeSilently()
+    }
+
     fun close(code: Int, reason: String) {
         if (closed) return
         runCatching {

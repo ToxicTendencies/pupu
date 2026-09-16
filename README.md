@@ -4,7 +4,7 @@
 
 ## Текущий срез
 
-- `core/` — общее Kotlin-ядро: криптографическая installation identity, session identity, комнаты, роли, права, reconnect, хранение, JSON/wire codec, WebSocket-клиент и LAN discovery.
+- `core/` — общее Kotlin-ядро: криптографическая installation identity, session identity, комнаты, роли, права, хранение, WebSocket/LAN transport, автоматический internet resume и LAN host migration.
 - `backend/` — Node.js backend для Layero: `/health`, WebSocket, криптографический handshake, heartbeat, authoritative room engine и репликация состояния комнаты.
 - `protocol/` — версия и описание независимого сетевого контракта.
 - `docs/` — архитектура, продуктовые решения и фактический статус.
@@ -24,8 +24,9 @@ Backend не передаёт видеопоток YouTube/VK. Он отвеча
 1. проверку Kotlin-ядра;
 2. общий Kotlin/Node conformance-сценарий правил комнаты;
 3. защищённый LAN client ↔ local host integration test;
-4. Node-тесты backend;
-5. настоящий интеграционный сценарий Kotlin-клиент ↔ WebSocket backend, включая fallback endpoint.
+4. трёхсторонний тест автоматической LAN host migration;
+5. Node-тесты backend;
+6. настоящий интеграционный сценарий Kotlin-клиент ↔ WebSocket backend, включая fallback endpoint и автоматический resume после принудительного обрыва.
 
 `verify-core.sh` использует установленный `kotlinc`, поэтому не зависит от Gradle. Gradle-конфигурация остаётся основной конфигурацией проекта для IDE и будущих клиентских приложений.
 

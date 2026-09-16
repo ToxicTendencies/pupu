@@ -4,6 +4,10 @@
 
 ## Этап 0 — фундамент
 
+**Статус: готов по критерию master-spec этапа 0.**
+
+Ядро комнаты, права, идентичность и сетевые сценарии можно автоматически проверять без полноценного UI. Дальнейшая платформенная интеграция Windows/Android относится к переходу к пользовательскому этапу 1 и последующим медиэтапам.
+
 ### Готово
 
 - базовая структура проекта;
@@ -30,8 +34,10 @@
 - in-memory и постоянные файловые хранилища identity/room snapshot;
 - файловое хранилище подходит для app-private каталога Android, AppData Windows и отдельной portable-папки;
 - dependency-free JSON codec;
-- dependency-free WebSocket-клиент на Kotlin/JVM APIs с `ws`/`wss`, TLS-проверкой, masking, ping/pong и frame limits;
+- dependency-free WebSocket-клиент на Kotlin/JVM APIs с `ws`/`wss`, TLS hostname verification, masking, ping/pong и frame limits;
 - Kotlin internet client: handshake, create/join/resume/leave, команды комнаты, snapshot request;
+- долгоживущий `InternetRoomSession` с автоматическим transport reconnect и `room_resume`;
+- защита от stale callbacks старого WebSocket после замены транспорта;
 - Layero-совместимый Node backend `/health` + `/ws`;
 - server-authoritative room engine;
 - сервер не доверяет заявленному клиентом actor/owner для критических действий;
@@ -46,28 +52,41 @@
 - ephemeral ECDH + AES-256-GCM для LAN сообщений;
 - локальный authoritative room host с проверкой прав;
 - LAN join/resume/leave/commands/snapshot и reconnect timeout;
-- базовый детерминированный выбор кандидата на LAN host migration;
+- автоматическая миграция LAN transport-host после внезапного ухода текущего host;
+- детерминированные election rounds с переходом к следующему кандидату, если предыдущий не появился;
+- новый LAN-host восстанавливает room snapshot и переводит потерянные transport memberships через `RECONNECTING`/`resume`;
+- автоматические reconnect-expiry timers для унаследованных reconnecting LAN-участников;
 - автоматические тесты Kotlin-ядра и Node backend;
-- сквозной тест настоящего Kotlin WebSocket-клиента против Node backend;
+- сквозной тест настоящего Kotlin WebSocket-клиента против Node backend, включая принудительный обрыв и автоматический resume;
 - сквозной тест защищённого LAN client ↔ local host;
+- трёхсторонний тест автоматической LAN host migration;
 - автоматический failover primary backend → fallback endpoints;
 - общий machine-readable conformance fixture для Kotlin и Node room engine.
 
-### Частично
+### Осознанно остаётся платформенным/следующим этапам
 
-- LAN host migration: выбор кандидата определён, но автоматический перенос transport-host после внезапного ухода текущего host ещё не завершён;
-- Android LAN: общий discovery-код есть, но Android-клиент должен держать `WifiManager.MulticastLock` во время поиска/объявления;
-- источники: модель есть, бизнес-логика запуска/ownership добавляется на соответствующих этапах;
-- conformance Kotlin ↔ Node: общий fixture уже введён; покрытие будет расширяться по мере добавления новых команд;
-- Gradle-конфигурация существует, но полноценные Android/Windows application targets ещё не созданы.
+- Android должен держать `WifiManager.MulticastLock` во время multicast discovery/advertising;
+- полноценные Windows и Android application modules и пользовательский UI создаются на этапе 1;
+- источники пока представлены архитектурной моделью; их запуск/ownership/медиа реализуются на соответствующих этапах;
+- conformance fixtures будут расширяться вместе с новыми командами;
+- CI на чистом runner будет добавлен после появления application targets.
 
-### Ещё не завершено в фундаменте
+## Следующий этап
 
-- автоматическая миграция LAN transport-host после внезапного ухода устройства-хоста;
-- автоматический reconnect internet-session после уже установленного соединения с resume комнаты;
-- полноценные Android/Windows application modules;
-- расширение conformance fixtures новыми командами по мере разработки;
-- CI должен быть проверен на чистом runner после добавления application targets.
+**Этап 1 — комнаты.**
+
+Ближайшая разработка:
+
+- application shell для Windows и Android поверх общего `core`;
+- создание/вход/выход комнаты;
+- LAN список без ручного IP;
+- ссылка/код интернет-комнаты;
+- модель видимости и доступа;
+- пароль и ручное подтверждение;
+- пользовательское управление правами;
+- kick/ban/unban;
+- передача основного владения;
+- UI состояний подключения, включая «Запускаем сервер комнаты…».
 
 ## Проверено автоматически
 
@@ -82,5 +101,6 @@
 - `CORE_VERIFICATION_OK`;
 - `CONFORMANCE_KOTLIN_OK`;
 - `LAN_NETWORK_INTEGRATION_OK`;
+- `LAN_HOST_MIGRATION_OK`;
 - 8/8 Node tests;
 - `NETWORK_INTEGRATION_OK`.

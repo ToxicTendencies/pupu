@@ -72,6 +72,11 @@ class LanRoomHost(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        // A host created during LAN migration can inherit participants that were already marked
+        // RECONNECTING when the previous transport vanished. They need the same expiry semantics
+        // as participants whose sockets are lost while this host is running.
+        val initialReconnecting = snapshot().participants.values.filter { it.presence == Presence.RECONNECTING }
+        for (participant in initialReconnecting) scheduleReconnectExpiry(participant.id, participant.sessionId)
         thread(name = "pupu-lan-room-host", isDaemon = true) {
             while (running.get()) {
                 try {
@@ -234,17 +239,21 @@ class LanRoomHost(
                 state = engine.handle(state, RoomCommand.ConnectionLost(participantId, System.currentTimeMillis()))
             }
             broadcastSnapshot()
-            scheduler.schedule({
-                runCatching {
-                    synchronized(lock) {
-                        val participant = state.participants[participantId] ?: return@synchronized
-                        if (participant.presence != Presence.RECONNECTING || participant.sessionId != lostSession) return@synchronized
-                        state = engine.handle(state, RoomCommand.ReconnectExpired(participantId, System.currentTimeMillis()))
-                    }
-                    broadcastSnapshot()
-                }
-            }, options.reconnectTimeoutMs, TimeUnit.MILLISECONDS)
+            scheduleReconnectExpiry(participantId, lostSession)
         }
+    }
+
+    private fun scheduleReconnectExpiry(participantId: ParticipantId, expectedSession: SessionId) {
+        scheduler.schedule({
+            runCatching {
+                synchronized(lock) {
+                    val participant = state.participants[participantId] ?: return@synchronized
+                    if (participant.presence != Presence.RECONNECTING || participant.sessionId != expectedSession) return@synchronized
+                    state = engine.handle(state, RoomCommand.ReconnectExpired(participantId, System.currentTimeMillis()))
+                }
+                broadcastSnapshot()
+            }
+        }, options.reconnectTimeoutMs, TimeUnit.MILLISECONDS)
     }
 
     private fun broadcastSnapshot() {

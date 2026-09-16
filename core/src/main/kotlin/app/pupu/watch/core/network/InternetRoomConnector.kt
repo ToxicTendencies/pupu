@@ -36,11 +36,12 @@ class InternetRoomConnector(
         identity: LocalIdentity,
         timeoutPerEndpointMs: Long = 8_000,
         listener: RoomWireListener = RoomWireListener {},
+        stateListener: ConnectionStateListener = ConnectionStateListener {},
     ): ConnectedInternetRoomClient {
         val failures = mutableListOf<EndpointAttemptFailure>()
         for (endpoint in endpoints.all()) {
             val sessionId = identityService.createSessionId()
-            val client = InternetRoomClient(endpoint, identity, sessionId, identityService, listener)
+            val client = InternetRoomClient(endpoint, identity, sessionId, identityService, listener, stateListener)
             try {
                 client.connectAndAuthenticate(timeoutPerEndpointMs)
                 return ConnectedInternetRoomClient(endpoint, sessionId, client)
