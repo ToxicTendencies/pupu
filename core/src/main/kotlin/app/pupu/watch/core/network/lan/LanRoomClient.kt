@@ -1,0 +1,152 @@
+package app.pupu.watch.core.network.lan
+
+import app.pupu.watch.core.ParticipantId
+import app.pupu.watch.core.RoomId
+import app.pupu.watch.core.SessionId
+import app.pupu.watch.core.identity.IdentityService
+import app.pupu.watch.core.identity.LocalIdentity
+import app.pupu.watch.core.network.RoomWireCodec
+import app.pupu.watch.core.network.asObject
+import app.pupu.watch.core.network.string
+import app.pupu.watch.core.room.RoomState
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+fun interface LanRoomWireListener {
+    fun onMessage(message: Map<String, Any?>)
+}
+
+class LanRoomClient(
+    private val address: InetAddress,
+    private val advertisement: LanRoomAdvertisement,
+    private val identity: LocalIdentity,
+    private val sessionId: SessionId,
+    private val listener: LanRoomWireListener = LanRoomWireListener {},
+) : AutoCloseable {
+    private val running = AtomicBoolean(false)
+    private val inbox = LinkedBlockingQueue<Map<String, Any?>>()
+    private var channel: LanSecureChannel? = null
+    private var readerThread: Thread? = null
+
+    fun connect(timeoutMs: Int = 5_000) {
+        check(running.compareAndSet(false, true)) { "LAN client already connected" }
+        val socket = Socket()
+        try {
+            socket.connect(InetSocketAddress(address, advertisement.tcpPort), timeoutMs)
+            channel = LanSecureChannel.connect(
+                socket,
+                identity,
+                sessionId,
+                advertisement.hostInstallationId,
+                IdentityService(),
+            )
+            readerThread = thread(name = "pupu-lan-room-client", isDaemon = true) {
+                try {
+                    while (running.get()) {
+                        val message = channel?.receive() ?: break
+                        inbox.offer(message)
+                        listener.onMessage(message)
+                    }
+                } catch (_: java.io.EOFException) {
+                } catch (_: java.net.SocketException) {
+                } finally {
+                    running.set(false)
+                }
+            }
+        } catch (e: Throwable) {
+            running.set(false)
+            runCatching { socket.close() }
+            throw e
+        }
+    }
+
+    fun join(roomId: RoomId, participantId: ParticipantId, nickname: String) = send("room_join", mapOf(
+        "roomId" to roomId.value,
+        "participantId" to participantId.value,
+        "nickname" to nickname,
+    ))
+
+    fun resume(roomId: RoomId, participantId: ParticipantId) = send("room_resume", mapOf(
+        "roomId" to roomId.value,
+        "participantId" to participantId.value,
+    ))
+
+    fun leave(roomId: RoomId, participantId: ParticipantId) = send("room_leave", mapOf(
+        "roomId" to roomId.value,
+        "participantId" to participantId.value,
+    ))
+
+    fun roomCommand(
+        roomId: RoomId,
+        participantId: ParticipantId,
+        command: Map<String, Any?>,
+        expectedRevision: Long? = null,
+    ) = send("room_command", buildMap {
+        put("roomId", roomId.value)
+        put("participantId", participantId.value)
+        put("command", command)
+        if (expectedRevision != null) put("expectedRevision", expectedRevision)
+    })
+
+    fun requestSnapshot(roomId: RoomId) = send("room_snapshot_request", mapOf("roomId" to roomId.value))
+
+    fun ping() = send("ping", emptyMap())
+
+    fun awaitMessage(type: String, timeoutMs: Long = 5_000): Map<String, Any?>? {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val skipped = mutableListOf<Map<String, Any?>>()
+        try {
+            while (true) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) return null
+                val message = inbox.poll(remaining, TimeUnit.NANOSECONDS) ?: return null
+                if (message["type"] == type) return message
+                skipped += message
+            }
+        } finally {
+            skipped.forEach(inbox::offer)
+        }
+    }
+
+    fun decodeSnapshot(message: Map<String, Any?>): RoomState {
+        require(message.string("type") == "room_snapshot")
+        return RoomWireCodec.decodeSnapshot(message["payload"].asObject("payload"))
+    }
+
+    private fun send(type: String, payload: Map<String, Any?>) {
+        check(running.get()) { "LAN client is not connected" }
+        channel?.send(linkedMapOf(
+            "messageId" to UUID.randomUUID().toString(),
+            "sentAtMs" to System.currentTimeMillis(),
+            "type" to type,
+            "payload" to payload,
+        )) ?: error("LAN secure channel is not ready")
+    }
+
+    override fun close() {
+        running.set(false)
+        runCatching { channel?.close() }
+        readerThread?.interrupt()
+        readerThread = null
+        channel = null
+    }
+}
+
+object LanHostElection {
+    /** Candidate used when a LAN transport host must be re-established from an existing room snapshot. */
+    fun preferredHost(state: RoomState): app.pupu.watch.core.InstallationId? {
+        val connected = state.connectedParticipants()
+        if (connected.isEmpty()) return null
+        connected.firstOrNull { it.installationId == state.primaryOwnerInstallationId }?.let { return it.installationId }
+        state.temporaryOwnerInstallationId?.let { temporary ->
+            connected.firstOrNull { it.installationId == temporary }?.let { return temporary }
+        }
+        return connected.sortedWith(compareBy({ it.joinedAtMs }, { it.installationId.value })).first().installationId
+    }
+}

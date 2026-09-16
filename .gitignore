@@ -1,0 +1,9 @@
+.gradle/
+build/
+**/build/
+.idea/
+*.iml
+.DS_Store
+node_modules/
+.env
+.layero/project.json

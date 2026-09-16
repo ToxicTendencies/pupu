@@ -1,0 +1,292 @@
+const GRACE_PERIOD_MS = 10 * 60 * 1000;
+
+export class RoomRuleViolation extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'RoomRuleViolation';
+    this.code = code;
+  }
+}
+
+export function createRoomState({ roomId, owner, atMs }) {
+  return {
+    id: roomId,
+    lifecycle: 'ACTIVE',
+    primaryOwnerInstallationId: owner.installationId,
+    temporaryOwnerInstallationId: null,
+    participants: { [owner.id]: owner },
+    bannedInstallations: [],
+    permissions: {
+      defaults: defaultPermissions(),
+      individual: {},
+    },
+    sources: {},
+    emptySinceMs: null,
+    createdAtMs: atMs,
+    revision: 1,
+  };
+}
+
+export function handleRoomCommand(state, command, { gracePeriodMs = GRACE_PERIOD_MS } = {}) {
+  const events = decideRoomCommand(state, command, { gracePeriodMs });
+  let next = state;
+  for (const event of events) next = applyRoomEvent(next, event);
+  return { state: next, events };
+}
+
+export function decideRoomCommand(state, command, { gracePeriodMs = GRACE_PERIOD_MS } = {}) {
+  if (state.lifecycle === 'DESTROYED' && command.type !== 'tick') {
+    throw new RoomRuleViolation('ROOM_DESTROYED', 'Room is destroyed');
+  }
+  switch (command.type) {
+    case 'join': return decideJoin(state, command, gracePeriodMs);
+    case 'leave': return decideLeave(state, command.participantId, command.atMs);
+    case 'connection_lost': return decideConnectionLost(state, command);
+    case 'reconnect_expired': return decideReconnectExpired(state, command);
+    case 'reconnect': return decideReconnect(state, command);
+    case 'kick':
+      requireAdmin(state, command.actorInstallationId);
+      return decideLeave(state, command.targetParticipantId, command.atMs);
+    case 'ban': return decideBan(state, command);
+    case 'unban':
+      requireAdmin(state, command.actorInstallationId);
+      return [{ type: 'installation_unbanned', installationId: command.targetInstallationId }];
+    case 'transfer_ownership': return decideTransfer(state, command);
+    case 'set_default_permission':
+      requireAdmin(state, command.actorInstallationId);
+      requirePermissionName(command.permission);
+      return [{ type: 'default_permission_changed', permission: command.permission, allowed: Boolean(command.allowed) }];
+    case 'set_individual_permission':
+      requireAdmin(state, command.actorInstallationId);
+      requirePermissionName(command.permission);
+      return [{
+        type: 'individual_permission_changed',
+        installationId: command.targetInstallationId,
+        permission: command.permission,
+        allowed: Boolean(command.allowed),
+      }];
+    case 'tick': return decideTick(state, command.atMs, gracePeriodMs);
+    default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
+  }
+}
+
+function decideJoin(state, command, gracePeriodMs) {
+  if (state.bannedInstallations.includes(command.installationId)) {
+    throw new RoomRuleViolation('BANNED', 'Installation is banned in this room');
+  }
+  if (state.lifecycle === 'EMPTY_GRACE_PERIOD') {
+    if (state.emptySinceMs == null) throw new Error('Missing emptySinceMs');
+    if (command.atMs - state.emptySinceMs >= gracePeriodMs) {
+      throw new RoomRuleViolation('ROOM_EXPIRED', 'Room grace period has expired');
+    }
+  }
+  if (state.participants[command.participantId]) {
+    throw new RoomRuleViolation('PARTICIPANT_ID_USED', 'Participant id is already used');
+  }
+  if (Object.values(state.participants).some((p) => p.installationId === command.installationId)) {
+    throw new RoomRuleViolation('INSTALLATION_ALREADY_JOINED', 'Installation already has a participant in this room');
+  }
+  const participant = {
+    id: command.participantId,
+    installationId: command.installationId,
+    sessionId: command.sessionId,
+    nickname: command.nickname,
+    joinedAtMs: command.atMs,
+    presence: 'CONNECTED',
+  };
+  const events = [{ type: 'participant_joined', participant }];
+  if (state.lifecycle === 'EMPTY_GRACE_PERIOD') events.push({ type: 'lifecycle_changed', lifecycle: 'ACTIVE', atMs: command.atMs });
+  const connectedAfter = [...Object.values(state.participants).filter((p) => p.presence === 'CONNECTED'), participant];
+  const primaryConnectedAfter = connectedAfter.some((p) => p.installationId === state.primaryOwnerInstallationId);
+  if (primaryConnectedAfter) {
+    if (state.temporaryOwnerInstallationId) events.push({ type: 'temporary_owner_changed', installationId: null });
+  } else {
+    const temporaryStillConnected = connectedAfter.some((p) => p.installationId === state.temporaryOwnerInstallationId);
+    if (!temporaryStillConnected) events.push({ type: 'temporary_owner_changed', installationId: selectTemporaryOwner(connectedAfter) });
+  }
+  return events;
+}
+
+function decideLeave(state, participantId, atMs) {
+  const leaving = state.participants[participantId];
+  if (!leaving) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  const remainingParticipants = Object.values(state.participants).filter((p) => p.id !== participantId);
+  const connectedRemaining = remainingParticipants.filter((p) => p.presence === 'CONNECTED');
+  const events = [{ type: 'participant_left', participantId }];
+  if (leaving.installationId === state.primaryOwnerInstallationId || leaving.installationId === state.temporaryOwnerInstallationId) {
+    events.push({ type: 'temporary_owner_changed', installationId: selectTemporaryOwner(connectedRemaining) });
+  }
+  if (remainingParticipants.length === 0) events.push({ type: 'lifecycle_changed', lifecycle: 'EMPTY_GRACE_PERIOD', atMs });
+  return events;
+}
+
+function decideConnectionLost(state, command) {
+  const participant = state.participants[command.participantId];
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (participant.presence === 'RECONNECTING') return [];
+  const remaining = Object.values(state.participants).filter((p) => p.id !== participant.id && p.presence === 'CONNECTED');
+  const events = [{ type: 'participant_reconnecting', participantId: participant.id }];
+  if (participant.installationId === state.primaryOwnerInstallationId || participant.installationId === state.temporaryOwnerInstallationId) {
+    events.push({ type: 'temporary_owner_changed', installationId: selectTemporaryOwner(remaining) });
+  }
+  return events;
+}
+
+function decideReconnectExpired(state, command) {
+  const participant = state.participants[command.participantId];
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (participant.presence !== 'RECONNECTING') throw new RoomRuleViolation('NOT_RECONNECTING', 'Participant is not reconnecting');
+  return decideLeave(state, command.participantId, command.atMs);
+}
+
+function decideReconnect(state, command) {
+  const participant = state.participants[command.participantId];
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (participant.presence !== 'RECONNECTING') throw new RoomRuleViolation('NOT_RECONNECTING', 'Participant is not reconnecting');
+  const events = [{ type: 'participant_reconnected', participantId: participant.id, newSessionId: command.newSessionId }];
+  const connectedAfter = [
+    ...Object.values(state.participants).filter((p) => p.presence === 'CONNECTED'),
+    { ...participant, sessionId: command.newSessionId, presence: 'CONNECTED' },
+  ];
+  if (participant.installationId === state.primaryOwnerInstallationId) {
+    if (state.temporaryOwnerInstallationId) events.push({ type: 'temporary_owner_changed', installationId: null });
+  } else {
+    const primaryConnected = connectedAfter.some((p) => p.installationId === state.primaryOwnerInstallationId);
+    const temporaryStillConnected = connectedAfter.some((p) => p.installationId === state.temporaryOwnerInstallationId);
+    if (!primaryConnected && !temporaryStillConnected) {
+      events.push({ type: 'temporary_owner_changed', installationId: selectTemporaryOwner(connectedAfter) });
+    }
+  }
+  return events;
+}
+
+function decideBan(state, command) {
+  requireAdmin(state, command.actorInstallationId);
+  const target = state.participants[command.targetParticipantId];
+  if (!target) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (target.installationId === state.primaryOwnerInstallationId) {
+    throw new RoomRuleViolation('CANNOT_BAN_PRIMARY_OWNER', 'Primary owner cannot be banned');
+  }
+  const remainingParticipants = Object.values(state.participants).filter((p) => p.id !== target.id);
+  const connectedRemaining = remainingParticipants.filter((p) => p.presence === 'CONNECTED');
+  const events = [{ type: 'participant_banned', participantId: target.id, installationId: target.installationId }];
+  if (target.installationId === state.temporaryOwnerInstallationId) {
+    events.push({ type: 'temporary_owner_changed', installationId: selectTemporaryOwner(connectedRemaining) });
+  }
+  if (remainingParticipants.length === 0) events.push({ type: 'lifecycle_changed', lifecycle: 'EMPTY_GRACE_PERIOD', atMs: command.atMs });
+  return events;
+}
+
+function decideTransfer(state, command) {
+  if (command.actorInstallationId !== state.primaryOwnerInstallationId) {
+    throw new RoomRuleViolation('PRIMARY_OWNER_REQUIRED', 'Only primary owner can transfer permanent ownership');
+  }
+  const target = state.participants[command.targetParticipantId];
+  if (!target) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  const temporaryOwnerInstallationId = target.presence === 'CONNECTED'
+    ? null
+    : selectTemporaryOwner(Object.values(state.participants).filter((p) => p.presence === 'CONNECTED'));
+  return [
+    { type: 'primary_owner_changed', installationId: target.installationId },
+    { type: 'temporary_owner_changed', installationId: temporaryOwnerInstallationId },
+  ];
+}
+
+function decideTick(state, atMs, gracePeriodMs) {
+  if (state.lifecycle !== 'EMPTY_GRACE_PERIOD' || state.emptySinceMs == null) return [];
+  return atMs - state.emptySinceMs >= gracePeriodMs
+    ? [{ type: 'lifecycle_changed', lifecycle: 'DESTROYED', atMs }]
+    : [];
+}
+
+function roleOf(state, installationId) {
+  if (installationId === state.primaryOwnerInstallationId) return 'PRIMARY_OWNER';
+  if (installationId === state.temporaryOwnerInstallationId) return 'TEMPORARY_OWNER';
+  return 'PARTICIPANT';
+}
+
+function requireAdmin(state, installationId) {
+  const role = roleOf(state, installationId);
+  if (role !== 'PRIMARY_OWNER' && role !== 'TEMPORARY_OWNER') {
+    throw new RoomRuleViolation('ADMIN_REQUIRED', 'Administrative permission required');
+  }
+}
+
+function selectTemporaryOwner(participants) {
+  const sorted = [...participants].sort((a, b) => a.joinedAtMs - b.joinedAtMs || a.installationId.localeCompare(b.installationId));
+  return sorted[0]?.installationId ?? null;
+}
+
+export function applyRoomEvent(state, event) {
+  let next;
+  switch (event.type) {
+    case 'participant_joined':
+      next = { ...state, participants: { ...state.participants, [event.participant.id]: event.participant }, emptySinceMs: null };
+      break;
+    case 'participant_left': {
+      const participants = { ...state.participants };
+      delete participants[event.participantId];
+      next = { ...state, participants };
+      break;
+    }
+    case 'participant_reconnecting': {
+      const p = state.participants[event.participantId];
+      next = { ...state, participants: { ...state.participants, [p.id]: { ...p, presence: 'RECONNECTING' } } };
+      break;
+    }
+    case 'participant_reconnected': {
+      const p = state.participants[event.participantId];
+      next = { ...state, participants: { ...state.participants, [p.id]: { ...p, sessionId: event.newSessionId, presence: 'CONNECTED' } } };
+      break;
+    }
+    case 'participant_banned': {
+      const participants = { ...state.participants };
+      delete participants[event.participantId];
+      next = { ...state, participants, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
+      break;
+    }
+    case 'installation_unbanned':
+      next = { ...state, bannedInstallations: state.bannedInstallations.filter((id) => id !== event.installationId) };
+      break;
+    case 'temporary_owner_changed': next = { ...state, temporaryOwnerInstallationId: event.installationId }; break;
+    case 'primary_owner_changed': next = { ...state, primaryOwnerInstallationId: event.installationId }; break;
+    case 'default_permission_changed':
+      next = { ...state, permissions: { ...state.permissions, defaults: { ...state.permissions.defaults, [event.permission]: event.allowed } } };
+      break;
+    case 'individual_permission_changed':
+      next = {
+        ...state,
+        permissions: {
+          ...state.permissions,
+          individual: {
+            ...state.permissions.individual,
+            [event.installationId]: {
+              ...(state.permissions.individual[event.installationId] ?? {}),
+              [event.permission]: event.allowed,
+            },
+          },
+        },
+      };
+      break;
+    case 'lifecycle_changed':
+      next = { ...state, lifecycle: event.lifecycle, emptySinceMs: event.lifecycle === 'EMPTY_GRACE_PERIOD' ? event.atMs : null };
+      break;
+    default: throw new Error(`Unknown room event: ${event.type}`);
+  }
+  return { ...next, revision: state.revision + 1 };
+}
+
+export const PERMISSIONS = Object.freeze([
+  'CHANGE_ROOM_SETTINGS', 'CHAT', 'SEND_IMAGES', 'SCREEN_SHARE', 'SHARE_APPLICATION', 'SHARE_REGION',
+  'SHARE_LOCAL_FILE', 'SERVICE_VIDEO', 'WEB_SOURCE', 'SUGGEST_CONTENT', 'ADD_TO_QUEUE', 'REACTIONS', 'SOUNDBOARD', 'MICROPHONE',
+]);
+
+function defaultPermissions() {
+  const result = Object.fromEntries(PERMISSIONS.map((p) => [p, false]));
+  for (const p of ['CHAT', 'SEND_IMAGES', 'SUGGEST_CONTENT', 'REACTIONS']) result[p] = true;
+  return result;
+}
+
+function requirePermissionName(permission) {
+  if (!PERMISSIONS.includes(permission)) throw new RoomRuleViolation('BAD_PERMISSION', 'Unknown permission');
+}

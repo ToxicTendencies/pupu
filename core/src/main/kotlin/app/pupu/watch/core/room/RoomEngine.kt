@@ -1,0 +1,269 @@
+package app.pupu.watch.core.room
+
+import app.pupu.watch.core.InstallationId
+import app.pupu.watch.core.ParticipantId
+import app.pupu.watch.core.RoomId
+
+class RoomRuleViolation(message: String) : IllegalStateException(message)
+
+class RoomEngine(
+    private val gracePeriodMs: Long = 10 * 60 * 1000L,
+) {
+    fun create(
+        roomId: RoomId,
+        owner: Participant,
+        atMs: Long,
+    ): RoomState = RoomState(
+        id = roomId,
+        lifecycle = RoomLifecycle.ACTIVE,
+        primaryOwnerInstallationId = owner.installationId,
+        participants = mapOf(owner.id to owner),
+        createdAtMs = atMs,
+        revision = 1,
+    )
+
+    fun handle(state: RoomState, command: RoomCommand): RoomState =
+        decide(state, command).fold(state) { current, event -> apply(current, event) }
+
+    fun decide(state: RoomState, command: RoomCommand): List<RoomEvent> {
+        if (state.lifecycle == RoomLifecycle.DESTROYED && command !is RoomCommand.Tick) {
+            throw RoomRuleViolation("Room is destroyed")
+        }
+        return when (command) {
+            is RoomCommand.Join -> decideJoin(state, command)
+            is RoomCommand.Leave -> decideLeave(state, command.participantId, command.atMs)
+            is RoomCommand.ConnectionLost -> decideConnectionLost(state, command)
+            is RoomCommand.ReconnectExpired -> decideReconnectExpired(state, command)
+            is RoomCommand.Reconnect -> decideReconnect(state, command)
+            is RoomCommand.Kick -> {
+                requireAdmin(state, command.actor)
+                decideLeave(state, command.target, command.atMs)
+            }
+            is RoomCommand.Ban -> decideBan(state, command)
+            is RoomCommand.Unban -> {
+                requireAdmin(state, command.actor)
+                listOf(RoomEvent.InstallationUnbanned(command.targetInstallation))
+            }
+            is RoomCommand.TransferOwnership -> decideTransfer(state, command)
+            is RoomCommand.SetDefaultPermission -> {
+                requireAdmin(state, command.actor)
+                listOf(RoomEvent.DefaultPermissionChanged(command.permission, command.allowed))
+            }
+            is RoomCommand.SetIndividualPermission -> {
+                requireAdmin(state, command.actor)
+                listOf(RoomEvent.IndividualPermissionChanged(command.target, command.permission, command.allowed))
+            }
+            is RoomCommand.Tick -> decideTick(state, command.atMs)
+        }
+    }
+
+    private fun decideJoin(state: RoomState, command: RoomCommand.Join): List<RoomEvent> {
+        if (command.installationId in state.bannedInstallations) {
+            throw RoomRuleViolation("Installation is banned in this room")
+        }
+        if (state.lifecycle == RoomLifecycle.EMPTY_GRACE_PERIOD) {
+            val since = state.emptySinceMs ?: error("Missing emptySinceMs")
+            if (command.atMs - since >= gracePeriodMs) {
+                throw RoomRuleViolation("Room grace period has expired")
+            }
+        }
+        if (state.participants.values.any { it.id == command.participantId }) {
+            throw RoomRuleViolation("Participant id is already used")
+        }
+        if (state.participants.values.any { it.installationId == command.installationId }) {
+            throw RoomRuleViolation("Installation already has a participant in this room")
+        }
+        val participant = Participant(
+            id = command.participantId,
+            installationId = command.installationId,
+            sessionId = command.sessionId,
+            nickname = command.nickname,
+            joinedAtMs = command.atMs,
+        )
+        val events = mutableListOf<RoomEvent>()
+        events += RoomEvent.ParticipantJoined(participant)
+        if (state.lifecycle == RoomLifecycle.EMPTY_GRACE_PERIOD) {
+            events += RoomEvent.LifecycleChanged(RoomLifecycle.ACTIVE, command.atMs)
+        }
+        val connectedAfter = state.connectedParticipants() + participant
+        val primaryConnectedAfter = connectedAfter.any { it.installationId == state.primaryOwnerInstallationId }
+        if (primaryConnectedAfter) {
+            if (state.temporaryOwnerInstallationId != null) events += RoomEvent.TemporaryOwnerChanged(null)
+        } else {
+            val temporaryStillConnected = connectedAfter.any { it.installationId == state.temporaryOwnerInstallationId }
+            if (!temporaryStillConnected) events += RoomEvent.TemporaryOwnerChanged(selectTemporaryOwner(connectedAfter))
+        }
+        return events
+    }
+
+    private fun decideLeave(state: RoomState, participantId: ParticipantId, atMs: Long): List<RoomEvent> {
+        val leaving = state.participants[participantId] ?: throw RoomRuleViolation("Participant not found")
+        val remainingParticipants = state.participants.values.filter { it.id != participantId }
+        val connectedRemaining = remainingParticipants.filter { it.presence == Presence.CONNECTED }
+        val events = mutableListOf<RoomEvent>(RoomEvent.ParticipantLeft(participantId))
+
+        if (leaving.installationId == state.primaryOwnerInstallationId) {
+            events += RoomEvent.TemporaryOwnerChanged(selectTemporaryOwner(connectedRemaining))
+        } else if (leaving.installationId == state.temporaryOwnerInstallationId) {
+            events += RoomEvent.TemporaryOwnerChanged(selectTemporaryOwner(connectedRemaining))
+        }
+
+        if (remainingParticipants.isEmpty()) {
+            events += RoomEvent.LifecycleChanged(RoomLifecycle.EMPTY_GRACE_PERIOD, atMs)
+        }
+        return events
+    }
+
+    private fun decideConnectionLost(state: RoomState, command: RoomCommand.ConnectionLost): List<RoomEvent> {
+        val participant = state.participants[command.participantId] ?: throw RoomRuleViolation("Participant not found")
+        if (participant.presence == Presence.RECONNECTING) return emptyList()
+        val remaining = state.participants.values.filter {
+            it.id != participant.id && it.presence == Presence.CONNECTED
+        }
+        val events = mutableListOf<RoomEvent>(RoomEvent.ParticipantReconnecting(participant.id))
+        if (
+            participant.installationId == state.primaryOwnerInstallationId ||
+            participant.installationId == state.temporaryOwnerInstallationId
+        ) {
+            events += RoomEvent.TemporaryOwnerChanged(selectTemporaryOwner(remaining))
+        }
+        return events
+    }
+
+    private fun decideReconnectExpired(state: RoomState, command: RoomCommand.ReconnectExpired): List<RoomEvent> {
+        val participant = state.participants[command.participantId] ?: throw RoomRuleViolation("Participant not found")
+        if (participant.presence != Presence.RECONNECTING) {
+            throw RoomRuleViolation("Participant is not reconnecting")
+        }
+        return decideLeave(state, command.participantId, command.atMs)
+    }
+
+    private fun decideReconnect(state: RoomState, command: RoomCommand.Reconnect): List<RoomEvent> {
+        val participant = state.participants[command.participantId] ?: throw RoomRuleViolation("Participant not found")
+        if (participant.presence != Presence.RECONNECTING) {
+            throw RoomRuleViolation("Participant is not reconnecting")
+        }
+        val events = mutableListOf<RoomEvent>(
+            RoomEvent.ParticipantReconnected(participant.id, command.newSessionId)
+        )
+        val connectedAfter = state.connectedParticipants() + participant.copy(
+            sessionId = command.newSessionId,
+            presence = Presence.CONNECTED,
+        )
+        if (participant.installationId == state.primaryOwnerInstallationId) {
+            if (state.temporaryOwnerInstallationId != null) events += RoomEvent.TemporaryOwnerChanged(null)
+        } else {
+            val primaryConnected = connectedAfter.any { it.installationId == state.primaryOwnerInstallationId }
+            val temporaryStillConnected = connectedAfter.any { it.installationId == state.temporaryOwnerInstallationId }
+            if (!primaryConnected && !temporaryStillConnected) {
+                events += RoomEvent.TemporaryOwnerChanged(selectTemporaryOwner(connectedAfter))
+            }
+        }
+        return events
+    }
+
+    private fun decideBan(state: RoomState, command: RoomCommand.Ban): List<RoomEvent> {
+        requireAdmin(state, command.actor)
+        val target = state.participants[command.target] ?: throw RoomRuleViolation("Participant not found")
+        if (target.installationId == state.primaryOwnerInstallationId) {
+            throw RoomRuleViolation("Primary owner cannot be banned")
+        }
+        val remainingParticipants = state.participants.values.filter { it.id != target.id }
+        val connectedAfter = remainingParticipants.filter { it.presence == Presence.CONNECTED }
+        val events = mutableListOf<RoomEvent>(RoomEvent.ParticipantBanned(target.id, target.installationId))
+        if (target.installationId == state.temporaryOwnerInstallationId) {
+            events += RoomEvent.TemporaryOwnerChanged(selectTemporaryOwner(connectedAfter))
+        }
+        if (remainingParticipants.isEmpty()) {
+            events += RoomEvent.LifecycleChanged(RoomLifecycle.EMPTY_GRACE_PERIOD, command.atMs)
+        }
+        return events
+    }
+
+    private fun decideTransfer(state: RoomState, command: RoomCommand.TransferOwnership): List<RoomEvent> {
+        if (command.actor != state.primaryOwnerInstallationId) {
+            throw RoomRuleViolation("Only primary owner can transfer permanent ownership")
+        }
+        val target = state.participants[command.target] ?: throw RoomRuleViolation("Participant not found")
+        val temporary = if (target.presence == Presence.CONNECTED) null else selectTemporaryOwner(state.connectedParticipants())
+        return listOf(
+            RoomEvent.PrimaryOwnerChanged(target.installationId),
+            RoomEvent.TemporaryOwnerChanged(temporary),
+        )
+    }
+
+    private fun decideTick(state: RoomState, atMs: Long): List<RoomEvent> {
+        if (state.lifecycle != RoomLifecycle.EMPTY_GRACE_PERIOD) return emptyList()
+        val since = state.emptySinceMs ?: return emptyList()
+        return if (atMs - since >= gracePeriodMs) {
+            listOf(RoomEvent.LifecycleChanged(RoomLifecycle.DESTROYED, atMs))
+        } else emptyList()
+    }
+
+    private fun requireAdmin(state: RoomState, actor: InstallationId) {
+        val role = state.roleOf(actor)
+        if (role != RoomRole.PRIMARY_OWNER && role != RoomRole.TEMPORARY_OWNER) {
+            throw RoomRuleViolation("Administrative permission required")
+        }
+    }
+
+    private fun selectTemporaryOwner(connected: List<Participant>): InstallationId? =
+        connected.minWithOrNull(
+            compareBy<Participant> { it.joinedAtMs }.thenBy { it.installationId.value }
+        )?.installationId
+
+    fun apply(state: RoomState, event: RoomEvent): RoomState {
+        val next = when (event) {
+            is RoomEvent.ParticipantJoined -> state.copy(
+                participants = state.participants + (event.participant.id to event.participant),
+                emptySinceMs = null,
+            )
+            is RoomEvent.ParticipantLeft -> state.copy(
+                participants = state.participants - event.participantId,
+            )
+            is RoomEvent.ParticipantReconnecting -> {
+                val participant = state.participants.getValue(event.participantId)
+                state.copy(participants = state.participants + (
+                    event.participantId to participant.copy(presence = Presence.RECONNECTING)
+                ))
+            }
+            is RoomEvent.ParticipantReconnected -> {
+                val participant = state.participants.getValue(event.participantId)
+                state.copy(participants = state.participants + (
+                    event.participantId to participant.copy(
+                        sessionId = event.newSessionId,
+                        presence = Presence.CONNECTED,
+                    )
+                ))
+            }
+            is RoomEvent.ParticipantBanned -> state.copy(
+                participants = state.participants - event.participantId,
+                bannedInstallations = state.bannedInstallations + event.installationId,
+            )
+            is RoomEvent.InstallationUnbanned -> state.copy(
+                bannedInstallations = state.bannedInstallations - event.installationId,
+            )
+            is RoomEvent.TemporaryOwnerChanged -> state.copy(
+                temporaryOwnerInstallationId = event.installationId,
+            )
+            is RoomEvent.PrimaryOwnerChanged -> state.copy(
+                primaryOwnerInstallationId = event.installationId,
+            )
+            is RoomEvent.DefaultPermissionChanged -> state.copy(
+                permissions = state.permissions.withDefault(event.permission, event.allowed),
+            )
+            is RoomEvent.IndividualPermissionChanged -> state.copy(
+                permissions = state.permissions.withOverride(
+                    event.installationId,
+                    event.permission,
+                    event.allowed,
+                ),
+            )
+            is RoomEvent.LifecycleChanged -> state.copy(
+                lifecycle = event.lifecycle,
+                emptySinceMs = if (event.lifecycle == RoomLifecycle.EMPTY_GRACE_PERIOD) event.atMs else null,
+            )
+        }
+        return next.copy(revision = state.revision + 1)
+    }
+}

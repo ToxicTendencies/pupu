@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KOTLIN_TEST_JAR="${TMPDIR:-/tmp}/pupu-kotlin-tests-all.jar"
+"$ROOT/scripts/compile-kotlin-tests.sh" "$KOTLIN_TEST_JAR" >/dev/null
+
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.CoreVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.ConformanceVerificationKt "$ROOT/conformance/room-core-v1.json"
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanNetworkIntegrationKt
+
+(cd "$ROOT/backend" && npm test)
+
+KOTLIN_TEST_JAR="$KOTLIN_TEST_JAR" "$ROOT/scripts/verify-network-integration.sh"

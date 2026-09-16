@@ -1,0 +1,5 @@
+{
+  "$schema": "https://layero.ru/schema/layero-v2.json",
+  "nodeVersion": "22",
+  "startCommand": "npm start"
+}

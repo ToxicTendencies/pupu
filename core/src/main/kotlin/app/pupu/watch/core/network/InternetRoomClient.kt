@@ -1,0 +1,201 @@
+package app.pupu.watch.core.network
+
+import app.pupu.watch.core.RoomId
+import app.pupu.watch.core.SessionId
+import app.pupu.watch.core.identity.IdentityService
+import app.pupu.watch.core.identity.LocalIdentity
+import app.pupu.watch.core.network.json.Json
+import app.pupu.watch.core.network.ws.SimpleWebSocketClient
+import app.pupu.watch.core.network.ws.WebSocketListener
+import app.pupu.watch.core.protocol.Protocol
+import app.pupu.watch.core.room.RoomState
+import java.net.URI
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+fun interface RoomWireListener {
+    fun onMessage(message: WireMessage)
+}
+
+data class WireMessage(
+    val type: String,
+    val messageId: String,
+    val payload: Map<String, Any?>,
+    val sentAtMs: Long,
+)
+
+/** Client transport for the internet backend. It authenticates the installation key before room operations. */
+class InternetRoomClient(
+    endpoint: String,
+    private val identity: LocalIdentity,
+    private val sessionId: SessionId,
+    private val identityService: IdentityService = IdentityService(),
+    private val listener: RoomWireListener = RoomWireListener {},
+) : AutoCloseable {
+    private val endpointUri = URI(endpoint)
+    private val authenticated = CountDownLatch(1)
+    private val failure = AtomicReference<Throwable?>(null)
+    private val inbox = LinkedBlockingQueue<WireMessage>()
+    private lateinit var webSocket: SimpleWebSocketClient
+
+    @Volatile var connectionState: ConnectionState = ConnectionState.DISCONNECTED
+        private set
+
+    fun connectAndAuthenticate(timeoutMs: Long = 15_000) {
+        check(connectionState == ConnectionState.DISCONNECTED || connectionState == ConnectionState.FAILED)
+        connectionState = ConnectionState.CONNECTING
+        webSocket = SimpleWebSocketClient(endpointUri, object : WebSocketListener {
+            override fun onOpen() {
+                sendEnvelope("hello", mapOf(
+                    "installationId" to identity.installationId.value,
+                    "sessionId" to sessionId.value,
+                    "publicKey" to identity.publicKeyBase64Url,
+                ))
+            }
+
+            override fun onText(text: String) {
+                runCatching { handleIncoming(text) }.onFailure {
+                    failure.compareAndSet(null, it)
+                    connectionState = ConnectionState.FAILED
+                    authenticated.countDown()
+                }
+            }
+
+            override fun onClosed(code: Int, reason: String) {
+                if (connectionState == ConnectionState.CONNECTED) connectionState = ConnectionState.RECONNECTING
+                else if (connectionState != ConnectionState.DISCONNECTED) connectionState = ConnectionState.FAILED
+                if (connectionState == ConnectionState.FAILED) {
+                    failure.compareAndSet(null, IllegalStateException("WebSocket closed: $code $reason"))
+                    authenticated.countDown()
+                }
+            }
+
+            override fun onFailure(error: Throwable) {
+                failure.compareAndSet(null, error)
+                connectionState = ConnectionState.FAILED
+                authenticated.countDown()
+            }
+        })
+        try {
+            webSocket.connect()
+        } catch (t: Throwable) {
+            connectionState = ConnectionState.FAILED
+            throw t
+        }
+        if (!authenticated.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            connectionState = ConnectionState.FAILED
+            close()
+            throw IllegalStateException("Backend authentication timed out")
+        }
+        failure.get()?.let { throw it }
+        check(connectionState == ConnectionState.CONNECTED) { "Authentication did not reach CONNECTED state" }
+    }
+
+    fun createRoom(roomId: RoomId, participantId: String, nickname: String): String =
+        sendEnvelope("room_create", mapOf("roomId" to roomId.value, "participantId" to participantId, "nickname" to nickname))
+
+    fun joinRoom(roomId: RoomId, participantId: String, nickname: String): String =
+        sendEnvelope("room_join", mapOf("roomId" to roomId.value, "participantId" to participantId, "nickname" to nickname))
+
+    fun resumeRoom(roomId: RoomId, participantId: String): String =
+        sendEnvelope("room_resume", mapOf("roomId" to roomId.value, "participantId" to participantId))
+
+    fun leaveRoom(roomId: RoomId, participantId: String): String =
+        sendEnvelope("room_leave", mapOf("roomId" to roomId.value, "participantId" to participantId))
+
+    fun roomCommand(roomId: RoomId, command: Map<String, Any?>, expectedRevision: Long? = null): String {
+        val payload = linkedMapOf<String, Any?>("roomId" to roomId.value, "command" to command)
+        expectedRevision?.let { payload["expectedRevision"] = it }
+        return sendEnvelope("room_command", payload)
+    }
+
+    fun requestSnapshot(roomId: RoomId): String = sendEnvelope("room_snapshot_request", mapOf("roomId" to roomId.value))
+    fun ping(): String = sendEnvelope("ping", emptyMap<String, Any?>())
+
+    fun awaitMessage(type: String, timeoutMs: Long = 5_000): WireMessage? {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val skipped = mutableListOf<WireMessage>()
+        try {
+            while (true) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) return null
+                val message = inbox.poll(remaining, TimeUnit.NANOSECONDS) ?: return null
+                if (message.type == type) return message
+                skipped += message
+            }
+        } finally {
+            skipped.forEach(inbox::offer)
+        }
+    }
+
+    fun decodeRoomSnapshot(message: WireMessage): RoomState {
+        require(message.type == "room_snapshot")
+        return RoomWireCodec.decodeSnapshot(message.payload)
+    }
+
+    override fun close() {
+        connectionState = ConnectionState.DISCONNECTED
+        if (::webSocket.isInitialized) webSocket.close()
+    }
+
+    private fun handleIncoming(text: String) {
+        val objectValue = Json.parseObject(text)
+        val protocol = objectValue.obj("protocol")
+        val major = protocol.long("major").toInt()
+        if (major != Protocol.CURRENT.major) throw WireFormatException("Incompatible protocol major: $major")
+        val type = objectValue.string("type")
+        val messageId = objectValue.string("messageId")
+        val sentAtMs = objectValue.long("sentAtMs")
+        val payload = objectValue.obj("payload")
+
+        when (type) {
+            "hello_challenge" -> {
+                val signature = identityService.signAuthenticationChallenge(
+                    identity,
+                    sessionId,
+                    payload.string("nonce"),
+                )
+                sendEnvelope("hello_proof", mapOf("signature" to signature))
+            }
+            "hello_ack" -> {
+                connectionState = ConnectionState.CONNECTED
+                authenticated.countDown()
+                publish(WireMessage(type, messageId, payload, sentAtMs))
+            }
+            "error" -> {
+                val message = WireMessage(type, messageId, payload, sentAtMs)
+                publish(message)
+                if (connectionState != ConnectionState.CONNECTED) {
+                    val code = payload.optionalString("code") ?: "AUTH_ERROR"
+                    val detail = payload.optionalString("message") ?: "Authentication failed"
+                    failure.compareAndSet(null, IllegalStateException("$code: $detail"))
+                    connectionState = ConnectionState.FAILED
+                    authenticated.countDown()
+                }
+            }
+            else -> publish(WireMessage(type, messageId, payload, sentAtMs))
+        }
+    }
+
+    private fun publish(message: WireMessage) {
+        inbox.offer(message)
+        listener.onMessage(message)
+    }
+
+    private fun sendEnvelope(type: String, payload: Map<String, Any?>): String {
+        if (::webSocket.isInitialized.not() && type != "hello") throw IllegalStateException("WebSocket is not initialized")
+        val messageId = UUID.randomUUID().toString()
+        val envelope = linkedMapOf<String, Any?>(
+            "protocol" to mapOf("major" to Protocol.CURRENT.major, "minor" to Protocol.CURRENT.minor),
+            "messageId" to messageId,
+            "sentAtMs" to System.currentTimeMillis(),
+            "type" to type,
+            "payload" to payload,
+        )
+        webSocket.sendText(Json.stringify(envelope))
+        return messageId
+    }
+}

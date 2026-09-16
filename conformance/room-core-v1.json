@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "roomId": "conformance-room",
+  "owner": {
+    "participantId": "p1",
+    "installationId": "u-owner",
+    "sessionId": "s1",
+    "nickname": "Owner",
+    "joinedAtMs": 0
+  },
+  "steps": [
+    {
+      "command": {"type":"join","participantId":"p2","installationId":"u2","sessionId":"s2","nickname":"B","atMs":10},
+      "expect": {"lifecycle":"ACTIVE","primaryOwnerInstallationId":"u-owner","participantCount":2}
+    },
+    {
+      "command": {"type":"join","participantId":"p3","installationId":"u3","sessionId":"s3","nickname":"C","atMs":20},
+      "expect": {"participantCount":3}
+    },
+    {
+      "command": {"type":"connection_lost","participantId":"p1","atMs":30},
+      "expect": {"temporaryOwnerInstallationId":"u2","presence":{"p1":"RECONNECTING"}}
+    },
+    {
+      "command": {"type":"connection_lost","participantId":"p2","atMs":31},
+      "expect": {"temporaryOwnerInstallationId":"u3","presence":{"p2":"RECONNECTING"}}
+    },
+    {
+      "command": {"type":"reconnect","participantId":"p1","newSessionId":"s1-new","atMs":40},
+      "expect": {"temporaryOwnerInstallationId":null,"presence":{"p1":"CONNECTED"}}
+    },
+    {
+      "command": {"type":"set_default_permission","actorInstallationId":"u-owner","permission":"SCREEN_SHARE","allowed":true},
+      "expect": {"defaultPermission":{"SCREEN_SHARE":true}}
+    },
+    {
+      "command": {"type":"ban","actorInstallationId":"u-owner","targetParticipantId":"p3","atMs":50},
+      "expect": {"participantCount":2,"bannedContains":"u3"}
+    },
+    {
+      "command": {"type":"unban","actorInstallationId":"u-owner","targetInstallationId":"u3"},
+      "expect": {"bannedNotContains":"u3"}
+    },
+    {
+      "command": {"type":"transfer_ownership","actorInstallationId":"u-owner","targetParticipantId":"p2"},
+      "expect": {"primaryOwnerInstallationId":"u2","temporaryOwnerInstallationId":"u-owner"}
+    },
+    {
+      "command": {"type":"connection_lost","participantId":"p2","atMs":60},
+      "expect": {"temporaryOwnerInstallationId":"u-owner","presence":{"p2":"RECONNECTING"}}
+    },
+    {
+      "command": {"type":"leave","participantId":"p1","atMs":70},
+      "expect": {"lifecycle":"ACTIVE","participantCount":1}
+    },
+    {
+      "command": {"type":"reconnect_expired","participantId":"p2","atMs":80},
+      "expect": {"lifecycle":"EMPTY_GRACE_PERIOD","participantCount":0,"emptySinceMs":80}
+    },
+    {
+      "command": {"type":"tick","atMs":600080},
+      "expect": {"lifecycle":"DESTROYED","participantCount":0}
+    }
+  ]
+}

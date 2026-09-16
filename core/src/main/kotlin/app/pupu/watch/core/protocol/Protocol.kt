@@ -1,0 +1,28 @@
+package app.pupu.watch.core.protocol
+
+data class ProtocolVersion(val major: Int, val minor: Int) {
+    init {
+        require(major >= 0 && minor >= 0)
+    }
+
+    fun isCompatibleWith(other: ProtocolVersion): Boolean = major == other.major
+}
+
+data class ClientCapabilities(
+    val protocol: ProtocolVersion,
+    val features: Set<String>,
+)
+
+data class VersionedEnvelope<T>(
+    val protocol: ProtocolVersion,
+    val messageId: String,
+    val type: String,
+    val sentAtMs: Long,
+    val payload: T,
+)
+
+object Protocol {
+    val CURRENT = ProtocolVersion(1, 0)
+    const val FEATURE_ROOM_CORE = "room-core-v1"
+    const val FEATURE_RECONNECT = "reconnect-v1"
+}
