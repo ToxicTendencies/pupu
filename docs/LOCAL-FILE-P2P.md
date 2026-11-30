@@ -80,9 +80,20 @@
 
 ## Точки касания для п.5 (интеграция)
 
-Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`). Остаётся собрать это в работающий канал.
+Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`), **п.5 шаг 1** (`window.PupuP2P` в странице-плеере + префикс `P:`). Остаётся собрать это в работающий канал.
 
-**Страница-плеер `core/playback/PupuPlayerPage.kt`** (общая для обеих платформ):
+**Решение по маршрутизации (принято при шаге 1)**: страница **не знает про транспорт**. Все page→host сообщения приходят одним типом `P:` (`cefQuery` на desktop, `AndroidBridge.onP2pJson` на Android), и **`RoomClientController` разбирает их сам** — движок остаётся тонкой трубой:
+
+- `offer`/`answer`/`candidate` → уже готовые `controller.sendP2p*`;
+- `deliver(off, b64)` → `RemoteMediaSource.deliver` у активного зрителя;
+- `need(off, len)` → чтение окна из `MediaSource` владельца → `PupuP2P.put(off, b64)` обратно в страницу;
+- `open`/`closed`/`failed` → жизненный цикл канала и статус.
+
+Обратно (host→page) — одна функция у движка: `signal(type, payloadJson)` / `want(off,len)` / `put(off,b64)` через `evaluateJavascript`. Состояние, какое окно кому принадлежит, держит controller, а не страница.
+
+**Состояние, которое нужно завести в `RoomClientController`**: `p2pPageSink` (колбэк в движок), `p2pViewer: RemoteMediaSource?` (зритель), `p2pOwnerSource: MediaSource?` (владелец, тот объект, что уже лежит в `LocalMediaServer`), плюс выставление `p2pViewer` при получении `playback_state` с `localFile` в **интернет**-комнате.
+
+**Страница-плеер `core/playback/PupuPlayerPage.kt`** — **ГОТОВО** (шаг 1):
 
 - новое `window.PupuP2P` рядом с `window.PupuPlayer` (портоблок ~1179): `accept(spec)` / `createOffer()` / `answer(sdp)` / `addCandidate(c)` / `close()`; колбэк наружу — тот же механизм `send('S', …)`, что уже толкает состояние плеера;
 - **роль**: инициатор — зритель (создаёт `RTCPeerConnection`, `createDataChannel('pupu')`, оффер); владелец только отвечает (`setRemoteDescription` → answer). Кандидаты — через `onicecandidate` в обе стороны;
