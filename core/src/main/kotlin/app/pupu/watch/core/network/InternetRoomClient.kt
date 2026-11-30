@@ -8,6 +8,7 @@ import app.pupu.watch.core.network.json.Json
 import app.pupu.watch.core.network.ws.SimpleWebSocketClient
 import app.pupu.watch.core.network.ws.WebSocketListener
 import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.protocol.Protocol
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.RoomSettings
@@ -202,11 +203,18 @@ class InternetRoomClient(
     fun requestChatHistory(roomId: RoomId): String =
         sendEnvelope("chat_history_request", mapOf("roomId" to roomId.value))
 
-    fun playbackStart(roomId: RoomId, url: String, title: String? = null, localFile: LocalFileShare? = null): String =
+    fun playbackStart(
+        roomId: RoomId,
+        url: String,
+        title: String? = null,
+        localFile: LocalFileShare? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
+    ): String =
         sendEnvelope("playback_start", buildMap {
             put("roomId", roomId.value)
             put("url", url)
             title?.let { put("title", it) }
+            put("render", render.name)
             localFile?.let {
                 put("localFile", linkedMapOf(
                     "fileId" to it.fileId,

@@ -10,6 +10,7 @@ import app.pupu.watch.core.network.RoomCommandWireCodec
 import app.pupu.watch.core.network.asObject
 import app.pupu.watch.core.network.string
 import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.RoomAdmissionSecrets
 import java.util.concurrent.Executors
@@ -332,9 +333,9 @@ class LanRoomSession(
         client?.requestChatHistory(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
     }
 
-    fun startPlayback(url: String, title: String? = null, localFile: LocalFileShare? = null) {
-        if (isTransportHost) host?.startPlaybackLocal(url, title, localFile) ?: error("LAN host is unavailable")
-        else client?.playbackStart(initialRoom.advertisement.roomId, url, title, localFile) ?: error("LAN client is unavailable")
+    fun startPlayback(url: String, title: String? = null, localFile: LocalFileShare? = null, render: PlaybackRender = PlaybackRender.MEDIA) {
+        if (isTransportHost) host?.startPlaybackLocal(url, title, localFile, render) ?: error("LAN host is unavailable")
+        else client?.playbackStart(initialRoom.advertisement.roomId, url, title, localFile, render) ?: error("LAN client is unavailable")
     }
 
     fun stopPlayback() {

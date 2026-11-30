@@ -21,6 +21,7 @@ import app.pupu.watch.core.playback.PlaybackSource
 import app.pupu.watch.core.playback.RemoteMediaSource
 import app.pupu.watch.core.playback.localFileToken
 import app.pupu.watch.core.playback.PlaybackRuleViolation
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.playback.PlaybackState
 import app.pupu.watch.core.playback.PlaybackWireCodec
 import app.pupu.watch.core.rights.Permission
@@ -483,8 +484,13 @@ class RoomClientController(
         }
     }
 
-    fun startPlayback(url: String, title: String? = null, localFile: LocalFileShare? = null) {
-        runAsync("Запускаем источник…", keepRoom = true) { startPlaybackNow(url, title, localFile) }
+    fun startPlayback(
+        url: String,
+        title: String? = null,
+        localFile: LocalFileShare? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
+    ) {
+        runAsync("Запускаем источник…", keepRoom = true) { startPlaybackNow(url, title, localFile, render) }
     }
 
     /**
@@ -504,18 +510,20 @@ class RoomClientController(
             sharedFileToken = token
             // The direct channel serves windows out of this very object on demand (§121).
             p2pOwner = source
-            startPlaybackNow(                url = url,
+            startPlaybackNow(
+                url = url,
                 title = name,
                 localFile = LocalFileShare(fileId = token, name = name, sizeBytes = source.length, mime = mime),
+                render = PlaybackRender.MEDIA,
             )
         }
     }
 
-    private fun startPlaybackNow(url: String, title: String?, localFile: LocalFileShare?) {
+    private fun startPlaybackNow(url: String, title: String?, localFile: LocalFileShare?, render: PlaybackRender) {
         when (state().activeTransport) {
-            ActiveTransport.INTERNET -> internet?.startPlayback(url, title, localFile) ?: error("Нет интернет-комнаты")
-            ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.startPlaybackLocal(url, title, localFile))
-            ActiveTransport.LAN_CLIENT -> lanSession?.startPlayback(url, title, localFile) ?: error("Нет LAN-соединения")
+            ActiveTransport.INTERNET -> internet?.startPlayback(url, title, localFile, render) ?: error("Нет интернет-комнаты")
+            ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.startPlaybackLocal(url, title, localFile, render))
+            ActiveTransport.LAN_CLIENT -> lanSession?.startPlayback(url, title, localFile, render) ?: error("Нет LAN-соединения")
             ActiveTransport.NONE -> error("Нет активной комнаты")
         }
     }

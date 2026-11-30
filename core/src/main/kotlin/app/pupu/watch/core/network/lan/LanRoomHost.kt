@@ -19,7 +19,9 @@ import app.pupu.watch.core.network.optionalString
 import app.pupu.watch.core.network.string
 import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.playback.PlaybackRuleViolation
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.playback.PlaybackRoom
+import app.pupu.watch.core.playback.PlaybackRules
 import app.pupu.watch.core.playback.PlaybackState
 import app.pupu.watch.core.playback.PlaybackWireCodec
 import app.pupu.watch.core.rights.Permission
@@ -540,6 +542,7 @@ class LanRoomHost(
             payload.optionalString("url"),
             payload.optionalString("title"),
             localFile = PlaybackWireCodec.decodeLocalFile(payload["localFile"]),
+            render = PlaybackRules.validateRender(payload["render"]),
         )
         broadcastPlaybackState()
     }
@@ -657,10 +660,17 @@ class LanRoomHost(
 
     fun playbackState(): PlaybackState = playbackRoom.snapshot()
 
-    fun startPlaybackLocal(url: String, title: String? = null, localFile: LocalFileShare? = null): PlaybackState {
+    fun startPlaybackLocal(
+        url: String,
+        title: String? = null,
+        localFile: LocalFileShare? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
+    ): PlaybackState {
         val room = snapshot()
         val nickname = room.participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
-        val state = playbackRoom.start(room, hostIdentity.installationId, nickname, url, title, localFile = localFile)
+        val state = playbackRoom.start(
+            room, hostIdentity.installationId, nickname, url, title, localFile = localFile, render = render,
+        )
         broadcastPlaybackState()
         return state
     }

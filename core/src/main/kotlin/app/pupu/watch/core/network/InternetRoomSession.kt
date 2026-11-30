@@ -4,6 +4,7 @@ import app.pupu.watch.core.RoomId
 import app.pupu.watch.core.identity.IdentityService
 import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.RoomSettings
 import app.pupu.watch.core.storage.RecoveryCapsuleStore
@@ -224,8 +225,12 @@ class InternetRoomSession(
 
     fun requestChatHistory(): String = requireConnected().requestChatHistory(roomId)
 
-    fun startPlayback(url: String, title: String? = null, localFile: LocalFileShare? = null): String =
-        requireConnected().playbackStart(roomId, url, title, localFile)
+    fun startPlayback(
+        url: String,
+        title: String? = null,
+        localFile: LocalFileShare? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
+    ): String = requireConnected().playbackStart(roomId, url, title, localFile, render)
 
     fun stopPlayback(): String = requireConnected().playbackStop(roomId)
 

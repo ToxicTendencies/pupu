@@ -44,6 +44,13 @@ data class LocalFileShare(
     val mime: String,
 )
 
+/**
+ * How a source is shown to viewers (master-spec §122): played as media, or rendered as a page
+ * whose frames the owner streams over the direct channel. Absent on the wire means [MEDIA], so
+ * clients built before `web-source-v1` keep playing everything as media.
+ */
+enum class PlaybackRender { MEDIA, PAGE }
+
 data class PlaybackSource(
     val id: SourceId,
     val url: String,
@@ -57,6 +64,7 @@ data class PlaybackSource(
     val rate: Double,
     val startedAtMs: Long,
     val localFile: LocalFileShare? = null,
+    val render: PlaybackRender = PlaybackRender.MEDIA,
 )
 
 data class PlaybackState(
@@ -268,6 +276,19 @@ object PlaybackRules {
         return share.copy(fileId = fileId, name = name, mime = mime)
     }
 
+    fun validateRender(value: Any?): PlaybackRender {
+        if (value == null) return PlaybackRender.MEDIA
+        val text = (value as? String)?.trim()?.uppercase()
+        if (text == null || text.isEmpty()) {
+            throw PlaybackRuleViolation("PLAYBACK_RENDER_INVALID", "Render mode must be MEDIA or PAGE")
+        }
+        return try {
+            PlaybackRender.valueOf(text)
+        } catch (_: IllegalArgumentException) {
+            throw PlaybackRuleViolation("PLAYBACK_RENDER_INVALID", "Render mode must be MEDIA or PAGE")
+        }
+    }
+
     fun validateRate(rate: Double?): Double {
         if (rate == null || !rate.isFinite() || rate < PlaybackLimits.MIN_RATE || rate > PlaybackLimits.MAX_RATE) {
             throw PlaybackRuleViolation("PLAYBACK_RATE_INVALID", "Rate must be ${PlaybackLimits.MIN_RATE}..${PlaybackLimits.MAX_RATE}")
@@ -319,6 +340,7 @@ class PlaybackRoom(private val now: () -> Long = System::currentTimeMillis) {
         title: String?,
         atMs: Long = now(),
         localFile: LocalFileShare? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
     ): PlaybackState {
         PlaybackRules.requirePermission(room, installationId, Permission.SERVICE_VIDEO)
         val normalizedUrl = PlaybackRules.validateUrl(url)
@@ -336,6 +358,7 @@ class PlaybackRoom(private val now: () -> Long = System::currentTimeMillis) {
             rate = 1.0,
             startedAtMs = atMs,
             localFile = PlaybackRules.validateLocalFile(localFile),
+            render = render,
         )
         return snapshot()
     }
@@ -646,6 +669,7 @@ object PlaybackWireCodec {
         "anchorAtMs" to source.anchorAtMs,
         "rate" to source.rate,
         "startedAtMs" to source.startedAtMs,
+        "render" to source.render.name,
         "localFile" to source.localFile?.let { share ->
             linkedMapOf<String, Any?>(
                 "fileId" to share.fileId,
@@ -669,7 +693,17 @@ object PlaybackWireCodec {
         rate = decodeDouble(value["rate"]),
         startedAtMs = value.long("startedAtMs"),
         localFile = decodeLocalFile(value["localFile"]),
+        render = decodeRender(value["render"]),
     )
+
+    private fun decodeRender(value: Any?): PlaybackRender {
+        val text = (value as? String) ?: return PlaybackRender.MEDIA
+        return try {
+            PlaybackRender.valueOf(text.trim().uppercase())
+        } catch (_: IllegalArgumentException) {
+            PlaybackRender.MEDIA
+        }
+    }
 
     /** Decodes the optional `localFile` descriptor from a `playback_start` payload or a source. */
     fun decodeLocalFile(value: Any?): LocalFileShare? {

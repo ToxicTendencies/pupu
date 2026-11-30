@@ -66,6 +66,19 @@ function validatePlayableUrl(url) {
   return rejectLocalFileUrl(validatePlaybackUrl(url));
 }
 
+/** How a source is shown: played as media, or rendered as a page (spec §122, protocol 1.8). */
+export function validateRender(render) {
+  if (render === undefined || render === null || render === '') return 'MEDIA';
+  if (typeof render !== 'string') {
+    throw new PlaybackValidationError('PLAYBACK_RENDER_INVALID', 'Render mode must be MEDIA or PAGE');
+  }
+  const normalized = render.trim().toUpperCase();
+  if (normalized !== 'MEDIA' && normalized !== 'PAGE') {
+    throw new PlaybackValidationError('PLAYBACK_RENDER_INVALID', 'Render mode must be MEDIA or PAGE');
+  }
+  return normalized;
+}
+
 export function validateLocalFile(share) {
   if (share == null) return null;
   if (typeof share !== 'object') {
@@ -143,7 +156,7 @@ export class PlaybackRoom {
     this.#suggestions = [];
   }
 
-  start(state, installationId, nickname, url, title, atMs = this.#now(), localFile = null) {
+  start(state, installationId, nickname, url, title, atMs = this.#now(), localFile = null, render = 'MEDIA') {
     requirePlaybackPermission(state, installationId, 'SERVICE_VIDEO');
     // A local-file URL is legal here, but only together with its descriptor (§57).
     const normalizedUrl = requireLocalFileDescriptor(validatePlaybackUrl(url), localFile);
@@ -160,6 +173,7 @@ export class PlaybackRoom {
       rate: 1.0,
       startedAtMs: atMs,
       localFile: validateLocalFile(localFile),
+      render: validateRender(render),
     };
     return this.snapshot();
   }

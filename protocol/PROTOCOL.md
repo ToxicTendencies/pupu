@@ -1,4 +1,4 @@
-# Pupu Watch wire protocol v1.7
+# Pupu Watch wire protocol v1.8
 
 ## Envelope
 
@@ -6,7 +6,7 @@
 
 ```json
 {
-  "protocol": { "major": 1, "minor": 7 },
+  "protocol": { "major": 1, "minor": 8 },
   "messageId": "unique-per-sender",
   "sentAtMs": 0,
   "type": "hello",
@@ -23,7 +23,8 @@
 - `1.4` — room chat: text/image/system messages, server-side ring buffer истории и chat permissions;
 - `1.5` — room playback: единый authoritative источник (прямая http(s)-ссылка на видео), очередь, предложения, claim/transfer/orphaned и feature flag `playback-v1`;
 - `1.6` — локальный видеофайл как источник (master-spec §121): необязательный дескриптор `localFile` в `playback_start`/`playback_state` и feature flag `local-file-v1`;
-- `1.7` — прямой канал между участниками: signaling-relay `p2p_*` по room WebSocket и feature flag `p2p-v1`. Сервер только связывает две стороны, медиатрафик через него не проходит.
+- `1.7` — прямой канал между участниками: signaling-relay `p2p_*` по room WebSocket и feature flag `p2p-v1`. Сервер только связывает две стороны, медиатрафик через него не проходит;
+- `1.8` — режим показа источника `render` (`MEDIA`/`PAGE`) и feature flag `web-source-v1`: страница как источник (master-spec §122) показывается кадрами владельца, а не воспроизводится как медиа.
 
 ## Installation authentication
 
@@ -70,7 +71,8 @@ Handshake каждого нового WebSocket-соединения:
 - `playback-v1`;
 - `screen-share-v1`;
 - `local-file-v1`;
-- `p2p-v1`.
+- `p2p-v1`;
+- `web-source-v1`.
 
 ## Room settings
 
@@ -379,7 +381,7 @@ Feature flag `p2p-v1` (protocol `1.7`). Существующий room WebSocket 
 Правила relay:
 
 - отправитель обязан быть участником комнаты (`NOT_IN_ROOM`);
-- `p2p_want` **не содержит адресата**: сервер сам находит владельца по актуальному `playback_state.source.localFile.fileId`. Файла нет в текущем источнике → `SOURCE_REQUIRED`; так зритель не может попросить чужой/устаревший файл;
+- `p2p_want` **не содержит адресата**: сервер сам находит владельца по актуальному `playback_state`. Файла/страницы нет в текущем источнике → `SOURCE_REQUIRED`; так зритель не может попросить чужой/устаревший поток. Идентификатор потока — `source.localFile.fileId` для локального файла и `source.id` для страницы (`render: PAGE`); оба варианта принимаются, потому что оба потока отдаёт напрямую владелец, а не сервер;
 - для остальных типов `toInstallationId` обязателен (`BAD_REQUEST`), должен быть участником комнаты (`PARTICIPANT_NOT_FOUND`) и не совпадать с отправителем (`BAD_REQUEST`); адресат офлайн → `PARTICIPANT_NOT_FOUND`;
 - через relay проходит **whitelist полей** `fileId`, `sdp`, `candidate`, `reason` — лишние поля отбрасываются, relay не может подделать произвольное сообщение;
 - SDP/ICE не буферизуются и не сохраняются: доставка одноразовая, при отсутствии адресата — ошибка отправителю.
@@ -387,6 +389,20 @@ Feature flag `p2p-v1` (protocol `1.7`). Существующий room WebSocket 
 Сообщения relay не меняют состояние комнаты и не участвуют в `room_snapshot`.
 
 Совместимость: клиент со старым backend (< 1.7) получит `UNSUPPORTED_MESSAGE` на `p2p_*`; новый backend принимает клиентов 1.x, но старые клиенты `p2p-*` не шлют. Feature-флаг — единственный надёжный признак готовности обеих сторон.
+
+## Режим показа источника
+
+Feature flag `web-source-v1` (protocol `1.8`). `playback_start` принимает необязательное поле `render`, а `playback_state.source` отдаёт его обратно:
+
+```json
+{ "roomId": "…", "url": "https://example.org/", "title": "Сайт", "render": "PAGE" }
+```
+
+- `render` ∈ `MEDIA` | `PAGE`, по умолчанию `MEDIA`; неизвестное значение → `PLAYBACK_RENDER_INVALID`;
+- **`MEDIA`** — источник воспроизводится как медиа (прямая ссылка, YouTube, RuTube, VK — как раньше);
+- **`PAGE`** — источник показывается **кадрами страницы владельца** (master-spec §122): зритель не загружает сайт сам и не пытается открыть `url` как видео; поток идёт по прямому каналу, для которого `p2p_want` использует `source.id` как идентификатор потока;
+- поле присутствует в каждом `playback_state`, но его **отсутствие означает `MEDIA`** — клиенты до 1.8 продолжают играть всё как медиа;
+- `render` не меняет прав: запуск по-прежнему требует `SERVICE_VIDEO`, очередь/предложения/останов — те же правила.
 
 ## Ограничения WebSocket transport
 

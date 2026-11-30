@@ -809,6 +809,17 @@
 - **в план вписан следующий блок — §122 «Этап 7 — веб-источник»** (§58–§62): полный сайт внутри приложения (главная YouTube, поиск, переходы — не только готовая ссылка), зрители видят страницу и её изменения, но не курсор/рабочий стол/чужие окна; страницей управляет владелец, ввод зрителей и формы не синхронизируются; отдельно — защита чувствительного ввода (пароли, скрытые поля, платёжные реквизиты);
 - **зафиксированы открытые вопросы, которые надо закрыть до кода**: как зритель получает «визуальные изменения» при запрете серверного медиатрафика (кадры по уже существующему прямому каналу против синхронизации URL+скролла с локальной перезагрузкой), что считать чувствительным вводом и как это фильтровать, и что делать с правом `WEB_SOURCE` (оно уже есть в перечислении прав).
 
+## 2026-11-30 — §122 разрез 1: режим показа источника `render` (protocol 1.8)
+
+- **protocol → 1.8, флаг `web-source-v1`**: `Protocol.kt`, `backend/src/protocol.mjs`, features в `hello_ack`, `PROTOCOL.md` — changelog, флаги и новый раздел «Режим показа источника»;
+- **модель**: `enum class PlaybackRender { MEDIA, PAGE }` и поле `PlaybackSource.render` (по умолчанию `MEDIA`); на проводе — ключ `render`, **его отсутствие означает `MEDIA`**, поэтому клиенты до 1.8 продолжают играть всё как медиа; валидация `PlaybackRules.validateRender` → `PLAYBACK_RENDER_INVALID` (Kotlin) и зеркало `validateRender` в `backend/src/playback.mjs`;
+- **проведено через все транспорты**: `playbackStart`/`startPlayback`/`startPlaybackLocal` в `InternetRoomClient`, `InternetRoomSession`, `LanRoomClient`, `LanRoomSession`, `LanRoomHost` (+ разбор `payload["render"]` в LAN-хосте) и `RoomClientController.startPlayback/startPlaybackNow`; под заодно починил склеенную при предыдущей правке строку вызова в `startLocalFilePlayback`;
+- **relay `p2p_want` обобщён**: принимает либо `source.localFile.fileId` (файл), либо `source.id` (страница) — оба потока отдаёт напрямую владелец, сервер по-прежнему только связывает. Старые проверки (`SOURCE_REQUIRED` для несуществующего id) остаются в силе;
+- **новый `backend/test/web-source.test.mjs` — 4 теста**: флаг в `hello_ack`; `render: PAGE` проходит round-trip до обоих участников, а `playback_start` без поля даёт `MEDIA`; неизвестный режим → `PLAYBACK_RENDER_INVALID`; `p2p_want` по `source.id` страницы доходит до владельца с `fromInstallationId` гостя, а мёртвый id → `SOURCE_REQUIRED`;
+- **Kotlin**: в `CoreVerification` — кодек round-trip `PAGE`, удаление поля из провода → `MEDIA` (совместимость со старыми клиентами), `validateRender(null)` → `MEDIA`, `CANVAS` → `PLAYBACK_RENDER_INVALID`;
+- **попутно поймано**: вызов `startPlaybackNow` остался без нового параметра и не скомпилировался — добавлен `render = PlaybackRender.MEDIA`;
+- **проверки**: 4 модуля compile = 0, `node --check` для `playback.mjs`/`hub.mjs`/теста, backend `web-source` 4/4, `CORE_VERIFICATION_OK`, `scripts/verify-all-local.sh` — зелёный.
+
 ## 2026-11-30 — §122: принято решение по архитектуре и снят главный риск
 
 - **решение пользователя (опрос)**: зритель получает страницу **кадрами по прямому P2P-каналу**, а не синхронизацией URL. Обоснование: §59 требует видеть «визуальные изменения», а синхронизация URL даёт каждому свою отрисовку (реклама, вход, регион, JS-состояние) и не показывает изменения, которые не являются навигацией (ввод в форме, hover, открытое меню). Плюс канал уже построен в §121, и тот же транспорт нужен для §135 screen share;

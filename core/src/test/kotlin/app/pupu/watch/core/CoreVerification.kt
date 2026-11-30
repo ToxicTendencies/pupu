@@ -309,6 +309,51 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("onP2pJson")) { "Android bridge must expose the P2P channel" }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("supported: function")) { "WebRTC availability must be queryable" }
 
+    // Spec §122 / protocol 1.8: the render mode round-trips, and a source published without the
+    // field (a client older than web-source-v1) still plays as media.
+    val pageSource = app.pupu.watch.core.playback.PlaybackSource(
+        id = SourceId("src-web"),
+        url = "https://example.org/",
+        title = "Сайт",
+        ownerInstallationId = InstallationId("i_owner"),
+        ownerNickname = "Owner",
+        state = app.pupu.watch.core.source.SourceState.ACTIVE,
+        playing = true,
+        positionMs = 0L,
+        anchorAtMs = 0L,
+        rate = 1.0,
+        startedAtMs = 0L,
+        render = app.pupu.watch.core.playback.PlaybackRender.PAGE,
+    )
+    val pageWire = app.pupu.watch.core.playback.PlaybackWireCodec.encode(
+        app.pupu.watch.core.playback.PlaybackState(pageSource, emptyList(), emptyList(), 1L),
+    )
+    check(
+        app.pupu.watch.core.playback.PlaybackWireCodec.decode(mapOf("playback" to pageWire))
+            .source?.render == app.pupu.watch.core.playback.PlaybackRender.PAGE,
+    ) { "PAGE must survive the wire" }
+    @Suppress("UNCHECKED_CAST")
+    val sourceWire = pageWire["source"] as MutableMap<String, Any?>
+    sourceWire.remove("render")
+    val legacyWire = mapOf(
+        "playback" to mapOf(
+            "source" to sourceWire,
+            "queue" to emptyList<Any?>(),
+            "suggestions" to emptyList<Any?>(),
+            "serverTimeMs" to 1L,
+        ),
+    )
+    check(
+        app.pupu.watch.core.playback.PlaybackWireCodec.decode(legacyWire).source?.render ==
+            app.pupu.watch.core.playback.PlaybackRender.MEDIA,
+    ) { "an absent render must mean MEDIA" }
+    check(app.pupu.watch.core.playback.PlaybackRules.validateRender(null) == app.pupu.watch.core.playback.PlaybackRender.MEDIA)
+    val badRender = runCatching { app.pupu.watch.core.playback.PlaybackRules.validateRender("CANVAS") }.exceptionOrNull()
+    check(
+        badRender is app.pupu.watch.core.playback.PlaybackRuleViolation &&
+            badRender.code == "PLAYBACK_RENDER_INVALID",
+    ) { "an unknown render mode must be refused, was $badRender" }
+
     // Provider payloads are JSON; escapes (\u0026 inside query strings) must survive parsing.
     val streamRoot = app.pupu.watch.core.playback.MiniJson.parse(
         """{"video_balancer":{"default":"https://bl.rutube.ru/route/x.m3u8?sign=a\u0026expire=9"}}""",

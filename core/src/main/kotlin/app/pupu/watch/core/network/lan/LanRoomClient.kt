@@ -9,6 +9,7 @@ import app.pupu.watch.core.network.RoomWireCodec
 import app.pupu.watch.core.network.asObject
 import app.pupu.watch.core.network.string
 import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.room.RoomState
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -152,10 +153,17 @@ class LanRoomClient(
 
     fun requestChatHistory(roomId: RoomId) = send("chat_history_request", mapOf("roomId" to roomId.value))
 
-    fun playbackStart(roomId: RoomId, url: String, title: String? = null, localFile: LocalFileShare? = null) = send("playback_start", buildMap {
+    fun playbackStart(
+        roomId: RoomId,
+        url: String,
+        title: String? = null,
+        localFile: LocalFileShare? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
+    ) = send("playback_start", buildMap {
         put("roomId", roomId.value)
         put("url", url)
         title?.let { put("title", it) }
+        put("render", render.name)
         localFile?.let {
             put("localFile", linkedMapOf(
                 "fileId" to it.fileId,

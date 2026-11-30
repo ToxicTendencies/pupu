@@ -22,7 +22,7 @@ data class VersionedEnvelope<T>(
 )
 
 object Protocol {
-    val CURRENT = ProtocolVersion(1, 7)
+    val CURRENT = ProtocolVersion(1, 8)
     const val FEATURE_ROOM_CORE = "room-core-v1"
     const val FEATURE_RECONNECT = "reconnect-v1"
     const val FEATURE_ROOM_PRIVACY = "room-privacy-v1"
@@ -34,4 +34,5 @@ object Protocol {
     const val FEATURE_PLAYBACK = "playback-v1"
     const val FEATURE_LOCAL_FILE = "local-file-v1"
     const val FEATURE_P2P = "p2p-v1"
+    const val FEATURE_WEB_SOURCE = "web-source-v1"
 }

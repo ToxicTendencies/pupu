@@ -203,7 +203,7 @@ export class ConnectionHub {
       features: [
         'room-core-v1', 'reconnect-v1', 'room-replication-v1', 'installation-proof-v1',
         'room-privacy-v1', 'room-admission-v1', 'room-invite-v1', 'room-template-permissions-v1',
-        'client-carried-room-recovery-v1', 'chat-v1', 'playback-v1', 'screen-share-v1', 'local-file-v1', 'p2p-v1',
+        'client-carried-room-recovery-v1', 'chat-v1', 'playback-v1', 'screen-share-v1', 'local-file-v1', 'p2p-v1', 'web-source-v1',
       ],
     }, message.messageId));
   }
@@ -476,7 +476,10 @@ export class ConnectionHub {
   #playbackStart(connection, message) {
     const payload = message.payload ?? {};
     const { state, nickname } = this.#playbackContext(connection, payload);
-    this.#playbackFor(payload.roomId).start(state, connection.installationId, nickname, payload.url, payload.title, undefined, payload.localFile ?? null);
+    this.#playbackFor(payload.roomId).start(
+      state, connection.installationId, nickname, payload.url, payload.title, undefined, payload.localFile ?? null,
+      payload.render,
+    );
     this.#broadcastPlaybackState(payload.roomId);
   }
 
@@ -582,7 +585,13 @@ export class ConnectionHub {
       const fileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : '';
       if (!fileId) throw new RoomRuleViolation('BAD_REQUEST', 'fileId is required');
       const source = this.#playbackFor(roomId).snapshot().source;
-      if (!source || !source.localFile || source.localFile.fileId !== fileId) {
+      // A local file streams under its descriptor id, a page source under its source id
+      // (master-spec §122) - both are served directly by the owner, never by the server.
+      const servedByOwner = source !== null && (
+        (source.localFile !== null && source.localFile !== undefined && source.localFile.fileId === fileId) ||
+        source.id === fileId
+      );
+      if (!servedByOwner) {
         throw new RoomRuleViolation('SOURCE_REQUIRED', 'No such local file source in this room');
       }
       targetInstallationId = source.ownerInstallationId;
