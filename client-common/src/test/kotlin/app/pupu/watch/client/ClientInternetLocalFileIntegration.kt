@@ -107,6 +107,12 @@ private fun recordingSink(signals: MutableList<String>, connects: MutableList<St
     }
 
     override fun closeChannel() = Unit
+
+    override fun frame(messageB64: String) = Unit
+
+    override fun pageSend(json: String) = Unit
+
+    override fun pageMode(on: Boolean) = Unit
 }
 
 private class HttpResult(val status: Int, val body: ByteArray)

@@ -1226,6 +1226,24 @@ class MainActivity : Activity() {
                 override fun closeChannel() {
                     this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.close()")
                 }
+
+                override fun frame(messageB64: String) {
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.frame(" + JSONObject.quote(messageB64) + ")",
+                    )
+                }
+
+                override fun pageSend(json: String) {
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.pageSend(" + JSONObject.quote(json) + ")",
+                    )
+                }
+
+                override fun pageMode(on: Boolean) {
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.pageMode(" + (if (on) "true" else "false") + ")",
+                    )
+                }
             }
             // Insert below the last child (the subtitle TextView): FrameLayout draws later
             // children on top, and a WebView added last used to cover the subtitle overlay.

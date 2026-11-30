@@ -128,6 +128,9 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
                 browserEngine.p2pConnect(toInstallationId, fileId)
 
             override fun closeChannel() = browserEngine.p2pClose()
+            override fun frame(messageB64: String) = browserEngine.p2pFrame(messageB64)
+            override fun pageSend(json: String) = browserEngine.p2pPageSend(json)
+            override fun pageMode(on: Boolean) = browserEngine.p2pPageMode(on)
         }
     }
     private val videoCards = CardLayout()

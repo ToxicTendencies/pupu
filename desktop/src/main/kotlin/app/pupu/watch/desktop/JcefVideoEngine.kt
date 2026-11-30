@@ -587,6 +587,21 @@ internal class JcefVideoEngine(
         eval("window.PupuP2P && window.PupuP2P.connect(" + jsonString(toInstallationId) + "," + jsonString(fileId) + ")")
     }
 
+    /** Host → page (owner): one already-framed binary message of the web-source stream (§122). */
+    fun p2pFrame(messageB64: String) {
+        eval("window.PupuP2P && window.PupuP2P.frame(" + jsonString(messageB64) + ")")
+    }
+
+    /** Host → page: a control string for the peer (`page_on`/`page_off`/`page_ack`/…). */
+    fun p2pPageSend(json: String) {
+        eval("window.PupuP2P && window.PupuP2P.pageSend(" + jsonString(json) + ")")
+    }
+
+    /** Host → page: which binary format incoming messages use (web-source frame or file window). */
+    fun p2pPageMode(on: Boolean) {
+        eval("window.PupuP2P && window.PupuP2P.pageMode(" + (if (on) "true" else "false") + ")")
+    }
+
     private fun evalNow(expr: String) {
         val b = browser ?: return
         val url = pageUrl ?: "about:blank"

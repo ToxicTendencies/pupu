@@ -309,6 +309,34 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("onP2pJson")) { "Android bridge must expose the P2P channel" }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("supported: function")) { "WebRTC availability must be queryable" }
 
+    // Web source (§122, plan slice 2): the page stays a dumb pipe — it parses incoming binary
+    // according to a mode the host sets, forwards peer control strings untouched, queues what
+    // was written before the channel opened, and hands framed messages to the host as-is.
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("pageMode: function")) {
+        "the host must be able to switch the binary parser"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("pageSend: function")) {
+        "control strings need a host entry point"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("frame: function")) {
+        "framed messages need a host entry point"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("P2P.mode === 'page'")) {
+        "the page must know which binary format it parses"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('page_frame'")) {
+        "frames must reach the host untouched"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("if (m && m.t) p2pEmit(m.t")) {
+        "peer control messages (page_on/off/ack/meta/state) must be forwarded as-is"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pFlush")) {
+        "messages queued before the channel opens must be flushed on open"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("P2P.outbox = []")) {
+        "a reconnect must start with an empty outbox"
+    }
+
     // Spec §122 / protocol 1.8: the render mode round-trips, and a source published without the
     // field (a client older than web-source-v1) still plays as media.
     val pageSource = app.pupu.watch.core.playback.PlaybackSource(

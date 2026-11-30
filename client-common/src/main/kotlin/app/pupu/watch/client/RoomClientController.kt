@@ -17,6 +17,11 @@ import app.pupu.watch.core.playback.LOCAL_FILE_PATH_PREFIX
 import app.pupu.watch.core.playback.LocalMediaServer
 import app.pupu.watch.core.playback.MediaCache
 import app.pupu.watch.core.playback.MediaSource
+import app.pupu.watch.core.playback.PageFrameInbox
+import app.pupu.watch.core.playback.PageFramePump
+import app.pupu.watch.core.playback.PageFrameResult
+import app.pupu.watch.core.playback.PageFrameWire
+import app.pupu.watch.core.playback.PageStreamMeta
 import app.pupu.watch.core.playback.PlaybackSource
 import app.pupu.watch.core.playback.RemoteMediaSource
 import app.pupu.watch.core.playback.localFileToken
@@ -66,6 +71,15 @@ interface P2pPageSink {
 
     /** Drop the peer; the page keeps running, only the channel goes away. */
     fun closeChannel()
+
+    /** One already-framed binary message of the web-source stream (§122), base64-encoded. */
+    fun frame(messageB64: String)
+
+    /** An arbitrary control string for the peer (`page_on`/`page_off`/`page_ack`/`page_meta`/`page_state`). */
+    fun pageSend(json: String)
+
+    /** Tells the page which binary format incoming messages use: web-source frame or file window. */
+    fun pageMode(on: Boolean)
 }
 
 data class PendingJoinRequestUi(
@@ -142,6 +156,35 @@ class RoomClientController(
 
     /** Owner side: the very object shared through [LocalMediaServer], read on demand. */
     @Volatile private var p2pOwner: MediaSource? = null
+
+    // --- Web source frames (master-spec §122, plan slice 2) ----------------------------
+    // The owner pumps JPEG snapshots through the same direct channel that carries file
+    // windows; the viewer reassembles them. The page stays a dumb pipe — this is where the
+    // fps/ack policy and the fragmenting live, so both are testable without a browser.
+    private val pagePump = PageFramePump()
+    private val pageInbox = PageFrameInbox()
+
+    /** Viewer side: the render hook for a complete frame (slice 4 wires the surface here). */
+    @Volatile var onPageFrame: ((ByteArray) -> Unit)? = null
+
+    /** Viewer side: what the owner announced in `page_meta` (size and fps of the stream). */
+    @Volatile var pageStreamMeta: PageStreamMeta? = null
+        private set
+
+    /** Viewer side: the URL the owner is currently showing (`page_state`), with its nav counter. */
+    @Volatile var pageViewerUrl: String? = null
+        private set
+
+    @Volatile private var pageViewerSource: PlaybackSource? = null
+    @Volatile private var pageViewerOn = false
+    @Volatile private var pageViewerAttempt = 0
+    @Volatile private var pageStreamWidth = DEFAULT_PAGE_STREAM_WIDTH
+    @Volatile private var pageStreamHeight = DEFAULT_PAGE_STREAM_HEIGHT
+    @Volatile private var pageStateUrl: String? = null
+    private var pageNav = 0
+    private val pageScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "pupu-page-stream").also { it.isDaemon = true }
+    }
 
     fun state(): ClientUiState = stateRef.get()
 
@@ -547,6 +590,7 @@ class RoomClientController(
     private fun shutdownLocalMedia() {
         p2pOwner = null
         teardownP2pViewer()
+        teardownPageViewer()
         runCatching { p2pViewerCache?.clear() }
         p2pViewerCache = null
         synchronized(localMediaLock) {
@@ -638,9 +682,167 @@ class RoomClientController(
                 val len = (message["len"] as? Number)?.toInt() ?: return
                 serveOwnerWindow(off, len)
             }
+            // §122 frame stream: control messages the page forwarded verbatim.
+            "page_on" -> {
+                if (pagePump.viewerAttached()) sendPageMeta()
+            }
+            "page_off" -> pagePump.viewerDetached()
+            "page_ack" -> (message["seq"] as? Number)?.toInt()?.let { pagePump.ack(it) }
+            // Viewer: one framed snapshot (or fragment) from the owner.
+            "page_frame" -> handlePageFrame(message["b64"] as? String ?: return)
+            "page_meta" -> {
+                val w = (message["w"] as? Number)?.toInt() ?: return
+                val h = (message["h"] as? Number)?.toInt() ?: return
+                val fps = (message["fps"] as? Number)?.toInt() ?: return
+                pageStreamMeta = PageStreamMeta(w, h, fps)
+            }
+            "page_state" -> {
+                pageViewerUrl = (message["url"] as? String) ?: return
+            }
+            // Channel lifecycle: a dead channel stops the owner's capture and makes an active
+            // page viewer reconnect (bounded backoff, reset once the channel is open again).
+            "open" -> pageViewerAttempt = 0
+            "closed" -> handlePageChannelClosed()
             // Page-side lifecycle is informational; a failure is already visible to the viewer.
             else -> Unit
         }
+    }
+
+    /** Viewer: decode one wire message, reassemble it and confirm receipt to the owner. */
+    private fun handlePageFrame(b64: String) {
+        val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return
+        val chunk = PageFrameWire.decode(bytes) ?: return
+        val result = pageInbox.accept(chunk)
+        if (result is PageFrameResult.Partial) return
+        // A late frame is acknowledged too: the owner waits for page_ack and must not stall
+        // the stream because this viewer dropped the snapshot.
+        val ackSeq = when (result) {
+            is PageFrameResult.Delivered -> result.ackSeq
+            is PageFrameResult.Stale -> result.ackSeq
+            PageFrameResult.Partial -> return
+        }
+        runCatching { p2pPageSink?.pageSend(Json.stringify(mapOf("t" to "page_ack", "seq" to ackSeq))) }
+        if (result is PageFrameResult.Delivered) onPageFrame?.invoke(result.bytes)
+    }
+
+    private fun handlePageChannelClosed() {
+        pagePump.channelClosed()
+        if (pageViewerSource != null && pageViewerOn) {
+            pageViewerOn = false
+            schedulePageReconnect()
+        }
+    }
+
+    /**
+     * The viewer side of §122: a PAGE source owned by someone else is watched as frames over
+     * the same direct channel that carries file windows. The page is told which binary format
+     * to expect, the peer opens towards the owner, and `page_on` (queued until the channel is
+     * up) asks the owner to start capturing.
+     */
+    internal fun startPageViewer(source: PlaybackSource) {
+        val id = source.id.value
+        if (pageViewerSource?.id == source.id && pageViewerOn) return
+        if (pageViewerSource?.id != source.id) {
+            teardownPageViewer()
+            pageViewerSource = source
+            pageViewerAttempt = 0
+            pageInbox.reset()
+            pageStreamMeta = null
+            pageViewerUrl = null
+        }
+        val sink = p2pPageSink
+        sink?.pageMode(true)
+        sink?.connect(source.ownerInstallationId.value, id)
+        // The relay validates the id against the room's current source (source.id for a page).
+        if (state().activeTransport == ActiveTransport.INTERNET) runCatching { sendP2pWant(id) }
+        sink?.pageSend(PAGE_ON_JSON)
+        pageViewerOn = true
+    }
+
+    /** Drops the page viewer: tell the owner to stop, parse file windows again, close the peer. */
+    internal fun teardownPageViewer() {
+        if (pageViewerSource == null) return
+        pageViewerSource = null
+        pageViewerOn = false
+        pageViewerAttempt = 0
+        pageStreamMeta = null
+        pageViewerUrl = null
+        val sink = p2pPageSink ?: return
+        runCatching { sink.pageSend(PAGE_OFF_JSON) }
+        runCatching { sink.pageMode(false) }
+        runCatching { sink.closeChannel() }
+    }
+
+    /** Re-open a page channel that died under us; backoff grows until `open` resets it. */
+    private fun schedulePageReconnect() {
+        val source = pageViewerSource ?: return
+        val attempt = pageViewerAttempt++
+        val delayMs = when (attempt) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 4_000L
+            3 -> 8_000L
+            else -> 15_000L
+        }
+        pageScheduler.schedule({
+            if (pageViewerSource?.id == source.id && !pageViewerOn) startPageViewer(source)
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    // --- owner side of the frame stream ---------------------------------------------
+
+    /** Owner: true while at least one viewer wants frames — the capture runs only then. */
+    fun pageStreamActive(): Boolean = pagePump.viewers > 0
+
+    /**
+     * Owner: what `page_meta` announces (real size once the capture knows it, fps of the
+     * pump). Re-sent immediately when viewers are already waiting for the first frame.
+     */
+    fun configurePageStream(width: Int, height: Int, fps: Int) {
+        pageStreamWidth = width.coerceAtLeast(1)
+        pageStreamHeight = height.coerceAtLeast(1)
+        pagePump.fps = fps.coerceIn(1, 60)
+        if (pagePump.viewers > 0) sendPageMeta()
+    }
+
+    /** Owner: current URL of the shown page; a change increments the nav counter (`page_state`). */
+    fun publishPageState(url: String) {
+        if (url == pageStateUrl) return
+        pageStateUrl = url
+        pageNav++
+        val payload = Json.stringify(mapOf("t" to "page_state", "url" to url, "nav" to pageNav))
+        runCatching { p2pPageSink?.pageSend(payload) }
+    }
+
+    /**
+     * Owner: one JPEG snapshot from the capture (§122). Returns false — and the caller drops
+     * the snapshot — when nobody is watching, when it is faster than `fps`, or when the
+     * previous frame has not been confirmed yet.
+     */
+    fun pageFrameReady(jpeg: ByteArray): Boolean {
+        if (jpeg.isEmpty()) return false
+        val sink = p2pPageSink ?: return false
+        val seq = pagePump.claim(System.currentTimeMillis()) ?: return false
+        var offset = 0
+        while (offset < jpeg.size) {
+            val length = minOf(PageFrameWire.MAX_FRAGMENT_BYTES, jpeg.size - offset)
+            val flags = if (offset + length >= jpeg.size) 0 else PageFrameWire.FLAG_CONTINUED
+            val message = PageFrameWire.encode(seq, flags, jpeg, offset, length)
+            runCatching { sink.frame(Base64.getEncoder().encodeToString(message)) }
+            offset += length
+        }
+        return true
+    }
+
+    private fun sendPageMeta() {
+        val sink = p2pPageSink ?: return
+        val payload = Json.stringify(mapOf(
+            "t" to "page_meta",
+            "w" to pageStreamWidth,
+            "h" to pageStreamHeight,
+            "fps" to pagePump.fps,
+        ))
+        runCatching { sink.pageSend(payload) }
     }
 
     /** Room-relayed signalling is pushed into the page as-is; the page only applies it. */
@@ -691,16 +893,24 @@ class RoomClientController(
     /** Called for every internet `playback_state`; owns the viewer side of the channel. */
     private fun onPlaybackState(playback: PlaybackState) {
         val source = playback.source
-        val share = source?.localFile
-        val weAreViewer = state().activeTransport == ActiveTransport.INTERNET &&
-            share != null &&
-            source.ownerInstallationId != identity.installationId
-        if (!weAreViewer) {
-            if (p2pViewer != null) teardownP2pViewer()
-            return
+        val internet = state().activeTransport == ActiveTransport.INTERNET
+        val foreign = internet && source != null && source.ownerInstallationId != identity.installationId
+        // One source, one viewer role: a PAGE source is watched as frames (§122), everything
+        // else with a descriptor is read as file bytes (§121) — never both at once.
+        val pageSource = if (foreign && source.render == PlaybackRender.PAGE) source else null
+        val fileShare = if (foreign && source.render != PlaybackRender.PAGE) source.localFile else null
+
+        if (pageSource == null && pageViewerSource != null) teardownPageViewer()
+        if (fileShare == null && p2pViewer != null) teardownP2pViewer()
+
+        when {
+            pageSource != null -> startPageViewer(pageSource)
+            fileShare != null -> {
+                if (p2pViewer == null || p2pViewerFileId != fileShare.fileId) {
+                    startP2pViewer(fileShare, source!!.ownerInstallationId.value)
+                }
+            }
         }
-        if (p2pViewer != null && p2pViewerFileId == share.fileId) return
-        startP2pViewer(share, source.ownerInstallationId.value)
     }
 
     internal fun startP2pViewer(share: LocalFileShare, ownerInstallationId: String) {
@@ -1296,6 +1506,7 @@ class RoomClientController(
         shutdownLocalMedia()
         browser?.close()
         browser = null
+        pageScheduler.shutdownNow()
         worker.shutdownNow()
         worker.awaitTermination(1, TimeUnit.SECONDS)
     }
@@ -1306,6 +1517,14 @@ private fun AdmissionCandidate.toUi() = PendingJoinRequestUi(requestId, particip
 /** Transient connection statuses that must not survive an automatic reconnect. */
 /** One DataChannel message never carries more than this (Chromium's cap is 256 KB). */
 private const val MAX_P2P_WINDOW_BYTES = 128L * 1024
+
+/** §122: control strings of the frame stream, sent verbatim over the direct channel. */
+private const val PAGE_ON_JSON = """{"t":"page_on"}"""
+private const val PAGE_OFF_JSON = """{"t":"page_off"}"""
+
+/** What `page_meta` announces until the capture reports its real size (plan slice 2). */
+private const val DEFAULT_PAGE_STREAM_WIDTH = 1280
+private const val DEFAULT_PAGE_STREAM_HEIGHT = 720
 
 /** Spec §56: viewer media cache lives under the app data directory and dies with the room. */
 private const val MEDIA_CACHE_DIR = "media-cache"

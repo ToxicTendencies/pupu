@@ -1181,10 +1181,14 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   // --- Direct channel to another participant (protocol 1.7, flag p2p-v1) ---------------
   // The room socket only relays SDP/ICE between the two peers; the bytes of a shared local
-  // file travel on this DataChannel. Every page-to-host message goes out as a 'P:' event:
-  // room-bound ones (offer/answer/candidate) are forwarded by the host into the room, local
-  // ones (need/deliver/open/closed/failed) are handled by the host in place.
-  var P2P = { pc: null, dc: null, role: null, peer: null, fileId: null };
+  // file — and the frames of a web source (§122) — travel on this DataChannel. Every
+  // page-to-host message goes out as a 'P:' event: room-bound ones (offer/answer/candidate)
+  // are forwarded by the host into the room, local ones (need/deliver/page_*/open/closed)
+  // are handled by the host in place.
+  // mode 'file'  — incoming binary = 4-byte offset + window bytes (§121)
+  // mode 'page'  — incoming binary = page frame header + JPEG (§122); set by the host
+  // outbox       — control strings written before the channel opened, flushed on open
+  var P2P = { pc: null, dc: null, role: null, peer: null, fileId: null, mode: 'file', outbox: [] };
 
   function p2pB64(u8) {
     var s = '', step = 0x8000;
@@ -1219,21 +1223,50 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     return pc;
   }
 
+  function p2pQueueSend(text) {
+    try {
+      if (P2P.dc && P2P.dc.readyState === 'open') { P2P.dc.send(text); return; }
+      // Keep the newest control messages: page_state/page_ack matter more than old ones.
+      if (P2P.outbox.length >= 32) P2P.outbox.shift();
+      P2P.outbox.push(text);
+    } catch (e) {}
+  }
+
+  function p2pFlush() {
+    if (!P2P.dc || P2P.dc.readyState !== 'open') return;
+    var pending = P2P.outbox;
+    P2P.outbox = [];
+    for (var i = 0; i < pending.length; i++) {
+      try { P2P.dc.send(pending[i]); } catch (e) {}
+    }
+  }
+
   function p2pBind(dc) {
     P2P.dc = dc;
     dc.binaryType = 'arraybuffer';
-    dc.onopen = function () { p2pEmit('open', { fileId: P2P.fileId }); };
+    dc.onopen = function () { p2pEmit('open', { fileId: P2P.fileId }); p2pFlush(); };
     dc.onclose = function () { p2pEmit('closed', { fileId: P2P.fileId }); };
     dc.onmessage = function (ev) {
       try {
         if (typeof ev.data === 'string') {
           var m = JSON.parse(ev.data);
           // Owner side: the viewer asks for a window; the host reads it from the file.
-          if (m && m.t === 'want') p2pEmit('need', { off: m.off, len: m.len });
+          if (m && m.t === 'want') { p2pEmit('need', { off: m.off, len: m.len }); return; }
+          // Control messages of the frame stream (page_on/off/ack/meta/state) are forwarded
+          // to the host with their own type; the page never interprets them.
+          if (m && m.t) p2pEmit(m.t, m);
           return;
         }
         var u8 = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
-        if (!u8 || u8.length < 4) return;
+        if (!u8) return;
+        if (P2P.mode === 'page') {
+          // Web source (§122): hand the whole framed message to the host, which owns the
+          // format (PageFrameWire) — the page only knows which parser is active.
+          if (u8.length < 8) return;
+          p2pEmit('page_frame', { b64: p2pB64(u8) });
+          return;
+        }
+        if (u8.length < 4) return;
         var off = ((u8[0] << 24) | (u8[1] << 16) | (u8[2] << 8) | u8[3]) >>> 0;
         // Viewer side: a framed window from the owner, handed to RemoteMediaSource.
         p2pEmit('deliver', { off: off, b64: p2pB64(u8.subarray(4)) });
@@ -1248,6 +1281,10 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     connect: function (toInstallationId, fileId) {
       if (!window.PupuP2P.supported()) { p2pEmit('failed', { reason: 'WebRTC недоступен' }); return false; }
       try {
+        // A reconnect after a dropped channel must start from a fresh peer: the previous
+        // RTCPeerConnection is closed and cannot renegotiate.
+        if (P2P.pc) { try { P2P.pc.close(); } catch (e) {} P2P.pc = null; P2P.dc = null; }
+        P2P.outbox = [];
         P2P.role = 'viewer';
         P2P.peer = toInstallationId;
         P2P.fileId = fileId;
@@ -1321,9 +1358,27 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
       P2P.role = null;
       P2P.peer = null;
       P2P.fileId = null;
+      P2P.mode = 'file';
+      P2P.outbox = [];
     },
 
-    state: function () { return JSON.stringify({ role: P2P.role, open: !!(P2P.dc && P2P.dc.readyState === 'open'), fileId: P2P.fileId }); }
+    // Host -> page: which binary format incoming messages use ('page' = web-source frame).
+    pageMode: function (on) { P2P.mode = on ? 'page' : 'file'; },
+
+    // Host -> page: an arbitrary control string for the peer (page_on/off/ack/meta/state).
+    // Queued while the channel is still opening, flushed as soon as it is up.
+    pageSend: function (json) { p2pQueueSend(json); },
+
+    // Host -> page (owner): one already-framed binary message (PageFrameWire) to send as-is.
+    frame: function (b64) {
+      try {
+        if (!P2P.dc || P2P.dc.readyState !== 'open') return false;
+        P2P.dc.send(p2pBytes(b64).buffer);
+        return true;
+      } catch (e) { return false; }
+    },
+
+    state: function () { return JSON.stringify({ role: P2P.role, open: !!(P2P.dc && P2P.dc.readyState === 'open'), fileId: P2P.fileId, mode: P2P.mode }); }
   };
 
   window.PupuPlayer = {

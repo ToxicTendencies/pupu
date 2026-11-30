@@ -46,6 +46,12 @@ fun main() {
         override fun closeChannel() {
             closed++
         }
+
+        override fun frame(messageB64: String) = Unit
+
+        override fun pageSend(json: String) = Unit
+
+        override fun pageMode(on: Boolean) = Unit
     }
     controller.p2pPageSink = sink
 
