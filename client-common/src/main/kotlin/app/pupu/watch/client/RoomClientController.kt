@@ -35,6 +35,11 @@ fun interface ClientStateListener { fun onState(state: ClientUiState) }
 
 enum class ActiveTransport { NONE, INTERNET, LAN_HOST, LAN_CLIENT }
 
+/** Inbound P2P signalling (protocol 1.7) relayed by the server from another room participant. */
+fun interface P2pSignalHandler {
+    fun onSignal(type: String, fromInstallationId: String, payload: Map<String, Any?>)
+}
+
 data class PendingJoinRequestUi(
     val requestId: String,
     val participantId: String,
@@ -95,6 +100,9 @@ class RoomClientController(
     private val localMediaLock = Any()
     @Volatile private var localMedia: LocalMediaServer? = null
     @Volatile private var sharedFileToken: String? = null
+
+    /** Set by the player engine that owns the WebRTC peer; null while no direct channel is open. */
+    @Volatile var p2pSignalHandler: P2pSignalHandler? = null
 
     fun state(): ClientUiState = stateRef.get()
 
@@ -503,6 +511,39 @@ class RoomClientController(
         }
     }
 
+    // --- P2P signalling (protocol 1.7) -----------------------------------------
+
+    /**
+     * Sends one signalling message over the room socket. Fire-and-forget and silent: ICE
+     * candidates arrive in bursts, so unlike a user-visible playback action this must not touch
+     * the status line. [quiet] failures are expected (peer already gone) and stay unnoticed.
+     */
+    private fun sendP2p(quiet: Boolean, action: (InternetRoomSession) -> String) {
+        worker.execute {
+            runCatching {
+                if (state().activeTransport != ActiveTransport.INTERNET) {
+                    error("Прямой канал доступен только в интернет-комнате")
+                }
+                action(internet ?: error("Нет интернет-комнаты"))
+            }.onFailure { if (!quiet) publishError(userFacingError(it)) }
+        }
+    }
+
+    /** Asks the room's current local-file owner to open a direct channel to this device. */
+    fun sendP2pWant(fileId: String) = sendP2p(quiet = false) { it.p2pWant(fileId) }
+
+    fun sendP2pOffer(toInstallationId: String, sdp: String) =
+        sendP2p(quiet = false) { it.p2pOffer(toInstallationId, sdp) }
+
+    fun sendP2pAnswer(toInstallationId: String, sdp: String) =
+        sendP2p(quiet = false) { it.p2pAnswer(toInstallationId, sdp) }
+
+    fun sendP2pCandidate(toInstallationId: String, candidate: Map<String, Any?>) =
+        sendP2p(quiet = true) { it.p2pCandidate(toInstallationId, candidate) }
+
+    fun sendP2pClosed(toInstallationId: String, reason: String? = null) =
+        sendP2p(quiet = true) { it.p2pClosed(toInstallationId, reason) }
+
     fun playbackCommand(action: String, positionMs: Long? = null, rate: Double? = null) {
         runAsync("Отправляем команду…", keepRoom = true) {
             when (state().activeTransport) {
@@ -794,6 +835,10 @@ class RoomClientController(
             "remote_control_local" -> publish { it.copy(remoteControlsLocal = true) }
             "remote_control_local_stopped" -> publish { it.copy(remoteControlsLocal = false) }
             "cursor_position", "mouse_click", "keyboard_input" -> Unit
+            "p2p_want", "p2p_offer", "p2p_answer", "p2p_candidate", "p2p_closed" -> {
+                val from = message.payload["fromInstallationId"] as? String
+                if (from != null) p2pSignalHandler?.onSignal(message.type, from, message.payload)
+            }
             "room_removed" -> publishError("Вы были удалены из комнаты")
             "error" -> {
                 // While the reconnect loop is negotiating the session on a fresh socket the

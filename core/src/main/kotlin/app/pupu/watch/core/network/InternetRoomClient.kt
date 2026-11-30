@@ -262,6 +262,27 @@ class InternetRoomClient(
     fun playbackRequest(roomId: RoomId): String =
         sendEnvelope("playback_request", mapOf("roomId" to roomId.value))
 
+    // --- P2P signalling (protocol 1.7): the room socket addresses SDP/ICE between peers, ---
+
+    fun p2pWant(roomId: RoomId, fileId: String): String =
+        sendEnvelope("p2p_want", mapOf("roomId" to roomId.value, "fileId" to fileId))
+
+    fun p2pOffer(roomId: RoomId, toInstallationId: String, sdp: String): String =
+        sendEnvelope("p2p_offer", p2pTarget(roomId, toInstallationId) + mapOf("sdp" to sdp))
+
+    fun p2pAnswer(roomId: RoomId, toInstallationId: String, sdp: String): String =
+        sendEnvelope("p2p_answer", p2pTarget(roomId, toInstallationId) + mapOf("sdp" to sdp))
+
+    fun p2pCandidate(roomId: RoomId, toInstallationId: String, candidate: Map<String, Any?>): String =
+        sendEnvelope("p2p_candidate", p2pTarget(roomId, toInstallationId) + mapOf("candidate" to candidate))
+
+    fun p2pClosed(roomId: RoomId, toInstallationId: String, reason: String?): String =
+        sendEnvelope("p2p_closed", p2pTarget(roomId, toInstallationId) +
+            (if (reason == null) emptyMap() else mapOf("reason" to reason)))
+
+    private fun p2pTarget(roomId: RoomId, toInstallationId: String): Map<String, Any?> =
+        mapOf("roomId" to roomId.value, "toInstallationId" to toInstallationId)
+
     fun awaitMessage(type: String, timeoutMs: Long = 5_000): WireMessage? {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         val skipped = mutableListOf<WireMessage>()

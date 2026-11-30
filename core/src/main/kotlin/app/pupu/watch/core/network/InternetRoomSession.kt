@@ -256,6 +256,23 @@ class InternetRoomSession(
 
     fun requestPlaybackState(): String = requireConnected().playbackRequest(roomId)
 
+    // --- P2P signalling (protocol 1.7): internet rooms only. LAN rooms read the owner's file ---
+    // --- straight over their own TCP and never need a relay.                                 ---
+
+    fun p2pWant(fileId: String): String = requireConnected().p2pWant(roomId, fileId)
+
+    fun p2pOffer(toInstallationId: String, sdp: String): String =
+        requireConnected().p2pOffer(roomId, toInstallationId, sdp)
+
+    fun p2pAnswer(toInstallationId: String, sdp: String): String =
+        requireConnected().p2pAnswer(roomId, toInstallationId, sdp)
+
+    fun p2pCandidate(toInstallationId: String, candidate: Map<String, Any?>): String =
+        requireConnected().p2pCandidate(roomId, toInstallationId, candidate)
+
+    fun p2pClosed(toInstallationId: String, reason: String?): String =
+        requireConnected().p2pClosed(roomId, toInstallationId, reason)
+
     /** Clean room leave. This intentionally suppresses automatic reconnect. */
     fun leave(timeoutMs: Long = 3_000) {
         val client = synchronized(lock) { active?.client } ?: return
