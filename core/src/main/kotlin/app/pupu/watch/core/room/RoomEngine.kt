@@ -80,7 +80,77 @@ class RoomEngine(
                 listOf(RoomEvent.IndividualPermissionChanged(command.target, command.permission, command.allowed))
             }
             is RoomCommand.Tick -> decideTick(state, command.atMs)
+            is RoomCommand.ShareScreen -> decideShareScreen(state, command)
+            is RoomCommand.StopShareScreen -> decideStopShareScreen(state, command)
+            is RoomCommand.CursorPosition -> decideCursor(state, command)
+            is RoomCommand.MouseClick -> decideMouseClick(state, command)
+            is RoomCommand.KeyboardInput -> decideKeyboardInput(state, command)
         }
+    }
+
+    private fun decideShareScreen(state: RoomState, command: RoomCommand.ShareScreen): List<RoomEvent> {
+        if (state.activeScreenShareInstallationId != null) {
+            throw RoomRuleViolation("Screen share already active")
+        }
+        val participant = state.participants[command.participantId]
+            ?: throw RoomRuleViolation("Participant not found")
+        if (!state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
+            throw RoomRuleViolation("Permission denied: SCREEN_SHARE")
+        }
+        if (command.sourceType !in listOf(
+            app.pupu.watch.core.source.SourceType.FULL_SCREEN,
+            app.pupu.watch.core.source.SourceType.APPLICATION,
+            app.pupu.watch.core.source.SourceType.REGION,
+        )) {
+            throw RoomRuleViolation("Invalid source type for screen share")
+        }
+        return listOf(RoomEvent.ScreenShareStarted(command.participantId, command.sourceId, command.sourceType))
+    }
+
+    private fun decideStopShareScreen(state: RoomState, command: RoomCommand.StopShareScreen): List<RoomEvent> {
+        val participant = state.participants[command.participantId]
+            ?: throw RoomRuleViolation("Participant not found")
+        if (state.activeScreenShareInstallationId != participant.installationId) {
+            throw RoomRuleViolation("Not active screen sharer")
+        }
+        return listOf(RoomEvent.ScreenShareStopped(command.participantId))
+    }
+
+    private fun decideCursor(state: RoomState, command: RoomCommand.CursorPosition): List<RoomEvent> {
+        val participant = state.participants[command.participantId]
+            ?: throw RoomRuleViolation("Participant not found")
+        if (state.remoteControlParticipantId != command.participantId) {
+            // Allow if participant has CONTROL permission or is the screen sharer
+            val isScreenSharer = state.activeScreenShareInstallationId == participant.installationId
+            if (!isScreenSharer && !state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
+                throw RoomRuleViolation("Permission denied: remote control")
+            }
+        }
+        return listOf(RoomEvent.CursorPositionChanged(command.participantId, command.x, command.y))
+    }
+
+    private fun decideMouseClick(state: RoomState, command: RoomCommand.MouseClick): List<RoomEvent> {
+        val participant = state.participants[command.participantId]
+            ?: throw RoomRuleViolation("Participant not found")
+        if (state.remoteControlParticipantId != command.participantId) {
+            val isScreenSharer = state.activeScreenShareInstallationId == participant.installationId
+            if (!isScreenSharer && !state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
+                throw RoomRuleViolation("Permission denied: remote control")
+            }
+        }
+        return listOf(RoomEvent.MouseClickEvent(command.participantId, command.button, command.x, command.y))
+    }
+
+    private fun decideKeyboardInput(state: RoomState, command: RoomCommand.KeyboardInput): List<RoomEvent> {
+        val participant = state.participants[command.participantId]
+            ?: throw RoomRuleViolation("Participant not found")
+        if (state.remoteControlParticipantId != command.participantId) {
+            val isScreenSharer = state.activeScreenShareInstallationId == participant.installationId
+            if (!isScreenSharer && !state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
+                throw RoomRuleViolation("Permission denied: remote control")
+            }
+        }
+        return listOf(RoomEvent.KeyboardInputEvent(command.participantId, command.key, command.type, command.modifiers))
     }
 
     private fun decideJoin(state: RoomState, command: RoomCommand.Join): List<RoomEvent> {
@@ -302,6 +372,18 @@ class RoomEngine(
                 lifecycle = event.lifecycle,
                 emptySinceMs = if (event.lifecycle == RoomLifecycle.EMPTY_GRACE_PERIOD) event.atMs else null,
             )
+            is RoomEvent.ScreenShareStarted -> state.copy(
+                activeScreenShareInstallationId = state.participants[event.participantId]?.installationId,
+                activeScreenShareSourceId = event.sourceId,
+            )
+            is RoomEvent.ScreenShareStopped -> state.copy(
+                activeScreenShareInstallationId = null,
+                activeScreenShareSourceId = null,
+                remoteControlParticipantId = null,
+            )
+            is RoomEvent.CursorPositionChanged -> state.copy()
+            is RoomEvent.MouseClickEvent -> state.copy()
+            is RoomEvent.KeyboardInputEvent -> state.copy()
         }
         return next.copy(revision = state.revision + 1)
     }

@@ -1,5 +1,6 @@
 {
   "$schema": "https://layero.ru/schema/layero-v2.json",
+  "installCommand": "npm ci --omit=dev",
   "nodeVersion": "22",
   "startCommand": "npm start"
 }

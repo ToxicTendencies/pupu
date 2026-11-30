@@ -7,6 +7,11 @@ build/
 node_modules/
 .env
 .layero/project.json
+local.properties
 
 /data/
 /dist/
+
+# JVM crash dumps and Layero deploy material (may hold a token)
+hs_err_pid*.log
+**/.layero/

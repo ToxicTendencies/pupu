@@ -3,7 +3,9 @@ package app.pupu.watch.core.room
 import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.SessionId
+import app.pupu.watch.core.SourceId
 import app.pupu.watch.core.rights.Permission
+import app.pupu.watch.core.source.SourceType
 
 sealed interface RoomCommand {
     data class Join(
@@ -43,4 +45,38 @@ sealed interface RoomCommand {
         val allowed: Boolean,
     ) : RoomCommand
     data class Tick(val atMs: Long) : RoomCommand
+
+    // Screen share commands
+    data class ShareScreen(
+        val participantId: ParticipantId,
+        val sourceId: SourceId,
+        val sourceType: SourceType,
+        val atMs: Long,
+    ) : RoomCommand
+
+    data class StopShareScreen(val participantId: ParticipantId, val atMs: Long) : RoomCommand
+
+    // Remote control commands
+    data class CursorPosition(
+        val participantId: ParticipantId,
+        val x: Float,
+        val y: Float,
+        val atMs: Long,
+    ) : RoomCommand
+
+    data class MouseClick(
+        val participantId: ParticipantId,
+        val button: Int,
+        val x: Float,
+        val y: Float,
+        val atMs: Long,
+    ) : RoomCommand
+
+    data class KeyboardInput(
+        val participantId: ParticipantId,
+        val key: String,
+        val type: String, // "keydown", "keyup", "keypress"
+        val modifiers: List<String> = emptyList(),
+        val atMs: Long,
+    ) : RoomCommand
 }

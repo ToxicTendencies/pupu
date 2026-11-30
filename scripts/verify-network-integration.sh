@@ -14,7 +14,7 @@ PY
 LOG="${TMPDIR:-/tmp}/pupu-backend-integration.log"
 (
   cd "$ROOT/backend"
-  exec env HOST=127.0.0.1 PORT="$PORT" node src/main.mjs >"$LOG" 2>&1
+  exec env HOST=127.0.0.1 PORT="$PORT" PUPU_ROOM_RECOVERY_SECRET="network-integration-secret-0123456789-abcdefghijklmnopqrstuvwxyz" node src/main.mjs >"$LOG" 2>&1
 ) &
 SERVER_PID=$!
 cleanup() {
@@ -38,9 +38,12 @@ PY
 
 if [[ -n "${KOTLIN_TEST_JAR:-}" ]]; then
   kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.NetworkIntegrationKt "ws://127.0.0.1:$PORT/ws" "ws://127.0.0.1:$UNAVAILABLE_PORT/ws"
+  kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.ChatInternetIntegrationKt "ws://127.0.0.1:$PORT/ws"
+  kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.PlaybackInternetIntegrationKt "ws://127.0.0.1:$PORT/ws"
+  kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientInternetPlatformMatrixIntegrationKt "ws://127.0.0.1:$PORT/ws"
 else
   OUT="${TMPDIR:-/tmp}/pupu-network-integration.jar"
   mapfile -t SOURCES < <(find "$ROOT/core/src/main/kotlin" -name '*.kt' | sort)
-  kotlinc "${SOURCES[@]}" "$ROOT/core/src/test/kotlin/app/pupu/watch/core/NetworkIntegration.kt" -include-runtime -d "$OUT"
+  kotlinc "${SOURCES[@]}" "$ROOT/core/src/test/kotlin/app/pupu/watch/core/NetworkIntegration.kt" "$ROOT/core/src/test/kotlin/app/pupu/watch/core/ChatInternetIntegration.kt" "$ROOT/core/src/test/kotlin/app/pupu/watch/core/PlaybackInternetIntegration.kt" -include-runtime -d "$OUT"
   java -jar "$OUT" "ws://127.0.0.1:$PORT/ws" "ws://127.0.0.1:$UNAVAILABLE_PORT/ws"
 fi

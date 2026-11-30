@@ -9,6 +9,13 @@ interface IdentityStore {
     fun save(identity: LocalIdentity)
 }
 
+
+interface RecoveryCapsuleStore {
+    fun load(roomId: RoomId): String?
+    fun save(roomId: RoomId, capsule: String)
+    fun delete(roomId: RoomId)
+}
+
 interface RoomSnapshotStore {
     fun load(roomId: RoomId): RoomState?
     fun save(state: RoomState)
@@ -19,6 +26,13 @@ class InMemoryIdentityStore : IdentityStore {
     private var identity: LocalIdentity? = null
     override fun load(): LocalIdentity? = identity
     override fun save(identity: LocalIdentity) { this.identity = identity }
+}
+
+class InMemoryRecoveryCapsuleStore : RecoveryCapsuleStore {
+    private val capsules = mutableMapOf<RoomId, String>()
+    override fun load(roomId: RoomId): String? = capsules[roomId]
+    override fun save(roomId: RoomId, capsule: String) { capsules[roomId] = capsule }
+    override fun delete(roomId: RoomId) { capsules.remove(roomId) }
 }
 
 class InMemoryRoomSnapshotStore : RoomSnapshotStore {

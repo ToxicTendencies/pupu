@@ -1,4 +1,4 @@
-# Pupu Watch wire protocol v1.2
+# Pupu Watch wire protocol v1.6
 
 ## Envelope
 
@@ -6,7 +6,7 @@
 
 ```json
 {
-  "protocol": { "major": 1, "minor": 2 },
+  "protocol": { "major": 1, "minor": 6 },
   "messageId": "unique-per-sender",
   "sentAtMs": 0,
   "type": "hello",
@@ -18,7 +18,11 @@
 
 - `1.0` — foundation room/reconnect protocol;
 - `1.1` — privacy, password/invite admission и ручное подтверждение;
-- `1.2` — начальная матрица прав при создании комнаты и client room template support.
+- `1.2` — начальная матрица прав при создании комнаты и client room template support;
+- `1.3` — client-carried encrypted room recovery capsule для восстановления после stateless/cold restart backend;
+- `1.4` — room chat: text/image/system messages, server-side ring buffer истории и chat permissions;
+- `1.5` — room playback: единый authoritative источник (прямая http(s)-ссылка на видео), очередь, предложения, claim/transfer/orphaned и feature flag `playback-v1`;
+- `1.6` — локальный видеофайл как источник (master-spec §121): необязательный дескриптор `localFile` в `playback_start`/`playback_state` и feature flag `local-file-v1`.
 
 ## Installation authentication
 
@@ -59,7 +63,12 @@ Handshake каждого нового WebSocket-соединения:
 - `room-privacy-v1`;
 - `room-admission-v1`;
 - `room-invite-v1`;
-- `room-template-permissions-v1`.
+- `room-template-permissions-v1`;
+- `client-carried-room-recovery-v1`;
+- `chat-v1`;
+- `playback-v1`;
+- `screen-share-v1`;
+- `local-file-v1`.
 
 ## Room settings
 
@@ -139,6 +148,24 @@ Invite token:
 
 Backend/LAN-host сверяет installation identity. Успешный ответ: `room_resumed` + актуальный snapshot.
 
+Окно, в течение которого membership считается живым, — **10 минут** (`RECONNECT_TIMEOUT_MS` в `backend/src/room-registry.mjs`, совпадает с room grace period). Устройство, ушедшее в сон и проснувшееся, просто возобновляет своё место; только по истечении окна участник считается вышедшим.
+
+Если `room_resume` отклонён кодом, который вход через `room_join` может исправить (`PARTICIPANT_NOT_FOUND`, `ROOM_NOT_FOUND`, `ROOM_EXPIRED`, `NOT_IN_ROOM`, `NOT_RECONNECTING`), клиент повторно входит в комнату через `room_join` c новым `participantId` и сохранённой `recoveryCapsule` (плюс пароль/invite, если они есть в памяти процесса). Так пустая комната внутри grace period восстанавливается без пересоздания.
+
+`room_join` от того же installation, чей membership ещё в окне `RECONNECTING`, **забирает его себе** (эквивалент `room_resume` на прежний `participantId`), а не отвечает `INSTALLATION_ALREADY_JOINED`: иначе удлинённое окно запирало бы пользователя в собственной комнате после перезапуска приложения. Живой (`CONNECTED`) membership той же installation по-прежнему отклоняется — два активных сокета одного устройства не должны втихую перехватывать membership друг у друга.
+
+Живучесть соединения проверяется с обеих сторон: backend шлёт WebSocket ping каждые 15 с, клиент — прикладной `ping` каждые 20 с; отсутствие любого входящего байта (сообщения или pong) дольше 45 с означает мёртвый сокет, и клиент сбрасывает транспорт, чтобы заработал обычный resume. Кнопка «Обновить подключение» делает то же самое вручную и дополнительно перечитывает `room_snapshot`, `chat_history` и `playback_request`, не выходя из комнаты.
+
+## Client-carried recovery capsule
+
+Для stateless backend protocol 1.3 поддерживает opaque `recoveryCapsule`. Она создаётся только backend и содержит зашифрованный AES-256-GCM снимок подтверждённого состояния комнаты и admission verifier-данные. Ключ остаётся только на backend. Клиент может хранить и возвращать capsule, но не может прочитать или изменить её без нарушения authentication tag.
+
+Backend обновляет capsule при room snapshot/мутациях и периодически для активной membership. Клиент сохраняет последнюю capsule локально. `room_join` и `room_resume` могут передать её в поле `recoveryCapsule`; если новый процесс backend не имеет комнаты в памяти, он проверяет capsule, room id и срок действия и только затем восстанавливает authoritative state.
+
+`room_left` возвращает финальную capsule, чтобы пустая комната могла быть восстановлена возвращающимся участником в пределах grace period даже после cold restart. Создание нового invite также обновляет capsule, поскольку меняется admission verifier state.
+
+Capsule не является bearer-правом администратора: после восстановления права всё равно определяются installation identity и room state, а installation identity повторно проходит cryptographic handshake.
+
 ## Выход
 
 client → `room_leave`.
@@ -171,6 +198,166 @@ client → `room_command` содержит `roomId`, `expectedRevision` и ко�
 ## Snapshot
 
 `room_snapshot_request` доступен только полноценному участнику комнаты. Ответ: `room_snapshot`.
+
+## Чат
+
+Чат живёт вне `RoomState`: authoritative сторона (backend или LAN-host) держит отдельный ring buffer на комнату (до 200 сообщений), поэтому snapshot/recovery capsule не растут от сообщений. Буфер теряется при cold restart backend и при смене LAN transport-host — это осознанное ограничение этапа.
+
+client → `chat_send`:
+
+```json
+{
+  "roomId": "...",
+  "kind": "text",
+  "text": "Привет"
+}
+```
+
+Для `kind: "image"` поле `text` заменяется на `imageUrl` (http(s) URL до 2048 символов либо `data:image/...` до 180000 символов) и опциональными `width`/`height` (1..10000). Иные схемы URL отклоняются кодом `CHAT_IMAGE_INVALID`.
+
+Проверки на authoritative стороне:
+
+1. соединение состоит в комнате;
+2. право `CHAT` для текста или `SEND_IMAGES` для изображения (владелец комнаты всегда проходит; для остальных действует default/individual permission);
+3. валидация payload (`CHAT_TEXT_INVALID`, `CHAT_IMAGE_TOO_LARGE`, …).
+
+Успех рассылает участникам `chat_message`. Ошибка возвращается штатным `error` с кодом (`CHAT_REQUIRED`, `SEND_IMAGES_REQUIRED`, …).
+
+Формат сообщения:
+
+```json
+{
+  "id": "uuid",
+  "roomId": "...",
+  "kind": "text | image | system",
+  "authorInstallationId": "i_... или null",
+  "authorNickname": "Owner или null",
+  "atMs": 0,
+  "text": "только для text/system",
+  "imageUrl": "только для image",
+  "width": 800,
+  "height": 600
+}
+```
+
+Системные сообщения создаёт authoritative сторона без прав: создание комнаты, вход (join и admission approval), выход, kick/ban («исключён(а)»/«заблокирован(а)»).
+
+История:
+
+- `chat_history_request` → `chat_history` с текущим буфером (только для полного участника);
+- `chat_history` также автоматически отправляется после `room_create`, `room_join`, admission approval и `room_resume`;
+- история приходит **до** системного сообщения о входе, поэтому сообщение о входе добирается из broadcast `chat_message`;
+- `chat_message` broadcast следует после append в буфер.
+
+Лимиты текста: 1..2000 символов после trim. WebSocket frame cap backend: 256 KiB.
+
+## Воспроизведение
+
+Этап 3: в комнате **один** authoritative источник воспроизведения с прямой http(s)-ссылкой (MP4/WebM и прочее, что умеет плеер устройства). Состояние живёт вне `RoomState` (как чат) и рассылается отдельным `playback_state`; при cold restart backend и смене LAN transport-host теряется — осознанное ограничение этапа.
+
+Права и роли:
+
+- `playback_start` требует право `SERVICE_VIDEO` (владелец комнаты всегда проходит);
+- команды `play`/`pause`/`seek`/`rate` — любой полный участник комнаты (watch-together: любой зритель ставит на паузу или перематывает, все синхронизируются);
+- `playback_stop`, операции с очередью (кроме add), действия над предложениями — только владелец источника; `playback_stop` дополнительно доступен владельцу комнаты;
+- `playback_queue_add` — владелец источника либо право `ADD_TO_QUEUE`;
+- `playback_suggest` — право `SUGGEST_CONTENT`;
+- `playback_claim` — любой полный участник, но только для источника в состоянии `ORPHANED` (first-wins);
+- `playback_transfer` — только владелец источника, цель — полный участник комнаты.
+
+client → authoritative сторона:
+
+| type | payload |
+| --- | --- |
+| `playback_start` | `{ roomId, url, title? }` |
+| `playback_stop` | `{ roomId }` |
+| `playback_command` | `{ roomId, action: "play" \| "pause" \| "seek" \| "rate", positionMs?, rate? }` |
+| `playback_claim` | `{ roomId }` |
+| `playback_transfer` | `{ roomId, targetInstallationId }` |
+| `playback_queue_add` | `{ roomId, url, title? }` |
+| `playback_queue_remove` | `{ roomId, queueItemId }` |
+| `playback_queue_move` | `{ roomId, queueItemId, toIndex }` |
+| `playback_queue_next` | `{ roomId }` |
+| `playback_suggest` | `{ roomId, url, title? }` |
+| `playback_suggestion_action` | `{ roomId, suggestionId, action: "play_now" \| "play_next" \| "enqueue" \| "reject" }` |
+| `playback_request` | `{ roomId }` |
+
+authoritative → комната: `playback_state`:
+
+```json
+{
+  "roomId": "...",
+  "playback": {
+    "source": {
+      "id": "uuid",
+      "url": "https://.../video.mp4",
+      "title": "необязательно",
+      "ownerInstallationId": "i_...",
+      "ownerNickname": "Owner",
+      "state": "ACTIVE | ORPHANED",
+      "playing": true,
+      "positionMs": 0,
+      "anchorAtMs": 0,
+      "rate": 1.0,
+      "startedAtMs": 0
+    } | null,
+    "queue": [ { "id", "url", "title", "addedByInstallationId", "addedAtMs" } ],
+    "suggestions": [ { "id", "url", "title", "authorInstallationId", "authorNickname", "atMs" } ],
+    "serverTimeMs": 0
+  }
+}
+```
+
+Синхронизация позиции: клиенты вычисляют `positionMs + (serverNow - anchorAtMs) * rate`, где офсет часов берётся из `serverTimeMs` против локального времени получения сообщения. Расхождение с реальным плеером > 1500 мс корректируется seek-ом на клиенте.
+
+Семантика `positionMs` в `playback_command`: для `seek` и `rate` поле задаёт целевую позицию, как и раньше. Для `play` и `pause` переданное поле (обычно владельцем источника) принимается как есть — авторитетная позиция в момент нажатия (валидация `≥ 0`); сервер не экстраполирует её собственным таймером, иначе задержка сети отматывала бы плеер у всех зрителей. Если поле отсутствует (клиенты старых версий), поведение прежнее: позиция берётся по серверной экстраполяции. Расширение обратно-совместимо, версию протокола не меняет.
+
+Жизненный цикл источника:
+
+- владелец источника покинул комнату, отключился, кикнут или забанен → `ORPHANED` (позиция фиксируется);
+- возврат владельца (join/resume) → снова `ACTIVE`;
+- `playback_claim` первому успешному претенденту передаёт ownership, состояние снова `ACTIVE`;
+- `playback_stop` очищает источник; очередь и предложения живут независимо от наличия источника.
+
+Очередь: до 100 элементов (`PLAYBACK_QUEUE_FULL`); `playback_queue_next` сдвигает первый элемент в источник (playing=true, позиция 0); пустая очередь → `PLAYBACK_QUEUE_EMPTY`.
+
+Предложения: до 50 (`PLAYBACK_SUGGESTIONS_FULL`); `play_now` заменяет текущий источник, `play_next` вставляет в начало очереди, `enqueue` — в конец, `reject` просто удаляет.
+
+Ограничения: URL 1..2048 символов, `http(s)` (`PLAYBACK_URL_INVALID`); title ≤ 200 (`PLAYBACK_TITLE_INVALID`); rate 0.25..4.0 (`PLAYBACK_RATE_INVALID`); positionMs целое ≥ 0 (`PLAYBACK_POSITION_INVALID`); неизвестный action → `PLAYBACK_ACTION_INVALID` / `SUGGESTION_ACTION_INVALID`; без источника → `SOURCE_REQUIRED`; не владелец источника для `playback_stop`/очереди/переноса/действий над предложениями → `SOURCE_OWNER_REQUIRED` (play/pause/seek/rate этому гейту не подчиняются); claim при `ACTIVE` → `SOURCE_BUSY`; права → `SERVICE_VIDEO_REQUIRED` / `ADD_TO_QUEUE_REQUIRED` / `SUGGEST_CONTENT_REQUIRED`.
+
+`playback_state` отправляется после `room_create`, `room_join`, admission approval, `room_resume` (personal), при `playback_request` (только запросителю) и broadcast после каждого успешного playback-действия и orphan-перехода.
+
+Совместимость: клиент со старым backend (< 1.5) не получит feature `playback-v1`; playback-сообщения на таком backend отвечают `UNSUPPORTED_MESSAGE`. Новый backend принимает клиентов 1.x, но старые клиенты игнорируют `playback_state`.
+
+## Локальный файл
+
+Feature flag `local-file-v1` (protocol `1.6`). Владелец публикует в комнату **ссылку на свой собственный файл**, а не на центральный сервер: байты идут от владельца к зрителям напрямую (`docs/ARCHITECTURE.md` §11, master-spec §14/§121).
+
+`playback_start` дополнительно принимает необязательный дескриптор:
+
+```json
+{
+  "roomId": "…",
+  "url": "http://192.168.1.5:49152/pupu-file/7f3c…",
+  "title": "Отпуск.mp4",
+  "localFile": {
+    "fileId": "7f3c…",
+    "name": "Отпуск.mp4",
+    "sizeBytes": 734003200,
+    "mime": "video/mp4"
+  }
+}
+```
+
+Тот же объект `localFile` повторяется в `source` внутри `playback_state`, чтобы каждый зритель видел имя/размер/тип, даже если подключился позже.
+
+Правила:
+
+- `url` — обычный `http(s)` (`PLAYBACK_URL_INVALID`), в LAN это адрес `LocalMediaServer` владельца с путём `/pupu-file/<token>`; зритель читает файл Range-запросами (`206 Partial Content` + `Content-Range`), поэтому перемотка не качает файл целиком (§54/§55);
+- `fileId` 1..200, `name` 1..200, `sizeBytes` целое ≥ 0, `mime` — `type/subtype`; нарушение → `PLAYBACK_LOCAL_FILE_INVALID`;
+- **владелец покинул комнату → источник закрывается** (state уходит в `null`), а не переходит в `ORPHANED`: байты живут на устройстве владельца и после его ухода недостижимы (§57). Соответственно `playback_claim`/`ownerReturned` для локального файла бессмысленны и игнорируются;
+- кэш зрителя, лимиты и очистка после выхода из комнаты — §56; это локальное поведение клиента, в wire не попадает;
+- совместимость: старый клиент (< 1.6) проигнорирует `localFile` и попытается открыть `url` как обычный поток — в LAN он заработает, потому что URL достижим; клиент без `local-file-v1`, получающий локальный файл в **интернет**-комнате, получит недостижимый URL и должен показать честную ошибку источника.
 
 ## Ограничения WebSocket transport
 

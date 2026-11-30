@@ -8,11 +8,17 @@ kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.CoreVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.ConformanceVerificationKt "$ROOT/conformance/room-core-v1.json"
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanNetworkIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanAdmissionIntegrationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.ChatLanIntegrationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.PlaybackLanIntegrationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LocalFileLanIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientControllerIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientPreferencesVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientAdmissionIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanHostMigrationIntegrationKt
 
 (cd "$ROOT/backend" && npm test)
 
 KOTLIN_TEST_JAR="$KOTLIN_TEST_JAR" "$ROOT/scripts/verify-network-integration.sh"
+
+KOTLIN_TEST_JAR="$KOTLIN_TEST_JAR" "$ROOT/scripts/verify-recovery-integration.sh"

@@ -62,6 +62,36 @@ class FileIdentityStore(private val file: File) : IdentityStore {
     companion object { private const val IDENTITY_FORMAT = "pupu-identity-v1" }
 }
 
+class FileRecoveryCapsuleStore(private val directory: File) : RecoveryCapsuleStore {
+    override fun load(roomId: RoomId): String? {
+        val file = capsuleFile(roomId)
+        if (!file.isFile) return null
+        val value = file.readText(Charsets.UTF_8).trim()
+        return value.takeIf { it.startsWith("prc1.") && it.length <= 512 * 1024 }
+    }
+
+    @Synchronized
+    override fun save(roomId: RoomId, capsule: String) {
+        require(capsule.startsWith("prc1.") && capsule.length <= 512 * 1024) { "Invalid recovery capsule" }
+        directory.mkdirs()
+        val file = capsuleFile(roomId)
+        val temp = File(directory, "${file.name}.tmp")
+        FileOutputStream(temp).use { stream ->
+            stream.write(capsule.toByteArray(Charsets.UTF_8))
+            stream.fd.sync()
+        }
+        if (file.exists() && !file.delete()) throw IllegalStateException("Cannot replace ${file.absolutePath}")
+        if (!temp.renameTo(file)) throw IllegalStateException("Cannot commit ${file.absolutePath}")
+    }
+
+    override fun delete(roomId: RoomId) {
+        capsuleFile(roomId).delete()
+        File(directory, "${safeName(roomId.value)}.capsule.tmp").delete()
+    }
+
+    private fun capsuleFile(roomId: RoomId): File = File(directory, "${safeName(roomId.value)}.capsule")
+}
+
 class FileRoomSnapshotStore(private val directory: File) : RoomSnapshotStore {
     override fun load(roomId: RoomId): RoomState? {
         val file = roomFile(roomId)

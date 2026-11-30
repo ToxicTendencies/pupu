@@ -9,6 +9,7 @@ import app.pupu.watch.core.network.ConnectionStateListener
 import app.pupu.watch.core.network.RoomCommandWireCodec
 import app.pupu.watch.core.network.asObject
 import app.pupu.watch.core.network.string
+import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.RoomAdmissionSecrets
 import java.util.concurrent.Executors
@@ -225,6 +226,12 @@ class LanRoomSession(
                                 lastSnapshot = nextState
                                 runCatching { stateListener.onState(nextState) }
                             },
+                            chatListener = LanRoomChatListener { chatEnvelope ->
+                                // After migration this device is the transport host but keeps its
+                                // client-side wire listener: forward broadcasts there so the local
+                                // UI sees both remote messages and its own local echoes.
+                                runCatching { wireListener.onMessage(chatEnvelope) }
+                            },
                         ).also { it.start() }
                     }
                     if (newHostResult.isFailure) {
@@ -308,6 +315,112 @@ class LanRoomSession(
     fun requestPendingAdmissions() {
         if (isTransportHost) return
         client?.requestPendingAdmissions(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun sendChatText(text: String) {
+        if (isTransportHost) host?.sendChatTextLocal(text) ?: error("LAN host is unavailable")
+        else client?.sendChatText(initialRoom.advertisement.roomId, text) ?: error("LAN client is unavailable")
+    }
+
+    fun sendChatImage(imageUrl: String, width: Int? = null, height: Int? = null) {
+        if (isTransportHost) host?.sendChatImageLocal(imageUrl, width, height) ?: error("LAN host is unavailable")
+        else client?.sendChatImage(initialRoom.advertisement.roomId, imageUrl, width, height) ?: error("LAN client is unavailable")
+    }
+
+    fun requestChatHistory() {
+        if (isTransportHost) return
+        client?.requestChatHistory(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun startPlayback(url: String, title: String? = null, localFile: LocalFileShare? = null) {
+        if (isTransportHost) host?.startPlaybackLocal(url, title, localFile) ?: error("LAN host is unavailable")
+        else client?.playbackStart(initialRoom.advertisement.roomId, url, title, localFile) ?: error("LAN client is unavailable")
+    }
+
+    fun stopPlayback() {
+        if (isTransportHost) host?.stopPlaybackLocal() ?: error("LAN host is unavailable")
+        else client?.playbackStop(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun playbackCommand(action: String, positionMs: Long? = null, rate: Double? = null) {
+        if (isTransportHost) host?.playbackCommandLocal(action, positionMs, rate) ?: error("LAN host is unavailable")
+        else client?.playbackCommand(initialRoom.advertisement.roomId, action, positionMs, rate) ?: error("LAN client is unavailable")
+    }
+
+    fun claimPlayback() {
+        if (isTransportHost) host?.claimPlaybackLocal() ?: error("LAN host is unavailable")
+        else client?.playbackClaim(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun transferPlayback(target: app.pupu.watch.core.InstallationId) {
+        if (isTransportHost) host?.transferPlaybackLocal(target) ?: error("LAN host is unavailable")
+        else client?.playbackTransfer(initialRoom.advertisement.roomId, target.value) ?: error("LAN client is unavailable")
+    }
+
+    fun addToPlaybackQueue(url: String, title: String? = null) {
+        if (isTransportHost) host?.addToPlaybackQueueLocal(url, title) ?: error("LAN host is unavailable")
+        else client?.playbackQueueAdd(initialRoom.advertisement.roomId, url, title) ?: error("LAN client is unavailable")
+    }
+
+    fun removeFromPlaybackQueue(queueItemId: String) {
+        if (isTransportHost) host?.removeFromPlaybackQueueLocal(queueItemId) ?: error("LAN host is unavailable")
+        else client?.playbackQueueRemove(initialRoom.advertisement.roomId, queueItemId) ?: error("LAN client is unavailable")
+    }
+
+    fun moveInPlaybackQueue(queueItemId: String, toIndex: Int) {
+        if (isTransportHost) host?.moveInPlaybackQueueLocal(queueItemId, toIndex) ?: error("LAN host is unavailable")
+        else client?.playbackQueueMove(initialRoom.advertisement.roomId, queueItemId, toIndex) ?: error("LAN client is unavailable")
+    }
+
+    fun playbackQueueNext() {
+        if (isTransportHost) host?.playbackQueueNextLocal() ?: error("LAN host is unavailable")
+        else client?.playbackQueueNext(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun suggestPlayback(url: String, title: String? = null) {
+        if (isTransportHost) host?.suggestPlaybackLocal(url, title) ?: error("LAN host is unavailable")
+        else client?.playbackSuggest(initialRoom.advertisement.roomId, url, title) ?: error("LAN client is unavailable")
+    }
+
+    fun playbackSuggestionAction(suggestionId: String, action: String) {
+        if (isTransportHost) host?.playbackSuggestionActionLocal(suggestionId, action) ?: error("LAN host is unavailable")
+        else client?.playbackSuggestionAction(initialRoom.advertisement.roomId, suggestionId, action) ?: error("LAN client is unavailable")
+    }
+
+    fun requestPlaybackState() {
+        if (isTransportHost) return
+        client?.playbackRequest(initialRoom.advertisement.roomId) ?: error("LAN client is unavailable")
+    }
+
+    fun playbackState(): app.pupu.watch.core.playback.PlaybackState? = if (isTransportHost) host?.playbackState() else null
+
+    /**
+     * «Обновить подключение» для локальной комнаты: доказывает, что сокет с хостом жив (ping/pong),
+     * и перечитывает снимок комнаты, историю чата и состояние воспроизведения, не выходя из комнаты.
+     * Молча умерший транспорт запускает обычное восстановление.
+     *
+     * @return true, когда соединение ответило и локальная копия комнаты обновлена.
+     */
+    fun refresh(timeoutMs: Long = 2_000): Boolean {
+        if (closed.get()) return false
+        if (isTransportHost) {
+            host?.snapshot()?.let { runCatching { stateListener.onState(it) } }
+            return true
+        }
+        val active = client
+        if (active == null || !active.isConnected()) {
+            onTransportLost()
+            return false
+        }
+        runCatching { active.ping() }
+        if (active.awaitMessage("pong", timeoutMs) == null) {
+            onTransportLost()
+            return false
+        }
+        runCatching { active.requestSnapshot(initialRoom.advertisement.roomId) }
+        runCatching { active.requestChatHistory(initialRoom.advertisement.roomId) }
+        runCatching { active.playbackRequest(initialRoom.advertisement.roomId) }
+        return true
     }
 
     fun leave(timeoutMs: Long = 2_000) {

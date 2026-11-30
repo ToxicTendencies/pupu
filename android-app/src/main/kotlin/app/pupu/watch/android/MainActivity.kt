@@ -6,95 +6,669 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
 import android.text.InputType
+import android.util.Base64
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.*
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import app.pupu.watch.client.*
+import app.pupu.watch.client.youtube.YouTubeStreamResolver
 import app.pupu.watch.core.InstallationId
+import app.pupu.watch.core.chat.ChatLimits
+import app.pupu.watch.core.chat.ChatMessage
+import app.pupu.watch.core.chat.ChatMessageKind
 import app.pupu.watch.core.invite.RoomLocator
+import app.pupu.watch.core.playback.HlsRelay
+import app.pupu.watch.core.playback.PlaybackProvider
+import app.pupu.watch.core.playback.PlaybackProviders
+import app.pupu.watch.core.playback.PlaybackQueueItem
+import app.pupu.watch.core.playback.PlaybackSource
+import app.pupu.watch.core.playback.PlaybackState
+import app.pupu.watch.core.playback.PlaybackSuggestion
+import app.pupu.watch.core.playback.PupuPlayerPage
+import app.pupu.watch.core.playback.StreamResolver
+import app.pupu.watch.core.playback.SubtitleAppearance
+import app.pupu.watch.core.playback.SubtitlePosition
+import app.pupu.watch.core.playback.SubtitleTrack
+import app.pupu.watch.core.playback.Subtitles
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.network.BackendEndpoints
 import app.pupu.watch.core.network.lan.DiscoveredLanRoom
 import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.room.RoomSettings
 import app.pupu.watch.core.room.RoomVisibility
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+
+/** Host of [PupuPlayerPage.BASE_URL]; its `/hls.js` and `/hls` endpoints are answered in-process. */
+private val PAGE_HOST = Uri.parse(PupuPlayerPage.BASE_URL).host.orEmpty()
+
+/** Same-origin HLS prefix handed to the page; requests for it are served by [HlsRelay]. */
+private val HLS_PROXY_PREFIX = HlsRelay.prefix(PupuPlayerPage.BASE_URL)
 
 /** Stage-1 Android shell. Media, screen capture and background service arrive in later stages. */
 class MainActivity : Activity() {
     private lateinit var controller: RoomClientController
     private lateinit var status: TextView
-    private lateinit var roomInfo: TextView
+    /** Button beside [status]; enabled only while a room is active. */
+    private lateinit var refreshButton: Button
+    /** One-line room header pinned above the player (title + code); the full card lives in the scroll. */
+    private lateinit var roomHeader: TextView
+    private lateinit var roomCard: LinearLayout
+    private lateinit var roomTitle: TextView
+    private lateinit var roomCodeLine: TextView
+    private lateinit var roomMeta: TextView
+    private lateinit var primaryActions: LinearLayout
     private lateinit var localRooms: LinearLayout
     private lateinit var participants: LinearLayout
     private lateinit var requests: LinearLayout
+    private lateinit var lanSectionTitle: TextView
+    private lateinit var participantsSectionTitle: TextView
+    private lateinit var requestsSectionTitle: TextView
+    private lateinit var chatSectionTitle: TextView
+    private lateinit var localRoomsScroll: View
+    private lateinit var participantsScroll: View
+    private lateinit var requestsScroll: View
+    private lateinit var chatScroll: View
+    private lateinit var chatMessagesScroll: ScrollView
+    private lateinit var emptyHint: TextView
+    private lateinit var chatMessages: LinearLayout
+    private lateinit var chatInput: EditText
+    private var renderedChatIds: List<String> = emptyList()
+    private val chatBitmapCache = mutableMapOf<String, Bitmap?>()
+    private lateinit var playbackSectionTitle: TextView
+    private lateinit var playbackScroll: View
+
+    /** Native player surface (ExoPlayer) for DIRECT streams and client-resolved YouTube. */
+    private lateinit var playerView: PlayerView
+    private var exoPlayer: ExoPlayer? = null
+
+    /** Source URL currently owned by the native player; null while a web provider owns the picture. */
+    private var nativeLoadedUrl: String? = null
+
+    /** True while the native player owns (or is about to own) the picture. */
+    private var nativeModeActive = false
+
+    /** Cancels an in-flight YouTube extraction when the source or player mode changes. */
+    private var nativeLoadToken = 0
+    private lateinit var playbackSourceLabel: TextView
+    private lateinit var playbackUrlRow: LinearLayout
+    private lateinit var playbackControlRow: LinearLayout
+    private lateinit var playbackUrlInput: EditText
+    private lateinit var playbackPlayPause: Button
+    private lateinit var playbackClaim: Button
+    private lateinit var playbackSeek: SeekBar
+    private lateinit var playbackTimeLabel: TextView
+    private lateinit var playbackQueueList: LinearLayout
+    private lateinit var playbackQueueInput: EditText
+    private lateinit var playbackSuggestionsList: LinearLayout
+    private lateinit var playbackSuggestInput: EditText
+    private var playbackLoadedUrl: String? = null
+    /**
+     * Разность локальных и серверных часов. Считается ровно один раз — в момент прихода нового
+     * состояния воспроизведения: пересчёт на каждом рендере добавлял к разности возраст снимка,
+     * экстраполяция замирала на позиции снимка, и любое обновление UI (например, отправка
+     * сообщения в чат) уводило видео назад к этой застывшей позиции.
+     */
+    private var playbackServerOffsetMs: Long = 0L
+    private var playbackServerOffsetState: PlaybackState? = null
+    private var playbackScrubbing = false
+    /** Drag target shown in the time label/subtitles while scrubbing (the tick reads it back). */
+    private var scrubTargetPositionMs = 0L
+    /** Throttles the live drag preview; the authoritative room command still goes on release. */
+    private var scrubPreviewAt = 0L
+    @Volatile private var playbackSyncGuardUntil = 0L
+    private var playbackProvider: PlaybackProvider? = null
+    private var playbackVideoContainer: FrameLayout? = null
+
+    /** YouTube caption tracks of the currently extracted video (for the YT-суб toggle). */
+    private var nativeYoutubeSubtitles: List<app.pupu.watch.client.youtube.YouTubeSubtitleTrack> = emptyList()
+    /**
+     * HLS manifest extracted alongside the progressive MP4. When ExoPlayer rejects the MP4, the
+     * native player retries this manifest before the embed fallback — the embed is what refuses
+     * the video when the owner disabled embedding ("playback on other websites has been
+     * disabled"), so it must stay the last resort, as on desktop.
+     */
+    private var nativeYoutubeHls: String? = null
+    /** True once [nativeYoutubeHls] was already retried for the current source (no loop). */
+    private var nativeYoutubeHlsTried = false
+    private var playbackWebView: WebView? = null
+    private var webPageReady = false
+    private var pendingWebLoad: String? = null
+    private var webLoadToken = 0
+    private val streamResolverExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "pupu-stream-resolver").apply { isDaemon = true }
+    }
+    private var webPositionMs: Long = 0L
+    private var webDurationMs: Long = 0L
+    private var selectedQueueItemId: String? = null
+    private var selectedSuggestionId: String? = null
+    private var renderedQueueSignature: String? = null
+    private var renderedSuggestionSignature: String? = null
+    private lateinit var subtitleView: TextView
+    private lateinit var playbackMute: Button
+    private lateinit var playbackVolume: SeekBar
+    private lateinit var playbackSubtitleToggle: Button
+    private lateinit var playbackYtCaptions: Button
+    private lateinit var playbackFullscreen: Button
+    private lateinit var playbackQualityLabel: TextView
+    private lateinit var playbackQualitySpinner: Spinner
+    private lateinit var playbackQualityAdapter: ArrayAdapter<String>
+    private var playbackQualitySignature: String? = null
+    private var updatingPlaybackQuality = false
+    private data class WebQualityLevel(val level: Int, val height: Int, val bitrate: Int)
+    private lateinit var audioManager: AudioManager
+    private val subtitleTracks = mutableListOf<SubtitleTrack>()
+    private var activeSubtitleIndex = -1
+    @Volatile private var lastSubtitlePositionMs: Long = 0L
+    private var fullscreenOn = false
+    private val playbackUiHandler = Handler(Looper.getMainLooper())
+    private val playbackPositionTick = object : Runnable {
+        override fun run() {
+            updatePlaybackPositionUi()
+            // 250ms: with 500 the thumb visibly stepped between page pushes.
+            playbackUiHandler.postDelayed(this, 250)
+        }
+    }
     private var multicastLock: WifiManager.MulticastLock? = null
     private var lanActionAfterPermission: (() -> Unit)? = null
+    // Held as a field so onDestroy can unregister it: the controller outlives configuration
+    // changes, and a leaked listener keeps rendering into destroyed views forever.
+    private val stateListener = ClientStateListener { state -> runOnUiThread { render(state) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = RoomClientController(filesDir, BackendEndpoints(BuildConfig.PUPU_BACKEND_URL))
+        controller = (lastNonConfigurationInstance as? RoomClientController)
+            ?: RoomClientController(filesDir, BackendEndpoints(BuildConfig.PUPU_BACKEND_URL))
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         setContentView(buildUi())
-        controller.addListener { state -> runOnUiThread { render(state) } }
+        applySound()
+        controller.addListener(stateListener)
+        intent?.dataString?.let { locator -> window.decorView.post { showJoinDialog(locator) } }
+        render(controller.state())
+        playbackUiHandler.post(playbackPositionTick)
+        // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
+        // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
+        window.decorView.post { runCatching { ensurePlayerWebView().visibility = View.GONE } }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let(::showJoinDialog)
+    }
+
+    override fun onRetainNonConfigurationInstance(): Any = controller
 
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Ui.bg)
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        root.addView(TextView(this).apply { text = "Pupu Watch"; textSize = 26f })
-        status = TextView(this).also(root::addView)
-        roomInfo = TextView(this).apply { setPadding(0, dp(8), 0, dp(8)) }.also(root::addView)
 
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        actions.addView(button("Создать интернет-комнату") { showCreateRoomDialog(lan = false) })
-        actions.addView(button("Войти по коду или ссылке") { showJoinDialog() })
-        actions.addView(button("Локальная сеть") { withLanAccess { controller.startLanDiscovery() } })
-        actions.addView(button("Создать локальную комнату") { withLanAccess { controller.startLanDiscovery(); showCreateRoomDialog(lan = true) } })
-        actions.addView(button("Скопировать ссылку комнаты") { copyRoomLink() })
-        actions.addView(button("Создать приглашение") { createInvite() })
-        actions.addView(button("Настройки комнаты") { showRoomSettingsDialog() })
-        actions.addView(button("Права комнаты") { showDefaultPermissionDialog() })
-        actions.addView(button("Блокировки") { showBansDialog() })
-        actions.addView(button("Профиль") { showProfileDialog() })
-        actions.addView(button("Новые комнаты") { showNewRoomTemplateDialog() })
-        actions.addView(button("Выйти из комнаты") { controller.leaveCurrent() })
-        root.addView(actions)
+        root.addView(TextView(this).apply {
+            // Build stamp: lets a user confirm the new APK is actually installed.
+            text = "Pupu Watch · b${BUILD_STAMP}"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        status = TextView(this).apply {
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        // Safety net next to the connection status: reconnection is automatic, but a user who sees
+        // «чат/видео не обновляются» can force a health check and a resync without leaving the room.
+        refreshButton = smallButton("Обновить") { controller.refreshConnection() }.apply { isEnabled = false }
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(8))
+            addView(status)
+            addView(refreshButton)
+        })
+
+        roomHeader = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 14f
+            setTextColor(Ui.accent)
+            setPadding(0, dp(2), 0, dp(6))
+            setOnClickListener {
+                val room = controller.state().room ?: return@setOnClickListener
+                copyToClipboard(RoomLocator.displayCode(room.id), "Код комнаты скопирован — отправьте его другу")
+            }
+        }.also(root::addView)
+
+        roomCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(14)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Ui.card)
+            }
+        }
+        roomTitle = TextView(this).apply {
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }.also(roomCard::addView)
+        roomCodeLine = TextView(this).apply {
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Ui.accent)
+            setPadding(0, dp(6), 0, 0)
+            setOnClickListener {
+                val room = controller.state().room ?: return@setOnClickListener
+                copyToClipboard(RoomLocator.displayCode(room.id), "Код комнаты скопирован — отправьте его другу")
+            }
+        }.also(roomCard::addView)
+        roomMeta = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Ui.textSecondary)
+            setPadding(0, dp(4), 0, 0)
+        }.also(roomCard::addView)
+        // The full room card and the action buttons live in the scroll below the player (added
+        // after the scroll body is built): keeping them pinned above the video pushed the chat
+        // input off small screens, where the non-scrolling root made it unreachable.
+        primaryActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, dp(4))
+        }
+
+        emptyHint = TextView(this).apply {
+            text = "Создайте комнату или войдите по коду/ссылке.\nКнопки действий — в меню «⋯»."
+            textSize = 14f
+            setTextColor(Ui.hint)
+            setPadding(0, dp(10), 0, dp(4))
+            gravity = Gravity.CENTER
+        }
+        root.addView(emptyHint)
 
         val scroll = ScrollView(this)
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(sectionTitle("Комнаты в локальной сети"))
+        lanSectionTitle = sectionTitle("Комнаты в локальной сети")
+        body.addView(lanSectionTitle)
         localRooms = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
-        body.addView(sectionTitle("Участники"))
+        participantsSectionTitle = sectionTitle("Участники")
+        body.addView(participantsSectionTitle)
         participants = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
-        body.addView(sectionTitle("Запросы на вход"))
+        requestsSectionTitle = sectionTitle("Запросы на вход")
+        body.addView(requestsSectionTitle)
         requests = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
+
+        // The player lives above the scroll list (not inside it): a fixed 240dp box below the
+        // chat made the screen tiny and let the video scroll out of view; now it is pinned at
+        // the top of the room screen and sized 16:9 up to ~35% of the display height.
+        playbackSectionTitle = sectionTitle("Видео")
+        root.addView(playbackSectionTitle)
+        val videoContainer = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240))
+            setBackgroundColor(Ui.bg)
+        }
+        // Must be attached here: without this addView the VideoView/WebView subtree stays
+        // detached and nothing ever renders («плеер не видно» on every build before 22.10.2).
+        root.addView(videoContainer)
+        fun fitVideoHeight() {
+            val width = videoContainer.width
+            if (width <= 0) return
+            val screenH = resources.displayMetrics.heightPixels
+            // ≤35% of the screen: player + transport + chat must fit one screen without scrolling.
+            val height = ((width * 9) / 16).coerceIn(dp(180), (screenH * 35) / 100)
+            val params = videoContainer.layoutParams
+            if (params.height != height) {
+                params.height = height
+                videoContainer.layoutParams = params
+            }
+        }
+        videoContainer.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            if (right - left > 0) fitVideoHeight()
+        }
+        videoContainer.post { fitVideoHeight() }
+        playbackVideoContainer = videoContainer
+        // ExoPlayer surface: RESIZE_MODE_FIT letterboxes any aspect inside the black box
+        // (replaces the manual VideoView letterbox math).
+        playerView = PlayerView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            useController = false
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        videoContainer.addView(playerView)
+        subtitleView = TextView(this).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        videoContainer.addView(
+            subtitleView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+        )
+        applySubtitleAppearance()
+        playbackSourceLabel = TextView(this).apply { text = "Нет активного источника"; textSize = 13f }.also(root::addView)
+        playbackUrlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        playbackUrlInput = EditText(this).apply {
+            hint = "Ссылка: YouTube, RuTube, VK, Google Drive или mp4/webm"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        playbackUrlRow.addView(playbackUrlInput)
+        playbackUrlRow.addView(smallButton("Файл") { pickLocalFile() })
+        playbackUrlRow.addView(smallButton("Играть") {
+            val url = playbackUrlInput.text.toString().trim()
+            if (url.isNotEmpty()) controller.startPlayback(url)
+        })
+        playbackUrlRow.addView(smallButton("Стоп") { controller.stopPlayback() })
+        playbackClaim = smallButton("Забрать") { controller.claimPlayback() }.apply { visibility = View.GONE }
+        playbackUrlRow.addView(playbackClaim)
+        playbackControlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        playbackPlayPause = smallButton("Пауза") { togglePlaybackPlayPause() }.apply { isEnabled = false }
+        playbackControlRow.addView(playbackPlayPause)
+        playbackSeek = SeekBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    playbackScrubbing = true
+                    scrubTargetPositionMs = progress.toLong()
+                    // The picture follows the drag locally (throttled — the web path hops
+                    // through the page); the room command still goes out once, on release.
+                    val now = System.currentTimeMillis()
+                    if (now - scrubPreviewAt >= if (nativeModeActive) 150L else 300L) {
+                        scrubPreviewAt = now
+                        seekActivePlayback(progress.toLong())
+                    }
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) { playbackScrubbing = true }
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    playbackScrubbing = false
+                    seekBar?.let {
+                        // Guard the room-sync window: an in-flight pre-seek state used to snap
+                        // the video back to the old position right after the user picked a new one.
+                        playbackSyncGuardUntil = System.currentTimeMillis() + SYNC_GUARD_MS
+                        controller.playbackCommand("seek", positionMs = it.progress.toLong())
+                        seekActivePlayback(it.progress.toLong())
+                    }
+                }
+            })
+        }
+        playbackControlRow.addView(playbackSeek)
+        playbackTimeLabel = TextView(this).apply { text = "0:00 / 0:00"; textSize = 12f; setPadding(dp(8), 0, 0, 0) }
+        playbackControlRow.addView(playbackTimeLabel)
+        root.addView(playbackControlRow)
+        root.addView(playbackUrlRow)
+        // Chat sits right under the player (bounded 140dp list + input): messages must be
+        // visible without digging through the settings/sections scroll below.
+        val chatBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        chatSectionTitle = sectionTitle("Чат")
+        chatBlock.addView(chatSectionTitle)
+        chatMessages = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        chatMessagesScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(120))
+            addView(chatMessages)
+        }
+        chatBlock.addView(chatMessagesScroll)
+        val chatRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        chatInput = EditText(this).apply {
+            hint = "Сообщение"
+            // Explicit single-line: the default multi-line flag makes IMEs show Enter
+            // (newline) instead of the Send action, so the keyboard could not send.
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) { sendChatText(); true } else false
+            }
+        }
+        chatRow.addView(chatInput)
+        chatRow.addView(smallButton("Отправить") { sendChatText() })
+        chatRow.addView(smallButton("Картинка") { showImageDialog() })
+        chatBlock.addView(chatRow)
+        root.addView(chatBlock)
+        // Viewer-local player settings (§119): sound, subtitles, fullscreen.
+        val playerRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        playbackMute = smallButton("🔊") { toggleMute() }
+        playerRow1.addView(playbackMute)
+        playerRow1.addView(TextView(this).apply {
+            text = "Громкость"
+            textSize = 12f
+            setPadding(dp(4), 0, dp(4), 0)
+        })
+        playbackVolume = SeekBar(this).apply {
+            max = 100
+            progress = controller.playerPreferences().normalizedVolume()
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    updatePlayerPrefs { it.copy(volume = progress, muted = false) }
+                    applySound()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        playerRow1.addView(playbackVolume)
+        // Quality selector (HLS levels arrive with the page's S-state push).
+        playbackQualityLabel = TextView(this).apply {
+            text = "Качество"
+            textSize = 12f
+            setPadding(dp(8), 0, dp(4), 0)
+            visibility = View.GONE
+        }
+        playerRow1.addView(playbackQualityLabel)
+        playbackQualitySpinner = Spinner(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        playbackQualityAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, mutableListOf("Авто"))
+        playbackQualityAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        playbackQualitySpinner.adapter = playbackQualityAdapter
+        playbackQualitySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (updatingPlaybackQuality) return
+                playbackWebView?.evaluateJavascript("PupuPlayer.quality(${position - 1})", null)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        playerRow1.addView(playbackQualitySpinner)
+        playbackFullscreen = smallButton("Экран") { toggleFullscreen() }
+        playerRow1.addView(playbackFullscreen)
+        // Viewer settings live in the scroll below the player/chat — the top of the screen
+        // keeps only the video, transport and chat.
+        body.addView(playerRow1, 0)
+        val playerRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, 0)
+        }
+        playerRow2.addView(smallButton("Субтитры…") { pickSubtitleFiles() })
+        playbackSubtitleToggle = smallButton(subtitleToggleLabel()) { cycleSubtitleTrack() }
+        playerRow2.addView(playbackSubtitleToggle)
+        playerRow2.addView(smallButton("Сдвиг−") { shiftSubtitles(-500L) })
+        playerRow2.addView(smallButton("Сдвиг+") { shiftSubtitles(500L) })
+        playerRow2.addView(smallButton("Оформление") { chooseSubtitleStyle() }.apply {
+            tooltipText = "Как выглядят субтитры на этом устройстве: Классика / Контраст / Крупно"
+        })
+        playbackYtCaptions = smallButton("YT-суб") { toggleYoutubeCaptions() }.apply { visibility = View.GONE }
+        playerRow2.addView(playbackYtCaptions)
+        body.addView(playerRow2, 1)
+        body.addView(sectionTitle("Очередь"))
+        playbackQueueList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
+        val queueRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        playbackQueueInput = EditText(this).apply {
+            hint = "Ссылка в очередь"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        queueRow.addView(playbackQueueInput)
+        queueRow.addView(smallButton("В очередь") {
+            val url = playbackQueueInput.text.toString().trim()
+            if (url.isNotEmpty()) controller.addToPlaybackQueue(url)
+        })
+        queueRow.addView(smallButton("Убрать") {
+            selectedQueueItemId?.let { controller.removeFromPlaybackQueue(it) }
+        })
+        queueRow.addView(smallButton("Дальше") { controller.playbackQueueNext() })
+        body.addView(queueRow)
+        body.addView(sectionTitle("Предложения"))
+        playbackSuggestionsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
+        val suggestRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        playbackSuggestInput = EditText(this).apply {
+            hint = "Предложить ссылку"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        suggestRow.addView(playbackSuggestInput)
+        suggestRow.addView(smallButton("Предложить") {
+            val url = playbackSuggestInput.text.toString().trim()
+            if (url.isNotEmpty()) controller.suggestPlayback(url)
+        })
+        suggestRow.addView(smallButton("Сейчас") {
+            selectedSuggestionId?.let { controller.playbackSuggestionAction(it, "play_now") }
+        })
+        suggestRow.addView(smallButton("Дальше") {
+            selectedSuggestionId?.let { controller.playbackSuggestionAction(it, "play_next") }
+        })
+        suggestRow.addView(smallButton("В очередь") {
+            selectedSuggestionId?.let { controller.playbackSuggestionAction(it, "enqueue") }
+        })
+        suggestRow.addView(smallButton("Отклонить") {
+            selectedSuggestionId?.let { controller.playbackSuggestionAction(it, "reject") }
+        })
+        body.addView(suggestRow)
+        // Room card + actions go to the top of the scroll body (see the roomCard note above).
+        body.addView(roomCard, 0)
+        body.addView(primaryActions, 1)
         scroll.addView(body)
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        localRoomsScroll = lanSectionTitle
+        participantsScroll = participantsSectionTitle
+        requestsScroll = requestsSectionTitle
+        chatScroll = chatBlock
+        playbackScroll = playbackSectionTitle
         return root
     }
 
     private fun render(state: ClientUiState) {
         status.text = state.statusText
+        refreshButton.isEnabled = state.room != null ||
+            state.awaitingApproval ||
+            state.activeTransport != ActiveTransport.NONE
         val room = state.room
-        roomInfo.text = if (room == null) {
-            if (state.awaitingApproval) "Ожидаем подтверждение владельца" else "Нет активной комнаты"
+
+        if (room == null) {
+            roomCard.visibility = View.GONE
+            roomHeader.visibility = View.GONE
+            emptyHint.visibility = View.VISIBLE
+            renderPrimaryActions(inRoom = false)
         } else {
-            "${room.settings.name}\nКод: ${RoomLocator.displayCode(room.id)} · ${room.settings.visibility.name.lowercase()} · ${room.settings.accessMode.name.lowercase()}"
+            roomCard.visibility = View.VISIBLE
+            roomHeader.visibility = View.VISIBLE
+            emptyHint.visibility = View.GONE
+            roomTitle.text = room.settings.name
+            roomCodeLine.text = "Код: ${RoomLocator.displayCode(room.id)} · нажмите, чтобы скопировать"
+            roomHeader.text = "${room.settings.name} · код ${RoomLocator.displayCode(room.id)} · " +
+                "${room.participants.size} уч. (нажмите, чтобы скопировать)"
+            val flags = listOf(
+                room.settings.visibility.name.lowercase(),
+                room.settings.accessMode.name.lowercase(),
+                "${room.participants.size} уч.",
+            ).joinToString(" · ")
+            roomMeta.text = if (state.awaitingApproval) "Ожидаем подтверждение владельца" else flags
+            renderPrimaryActions(inRoom = true)
         }
 
+        localRoomsScroll.visibility = View.VISIBLE
         localRooms.removeAllViews()
-        state.localRooms.forEach { found ->
-            localRooms.addView(button(localRoomLabel(found)) { showLanJoinDialog(found) })
+        if (state.localRooms.isEmpty()) {
+            localRooms.addView(TextView(this).apply {
+                text = "Нет видимых комнат в локальной сети"
+                textSize = 13f
+                setTextColor(Ui.hint)
+            })
+        } else {
+            state.localRooms.forEach { found ->
+                localRooms.addView(button(localRoomLabel(found)) { showLanJoinDialog(found) })
+            }
         }
 
+        participantsScroll.visibility = if (room == null) View.GONE else View.VISIBLE
         participants.removeAllViews()
         room?.participants?.values?.sortedBy { it.joinedAtMs }?.forEach { participant ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
             row.addView(TextView(this).apply {
                 val role = when (participant.installationId) {
                     room.primaryOwnerInstallationId -> "владелец"
@@ -102,25 +676,1171 @@ class MainActivity : Activity() {
                     else -> "участник"
                 }
                 text = "${participant.nickname} · $role"
+                textSize = 14f
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (participant.installationId != controller.identity.installationId) {
-                row.addView(smallButton("Права") { showIndividualPermissionDialog(participant.installationId, participant.nickname) })
-                row.addView(smallButton("Кик") { controller.kick(participant.id) })
-                row.addView(smallButton("Бан") { controller.ban(participant.id) })
-                row.addView(smallButton("Владелец") { controller.transferOwnership(participant.id) })
+                row.addView(smallButton("⋯") { showParticipantActionsDialog(participant) })
             }
             participants.addView(row)
         }
 
+        requestsScroll.visibility = if (state.pendingRequests.isEmpty()) View.GONE else View.VISIBLE
         requests.removeAllViews()
         state.pendingRequests.forEach { request ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(TextView(this).apply { text = request.nickname; layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(TextView(this).apply {
+                text = request.nickname
+                textSize = 14f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
             row.addView(smallButton("Принять") { controller.approveJoin(request.requestId, true) })
             row.addView(smallButton("Отклонить") { controller.approveJoin(request.requestId, false) })
             requests.addView(row)
         }
+
+        chatScroll.visibility = if (room == null) View.GONE else View.VISIBLE
+        val chatIds = state.chatMessages.map { it.id }
+        if (chatIds != renderedChatIds) {
+            renderedChatIds = chatIds
+            chatMessages.removeAllViews()
+            state.chatMessages.forEach { message ->
+                chatMessages.addView(chatMessageView(message))
+            }
+            if (state.chatMessages.isNotEmpty()) {
+                chatMessagesScroll.post { chatMessagesScroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+
+        renderPlayback(state)
+    }
+
+    private fun chatMessageView(message: ChatMessage): View = when (message.kind) {
+        ChatMessageKind.SYSTEM -> chatTextView("— ${message.text.orEmpty()}")
+        ChatMessageKind.TEXT -> chatTextView("${message.authorNickname ?: "Участник"}: ${message.text.orEmpty()}")
+        ChatMessageKind.IMAGE -> {
+            val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+            val author = message.authorNickname ?: "Участник"
+            val bitmap = chatImageBitmap(message.imageUrl)
+            if (bitmap != null) {
+                container.addView(chatTextView("$author:"))
+                container.addView(ImageView(this).apply {
+                    setImageBitmap(bitmap)
+                    adjustViewBounds = true
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            } else {
+                val reference = message.imageUrl.orEmpty()
+                val shown = if (reference.startsWith("data:image/")) "[изображение]" else reference.take(200)
+                container.addView(chatTextView("$author: $shown"))
+            }
+            container
+        }
+    }
+
+    private fun chatTextView(value: String) = TextView(this).apply {
+        text = value
+        textSize = 14f
+        setPadding(0, dp(3), 0, dp(3))
+    }
+
+    private fun sendChatText() {
+        val text = chatInput.text.toString()
+        if (text.isBlank()) return
+        controller.sendChatText(text)
+        chatInput.text?.clear()
+    }
+
+    private fun renderPlayback(state: ClientUiState) {
+        val playback = state.playback
+        val visible = state.room != null && playback != null
+        val source = playback?.source
+        playbackScroll.visibility = if (visible) View.VISIBLE else View.GONE
+        playbackVideoContainer?.visibility = if (visible) View.VISIBLE else View.GONE
+        playbackControlRow.visibility = if (visible) View.VISIBLE else View.GONE
+        playbackUrlRow.visibility = if (visible) View.VISIBLE else View.GONE
+        playbackSourceLabel.visibility = if (visible) View.VISIBLE else View.GONE
+        // The native surface shows only while ExoPlayer owns the picture for this source;
+        // a web provider drives the WebView, and a not-yet-extracted YouTube shows the black box.
+        // Flipping GONE→VISIBLE only on a real change (every state push recomputed it before)
+        // and forcing the layout pass: a SurfaceView laid out while GONE can come back showing
+        // nothing — audio over a black rectangle — until something re-lays it out.
+        val nativeVisible = visible && source != null && nativeModeActive && nativeLoadedUrl == source.url
+        val targetVisibility = if (nativeVisible) View.VISIBLE else View.GONE
+        if (playerView.visibility != targetVisibility) {
+            playerView.visibility = targetVisibility
+            if (nativeVisible) {
+                playerView.requestLayout()
+                playerView.invalidate()
+                playbackVideoContainer?.requestLayout()
+            }
+        }
+        if (playback == null) return
+        if (playback !== playbackServerOffsetState) {
+            playbackServerOffsetState = playback
+            playbackServerOffsetMs = System.currentTimeMillis() - playback.serverTimeMs
+        }
+        renderPlaybackQueue(playback.queue)
+        renderPlaybackSuggestions(playback.suggestions)
+        if (source == null) {
+            playbackSourceLabel.text = "Нет активного источника"
+            playbackPlayPause.isEnabled = false
+            playbackClaim.visibility = View.GONE
+            subtitleView.visibility = View.GONE
+            playbackYtCaptions.visibility = View.GONE
+            if (playbackLoadedUrl != null) {
+                hideWebPlayback()
+                stopNativePlayback()
+                playbackLoadedUrl = null
+                playbackProvider = null
+                // No source on air: the foreground service (and its notification) is not needed.
+                PlaybackService.stop(this)
+            }
+            return
+        }
+        playbackPlayPause.isEnabled = true
+        playbackPlayPause.text = if (source.playing) "Пауза" else "Играть"
+        playbackClaim.visibility = if (source.ownerInstallationId == controller.identity.installationId) View.GONE else View.VISIBLE
+        val orphanSuffix = if (source.state.name == "ORPHANED") " · владелец отключился" else ""
+        val provider = PlaybackProviders.detect(source.url)
+        playbackProvider = provider
+        playbackYtCaptions.visibility = if (provider == PlaybackProvider.YOUTUBE) View.VISIBLE else View.GONE
+        playbackYtCaptions.text = if (controller.playerPreferences().youtubeCaptions) "YT-суб ✓" else "YT-суб"
+        val providerSuffix = when (provider) {
+            PlaybackProvider.DIRECT -> ""
+            PlaybackProvider.YOUTUBE -> " · youtube"
+            PlaybackProvider.RUTUBE -> " · rutube"
+            PlaybackProvider.VK -> " · vk"
+        }
+        playbackSourceLabel.text = "Ведёт: ${source.ownerNickname}$orphanSuffix$providerSuffix · ${source.title ?: source.url}"
+        if (source.url != playbackLoadedUrl) {
+            playbackLoadedUrl = source.url
+            // §95: keep playback (and the room connection) alive under any app screen state.
+            requestPlaybackNotificationPermission()
+            PlaybackService.ensureStarted(this)
+            nativeLoadToken++ // cancel any in-flight YouTube extraction for the previous source
+            when (provider) {
+                PlaybackProvider.DIRECT -> {
+                    hideWebPlayback()
+                    loadDirectNative(source)
+                }
+                PlaybackProvider.YOUTUBE -> {
+                    hideWebPlayback()
+                    loadYoutubeNative(source)
+                }
+                else -> {
+                    stopNativePlayback()
+                    loadWebPlayback(source)
+                }
+            }
+        } else if (nativeModeActive) {
+            syncNative(source)
+        } else {
+            syncWebPlayback(source)
+        }
+    }
+
+    /** Native playback of a DIRECT (plain http media) source through ExoPlayer. */
+    private fun loadDirectNative(source: PlaybackSource) {
+        nativeModeActive = true
+        nativeLoadedUrl = source.url
+        nativeYoutubeSubtitles = emptyList()
+        nativeYoutubeHls = null
+        nativeYoutubeHlsTried = false
+        clearSourceSubtitleTracks()
+        playerView.visibility = View.VISIBLE
+        val mediaUrl = PlaybackProviders.directUrl(source.url) ?: source.url
+        setNativeMedia(mediaUrl, source.title, extrapolatedPlaybackPositionMs(source), source.playing, source.rate)
+    }
+
+    /**
+     * Native YouTube: the stream is extracted on this device (client-side, so the googlevideo
+     * URL is bound to this viewer's IP) and played by ExoPlayer — progressive MP4 first, the
+     * YouTube HLS manifest when there is no MP4. On extraction failure the WebView embed takes
+     * over — the honest error text stays in the source label.
+     */
+    private fun loadYoutubeNative(source: PlaybackSource) {
+        val token = ++nativeLoadToken
+        nativeModeActive = false
+        nativeLoadedUrl = null
+        nativeYoutubeSubtitles = emptyList()
+        nativeYoutubeHls = null
+        nativeYoutubeHlsTried = false
+        playerView.visibility = View.GONE
+        playbackSourceLabel.text = "YouTube: извлекаю поток…"
+        streamResolverExecutor.execute {
+            val resolved = runCatching { YouTubeStreamResolver.resolve(source.url) }.getOrNull()
+            val errorMessage = resolved?.errorMessage
+            val mediaUrl = resolved?.let { it.bestProgressive()?.url ?: it.hlsUrl }
+            playbackUiHandler.post {
+                if (token != nativeLoadToken || playbackLoadedUrl != source.url) return@post
+                if (mediaUrl == null) {
+                    playbackSourceLabel.text = errorMessage
+                        ?: "YouTube: не удалось получить поток — встраиваю плеер"
+                    loadWebPlayback(source)
+                    return@post
+                }
+                // Re-read the room state: extraction takes seconds, so position/rate/play may
+                // have moved while this device was resolving the stream.
+                val current = controller.state().playback?.source?.takeIf { it.url == source.url }
+                    ?: source
+                nativeModeActive = true
+                nativeLoadedUrl = current.url
+                nativeYoutubeSubtitles = resolved.subtitles.orEmpty()
+                // Remembered for the error path: a rejected MP4 retries through YouTube's own
+                // HLS manifest instead of the embed player (which may be disabled by the owner).
+                nativeYoutubeHls = resolved.hlsUrl?.takeIf { it != mediaUrl }
+                playerView.visibility = View.VISIBLE
+                playbackSourceLabel.text =
+                    "Ведёт: ${current.ownerNickname} · youtube · ${current.title ?: current.url}"
+                setNativeMedia(
+                    mediaUrl,
+                    current.title,
+                    extrapolatedPlaybackPositionMs(current),
+                    current.playing,
+                    current.rate,
+                )
+                if (controller.playerPreferences().youtubeCaptions) applyNativeYoutubeCaptions(true)
+            }
+        }
+    }
+
+    /** Hands a URL to ExoPlayer with the room's position/play state/rate already applied. */
+    private fun setNativeMedia(url: String, title: String?, positionMs: Long, playing: Boolean, rate: Double) {
+        val player = ensureExoPlayer()
+        runCatching {
+            // The title reaches the media notification (§95) through the session's metadata.
+            val item = MediaItem.Builder()
+                .setUri(url)
+                .setMediaMetadata(androidx.media3.common.MediaMetadata.Builder().setTitle(title ?: url).build())
+                .build()
+            player.setMediaItem(item)
+            if (positionMs > 0) player.seekTo(positionMs)
+            player.playWhenReady = playing
+            player.setPlaybackParameters(androidx.media3.common.PlaybackParameters(rate.toFloat()))
+            player.prepare()
+        }.onFailure {
+            playbackSourceLabel.text = "Не удалось открыть источник"
+        }
+    }
+
+    private fun ensureExoPlayer(): ExoPlayer {
+        // The player itself is process-scoped (§95) so playback survives a destroyed activity;
+        // only the error handler is (re)installed here, where the UI reporting it is alive.
+        NativePlayer.onError = { playbackUiHandler.post { handleNativePlaybackError() } }
+        return NativePlayer.get(this).also { player ->
+            exoPlayer = player
+            playerView.player = player
+        }
+    }
+
+    /**
+     * A failed native stream: YouTube retries through its own HLS manifest first (the embed
+     * player refuses the video when the owner disabled embedding), other sources just report
+     * the failure like the old VideoView did.
+     */
+    private fun handleNativePlaybackError() {
+        val source = controller.state().playback?.source ?: return
+        if (!nativeModeActive || nativeLoadedUrl != source.url) return
+        val fallbackToWeb = PlaybackProviders.detect(source.url) == PlaybackProvider.YOUTUBE
+        nativeModeActive = false
+        nativeLoadedUrl = null
+        playerView.visibility = View.GONE
+        exoPlayer?.let { player -> runCatching { player.stop(); player.clearMediaItems() } }
+        val hls = nativeYoutubeHls
+        if (fallbackToWeb && hls != null && !nativeYoutubeHlsTried) {
+            // The MP4 could not be played, but YouTube's own HLS manifest is still available:
+            // keep the video in-app instead of the embed player.
+            nativeYoutubeHlsTried = true
+            nativeModeActive = true
+            nativeLoadedUrl = source.url
+            playerView.visibility = View.VISIBLE
+            playbackSourceLabel.text = "Не удалось открыть MP4 — играю HLS-поток"
+            setNativeMedia(hls, source.title, extrapolatedPlaybackPositionMs(source), source.playing, source.rate)
+            return
+        }
+        if (fallbackToWeb) {
+            playbackSourceLabel.text = "Не удалось открыть поток — встраиваю плеер"
+            loadWebPlayback(source)
+        } else {
+            playbackSourceLabel.text = "Не удалось открыть источник"
+        }
+    }
+
+    private fun stopNativePlayback() {
+        nativeLoadToken++
+        nativeModeActive = false
+        nativeLoadedUrl = null
+        nativeYoutubeSubtitles = emptyList()
+        nativeYoutubeHls = null
+        nativeYoutubeHlsTried = false
+        playerView.visibility = View.GONE
+        exoPlayer?.let { player -> runCatching { player.stop(); player.clearMediaItems() } }
+    }
+
+    /** Applies the YT-суб toggle to the native YouTube player (source captions, §69). */
+    private fun applyNativeYoutubeCaptions(enabled: Boolean) {
+        if (!enabled) {
+            clearSourceSubtitleTracks()
+            return
+        }
+        val subtitles = nativeYoutubeSubtitles
+        if (subtitles.isEmpty()) return
+        val token = nativeLoadToken
+        streamResolverExecutor.execute {
+            val tracks = subtitles.mapNotNull { track ->
+                runCatching {
+                    val vtt = YouTubeStreamResolver.fetchVtt(track.vttUrl)
+                    Subtitles.parse("${track.label}.vtt", vtt)
+                }.getOrNull()
+            }.map { it.copy(id = SOURCE_TRACK_PREFIX + it.id) }
+            playbackUiHandler.post {
+                if (token != nativeLoadToken || !nativeModeActive) return@post
+                replaceSourceSubtitleTracks(tracks)
+            }
+        }
+    }
+
+    private fun syncNative(source: PlaybackSource) {
+        val player = exoPlayer ?: return
+        if (player.duration <= 0) return
+        // While the user drags the timeline every room position is stale — syncing to it used
+        // to yank the picture back to the pre-drag position mid-drag.
+        if (playbackScrubbing) return
+        // While a local user action is in flight, the authoritative state that arrives may
+        // still be the pre-action one — syncing to it used to rewind/pause the wrong way.
+        if (System.currentTimeMillis() < playbackSyncGuardUntil) return
+        runCatching {
+            if (source.playing && !player.isPlaying) player.play()
+            if (!source.playing && player.isPlaying) player.pause()
+            val expected = extrapolatedPlaybackPositionMs(source)
+            val actual = player.currentPosition
+            if (kotlin.math.abs(actual - expected) > 1_500) player.seekTo(expected)
+            if (kotlin.math.abs(player.playbackParameters.speed - source.rate) > 0.01) {
+                player.setPlaybackParameters(androidx.media3.common.PlaybackParameters(source.rate.toFloat()))
+            }
+        }
+    }
+
+    private fun renderPlaybackQueue(items: List<PlaybackQueueItem>) {
+        val signature = items.joinToString("|") { it.id }
+        if (signature == renderedQueueSignature) return
+        renderedQueueSignature = signature
+        playbackQueueList.removeAllViews()
+        if (items.isEmpty()) {
+            playbackQueueList.addView(TextView(this).apply {
+                text = "Очередь пуста"
+                textSize = 13f
+                setTextColor(Ui.hint)
+            })
+            selectedQueueItemId = null
+            return
+        }
+        items.forEach { item ->
+            val selected = item.id == selectedQueueItemId
+            playbackQueueList.addView(TextView(this).apply {
+                text = item.title ?: item.url
+                textSize = 14f
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setBackgroundColor(if (selected) Ui.selection else Color.TRANSPARENT)
+                setOnClickListener {
+                    selectedQueueItemId = item.id
+                    renderedQueueSignature = null
+                    renderPlaybackQueue(items)
+                }
+            })
+        }
+    }
+
+    private fun renderPlaybackSuggestions(items: List<PlaybackSuggestion>) {
+        val signature = items.joinToString("|") { it.id }
+        if (signature == renderedSuggestionSignature) return
+        renderedSuggestionSignature = signature
+        playbackSuggestionsList.removeAllViews()
+        if (items.isEmpty()) {
+            playbackSuggestionsList.addView(TextView(this).apply {
+                text = "Предложений нет"
+                textSize = 13f
+                setTextColor(Ui.hint)
+            })
+            selectedSuggestionId = null
+            return
+        }
+        items.forEach { item ->
+            val selected = item.id == selectedSuggestionId
+            playbackSuggestionsList.addView(TextView(this).apply {
+                text = "${item.authorNickname}: ${item.title ?: item.url}"
+                textSize = 14f
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setBackgroundColor(if (selected) Ui.selection else Color.TRANSPARENT)
+                setOnClickListener {
+                    selectedSuggestionId = item.id
+                    renderedSuggestionSignature = null
+                    renderPlaybackSuggestions(items)
+                }
+            })
+        }
+    }
+
+    private fun togglePlaybackPlayPause() {
+        val source = controller.state().playback?.source ?: return
+        val desired = !source.playing
+        // The owner's player position is the ground truth at the moment of the press: send it
+        // with the command so the room adopts it (no extrapolation drift → no seek-back for
+        // anyone), and apply the intent locally right away so the press is never a no-op while
+        // the round-trip is in flight (a delayed toggle made users press twice).
+        val localPosMs = currentLocalPlaybackPositionMs()
+        controller.playbackCommand(if (desired) "play" else "pause", positionMs = localPosMs)
+        playbackSyncGuardUntil = System.currentTimeMillis() + SYNC_GUARD_MS
+        if (nativeModeActive) {
+            runCatching {
+                val player = exoPlayer ?: return@runCatching
+                if (desired) player.play() else player.pause()
+            }
+        } else playbackWebView?.let { web ->
+            if (web.visibility == View.VISIBLE) {
+                web.evaluateJavascript(
+                    "PupuPlayer.commands($desired,${localPosMs / 1000.0},${source.rate})",
+                    null,
+                )
+            }
+        }
+    }
+
+    /** Live position of this device's own player (the truth at the moment of a user action). */
+    private fun currentLocalPlaybackPositionMs(): Long = when {
+        nativeModeActive -> exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        playbackProvider == null -> 0L
+        else -> webPositionMs.coerceAtLeast(0L)
+    }
+
+    private fun hideWebPlayback() {
+        webLoadToken++
+        clearSourceSubtitleTracks()
+        playbackWebView?.let { web ->
+            web.visibility = View.GONE
+            web.evaluateJavascript("PupuPlayer.clear()", null)
+        }
+        webPositionMs = 0L
+        webDurationMs = 0L
+    }
+
+    /**
+     * Single WebView hosting the shared player page ([PupuPlayerPage]). The page is created once
+     * and reused for every web provider, so switching videos is just a PupuPlayer.load() call.
+     * Navigation is restricted to http/https sub-frames: top-level navigation and custom schemes
+     * (intent://, vkvideo://, ...) are always blocked — provider pages can never hand the playback
+     * off to an external app.
+     */
+    private fun ensurePlayerWebView(): WebView {
+        playbackWebView?.let { return it }
+        val web = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (request.isForMainFrame) return true
+                    val scheme = request.url.scheme?.lowercase()
+                    return scheme != "http" && scheme != "https"
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                    val scheme = Uri.parse(url).scheme?.lowercase()
+                    return scheme != "http" && scheme != "https"
+                }
+
+                /**
+                 * Serves the player page's own endpoints from the shared [HlsRelay] instead of the
+                 * network: the page origin is https://app.pupu.local, so hls.js, the manifests and
+                 * the segments are same-origin, CORS never applies, no local port is opened and the
+                 * app keeps `usesCleartextTraffic="false"`.
+                 */
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val url = request?.url ?: return null
+                    if (!url.scheme.equals("https", ignoreCase = true)) return null
+                    if (!url.host.equals(PAGE_HOST, ignoreCase = true)) return null
+                    return when (url.path.orEmpty()) {
+                        HlsRelay.SCRIPT_PATH -> hlsScriptResponse()
+                        HlsRelay.PATH -> hlsRelayResponse(url.encodedQuery, request.requestHeaders["Range"])
+                        else -> null
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    webPageReady = true
+                    val pending = pendingWebLoad
+                    if (pending != null) {
+                        pendingWebLoad = null
+                        view?.evaluateJavascript(pending, null)
+                    }
+                }
+            }
+            addJavascriptInterface(PlayerBridge(), "AndroidBridge")
+            // Insert below the last child (the subtitle TextView): FrameLayout draws later
+            // children on top, and a WebView added last used to cover the subtitle overlay.
+            playbackVideoContainer?.let { container ->
+                container.addView(this, (container.childCount - 1).coerceAtLeast(0))
+            }
+        }
+        playbackWebView = web
+        web.loadDataWithBaseURL(PupuPlayerPage.BASE_URL, PupuPlayerPage.HTML, "text/html", "utf-8", null)
+        return web
+    }
+
+    private fun hlsScriptResponse(): WebResourceResponse? {
+        val bytes = HlsRelay.script()
+        if (bytes.isEmpty()) return null
+        return WebResourceResponse(
+            "application/javascript",
+            "UTF-8",
+            200,
+            "OK",
+            mapOf("Cache-Control" to "max-age=86400"),
+            ByteArrayInputStream(bytes),
+        )
+    }
+
+    private fun hlsRelayResponse(query: String?, range: String?): WebResourceResponse {
+        val outcome = try {
+            HlsRelay.serve(query, range, HLS_PROXY_PREFIX)
+        } catch (failure: Throwable) {
+            return relayFailed()
+        }
+        return try {
+            val mime = outcome.contentType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+            val textual = mime.startsWith("text/") || mime == "application/javascript" ||
+                mime == "application/vnd.apple.mpegurl"
+            // The stream stays open past this call: WebView reads it on its own loader thread and
+            // closes it, which in turn releases the upstream connection / ffmpeg process.
+            WebResourceResponse(
+                mime,
+                if (textual) "UTF-8" else null,
+                outcome.status,
+                outcome.reason,
+                outcome.headers,
+                outcome.openStream(),
+            )
+        } catch (failure: Throwable) {
+            outcome.close()
+            relayFailed()
+        }
+    }
+
+    private fun relayFailed(): WebResourceResponse = WebResourceResponse(
+        "text/plain",
+        "UTF-8",
+        502,
+        "Bad Gateway",
+        null,
+        ByteArrayInputStream("502 relay failed\n".toByteArray()),
+    )
+
+    private fun loadWebPlayback(source: PlaybackSource) {
+        val ref = PlaybackProviders.videoRef(source.url)
+        if (ref == null) {
+            playbackSourceLabel.text = "Не удалось распознать видео по ссылке"
+            return
+        }
+        // The web provider owns the picture now; drop any native YouTube (embed fallback path).
+        nativeModeActive = false
+        nativeLoadedUrl = null
+        nativeYoutubeHls = null
+        nativeYoutubeHlsTried = false
+        playerView.visibility = View.GONE
+        exoPlayer?.let { player -> runCatching { player.stop(); player.clearMediaItems() } }
+        val web = ensurePlayerWebView()
+        web.visibility = View.VISIBLE
+        // A WebView that was laid out while GONE keeps its old content size (the video then
+        // renders tiny in the top-left corner); force a fresh layout pass on show.
+        web.requestLayout()
+        playbackVideoContainer?.requestLayout()
+        val token = ++webLoadToken
+        clearSourceSubtitleTracks()
+        val autoplay = source.playing
+        val positionMs = source.positionMs
+        val rate = source.rate
+        streamResolverExecutor.execute {
+            val resolved = StreamResolver.resolve(ref)
+            // §69 «субтитры берутся из источника»: the provider's own caption files are fetched
+            // and parsed here, off the UI thread, alongside the stream resolution.
+            val sourceTracks = resolved?.captions
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { captions -> runCatching { StreamResolver.captionTracks(captions) }.getOrNull() }
+                .orEmpty()
+            playbackUiHandler.post {
+                if (token != webLoadToken || playbackWebView !== web) return@post
+                val spec = buildString {
+                    if (resolved != null) {
+                        append("{\"provider\":\"hls\"")
+                        append(",\"src\":").append(JSONObject.quote(resolved.url))
+                        append(",\"proxy\":").append(JSONObject.quote(HLS_PROXY_PREFIX))
+                    } else {
+                        append("{\"provider\":\"").append(ref.provider.name.lowercase()).append('"')
+                        append(",\"id\":").append(JSONObject.quote(ref.id))
+                        append(",\"ownerId\":").append(ref.ownerId?.let { JSONObject.quote(it) } ?: "null")
+                    }
+                    append(",\"autoplay\":").append(if (autoplay) "true" else "false")
+                    append(",\"positionSec\":").append(positionMs / 1000.0)
+                    append(",\"rate\":").append(rate)
+                    append('}')
+                }
+                val call = "PupuPlayer.load($spec)"
+                if (webPageReady) web.evaluateJavascript(call, null) else pendingWebLoad = call
+                replaceSourceSubtitleTracks(sourceTracks)
+            }
+        }
+    }
+
+    private fun syncWebPlayback(source: PlaybackSource) {
+        val web = playbackWebView ?: return
+        if (web.visibility != View.VISIBLE) return
+        // While the user drags the timeline every room position is stale (see syncNative).
+        if (playbackScrubbing) return
+        // While a local user action is in flight, the authoritative state that arrives may
+        // still be the pre-action one — syncing to it used to rewind the video.
+        if (System.currentTimeMillis() < playbackSyncGuardUntil) return
+        val expectedSec = extrapolatedPlaybackPositionMs(source) / 1000.0
+        web.evaluateJavascript("PupuPlayer.commands(${source.playing},$expectedSec,${source.rate})", null)
+    }
+
+    /* ---------------- viewer-local player settings (§119) ---------------- */
+
+    private fun updatePlayerPrefs(transform: (PlayerPreferences) -> PlayerPreferences) {
+        controller.updatePlayerPreferences(transform)
+    }
+
+    private fun toggleMute() {
+        updatePlayerPrefs { it.copy(muted = !it.muted) }
+        applySound()
+    }
+
+    /**
+     * Viewer-local volume on Android is this device's music stream (§38 «громкость источника
+     * регулируется зрителем отдельно»): it never reaches the room state.
+     */
+    private fun applySound() {
+        val prefs = controller.playerPreferences()
+        val stream = AudioManager.STREAM_MUSIC
+        val max = audioManager.getStreamMaxVolume(stream)
+        val level = ((prefs.normalizedVolume() * max) / 100f).toInt().coerceIn(0, max)
+        audioManager.setStreamVolume(stream, level, 0)
+        audioManager.adjustStreamVolume(
+            stream,
+            if (prefs.muted) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE,
+            0,
+        )
+        playbackMute.text = if (prefs.muted) "🔇" else "🔊"
+        playbackVolume.progress = prefs.normalizedVolume()
+    }
+
+    private fun toggleFullscreen() {
+        fullscreenOn = !fullscreenOn
+        applyFullscreen(fullscreenOn)
+    }
+
+    private fun applyFullscreen(on: Boolean) {
+        val decor = window.decorView
+        if (on) {
+            @Suppress("DEPRECATION")
+            decor.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            playbackFullscreen.text = "Экран ✓"
+        } else {
+            @Suppress("DEPRECATION")
+            decor.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            playbackFullscreen.text = "Экран"
+        }
+    }
+
+    private fun toggleYoutubeCaptions() {
+        val next = !controller.playerPreferences().youtubeCaptions
+        updatePlayerPrefs { it.copy(youtubeCaptions = next) }
+        playbackYtCaptions.text = if (next) "YT-суб ✓" else "YT-суб"
+        playbackWebView?.evaluateJavascript("PupuPlayer.captions($next)", null)
+        // Native YouTube renders captions through the shared overlay: fetch/drop them in place.
+        if (playbackProvider == PlaybackProvider.YOUTUBE) applyNativeYoutubeCaptions(next)
+    }
+
+    private fun pickSubtitleFiles() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        startActivityForResult(Intent.createChooser(intent, "Файлы субтитров"), REQUEST_SUBTITLES)
+    }
+
+    private fun loadSubtitleUris(uris: List<Uri>) {
+        var added = 0
+        for (uri in uris) {
+            val name = subtitleDisplayName(uri)
+            val content = runCatching {
+                contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull() ?: continue
+            val track = Subtitles.parse(name, content) ?: continue
+            subtitleTracks.removeAll { it.id == track.id }
+            subtitleTracks += track
+            added++
+        }
+        if (added == 0) {
+            Toast.makeText(this, "Не удалось прочитать субтитры", Toast.LENGTH_SHORT).show()
+            return
+        }
+        activeSubtitleIndex = subtitleTracks.lastIndex
+        updatePlayerPrefs { it.copy(subtitlesEnabled = true) }
+        playbackSubtitleToggle.text = subtitleToggleLabel()
+        Toast.makeText(this, "Загружено дорожек: $added", Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * The video's own caption files (§69, e.g. RuTube): replace the previous video's source
+     * tracks — local files always stay — and land selected+enabled so they show up without the
+     * viewer hunting for them. Runs on the UI thread (posted from the resolver executor).
+     */
+    private fun replaceSourceSubtitleTracks(tracks: List<SubtitleTrack>) {
+        subtitleTracks.removeAll { it.id.startsWith(SOURCE_TRACK_PREFIX) }
+        if (tracks.isNotEmpty()) {
+            subtitleTracks += tracks
+            activeSubtitleIndex = subtitleTracks.size - tracks.size
+            updatePlayerPrefs { it.copy(subtitlesEnabled = true) }
+            updateSubtitleOverlay(lastSubtitlePositionMs)
+        } else if (activeSubtitleIndex >= subtitleTracks.size) {
+            activeSubtitleIndex = subtitleTracks.size - 1
+        }
+        playbackSubtitleToggle.text = subtitleToggleLabel()
+    }
+
+    /** Drops the current video's source tracks (new video / stop); local files are untouched. */
+    private fun clearSourceSubtitleTracks() {
+        if (!subtitleTracks.removeAll { it.id.startsWith(SOURCE_TRACK_PREFIX) }) return
+        if (activeSubtitleIndex >= subtitleTracks.size) activeSubtitleIndex = subtitleTracks.size - 1
+        playbackSubtitleToggle.text = subtitleToggleLabel()
+    }
+
+    private fun subtitleDisplayName(uri: Uri): String = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment ?: "subtitles"
+
+    /** Cycles: off → first track → next track → off. */
+    private fun cycleSubtitleTrack() {
+        val next = when {
+            !controller.playerPreferences().subtitlesEnabled -> 0
+            activeSubtitleIndex + 1 >= subtitleTracks.size -> -1
+            else -> activeSubtitleIndex + 1
+        }
+        activeSubtitleIndex = next
+        updatePlayerPrefs { it.copy(subtitlesEnabled = next >= 0) }
+        playbackSubtitleToggle.text = subtitleToggleLabel()
+        updateSubtitleOverlay(lastSubtitlePositionMs)
+    }
+
+    private fun subtitleToggleLabel(): String {
+        val track = subtitleTracks.getOrNull(activeSubtitleIndex)
+        return when {
+            !controller.playerPreferences().subtitlesEnabled || track == null -> "Субтитры: выкл"
+            else -> "Субтитры: ${track.language ?: track.label}"
+        }
+    }
+
+    private fun shiftSubtitles(deltaMs: Long) {
+        updatePlayerPrefs {
+            it.copy(subtitleAppearance = it.subtitleAppearance.withOffsetMs(it.subtitleAppearance.offsetMs + deltaMs))
+        }
+        updateSubtitleOverlay(lastSubtitlePositionMs)
+    }
+
+    private fun chooseSubtitleStyle() {
+        val names = arrayOf("Классика", "Контраст", "Крупно")
+        AlertDialog.Builder(this).setTitle("Оформление субтитров")
+            .setItems(names) { _, which ->
+                updatePlayerPrefs { it.copy(subtitleAppearance = subtitlePreset(names[which])) }
+                applySubtitleAppearance()
+                updateSubtitleOverlay(lastSubtitlePositionMs)
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun subtitlePreset(name: String): SubtitleAppearance = when (name) {
+        "Контраст" -> SubtitleAppearance()
+            .withScale(1.25)
+            .withColors("#FFFFFF", "#000000")
+            .withBackgroundOpacity(0.9)
+        "Крупно" -> SubtitleAppearance().withScale(2.0)
+        else -> SubtitleAppearance()
+    }
+
+    /** Applies the persisted appearance (§70) to the overlay TextView. */
+    private fun applySubtitleAppearance() {
+        val appearance = controller.playerPreferences().subtitleAppearance
+        subtitleView.setTextColor(Color.parseColor(appearance.textColor))
+        subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (16.0 * appearance.scale).coerceIn(9.0, 40.0).toFloat())
+        subtitleView.typeface = if (appearance.outline) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        subtitleView.background = GradientDrawable().apply {
+            cornerRadius = dp(6).toFloat()
+            setColor(Color.parseColor(appearance.backgroundArgb()))
+        }
+        val params = subtitleView.layoutParams as? FrameLayout.LayoutParams
+        if (params != null) {
+            params.gravity = when (appearance.position) {
+                SubtitlePosition.TOP -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                SubtitlePosition.MIDDLE -> Gravity.CENTER
+                SubtitlePosition.BOTTOM -> Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            }
+            subtitleView.layoutParams = params
+        }
+        subtitleView.translationY = when (appearance.position) {
+            SubtitlePosition.BOTTOM -> -dp(appearance.offsetYdp).toFloat()
+            SubtitlePosition.TOP -> dp(appearance.offsetYdp).toFloat()
+            SubtitlePosition.MIDDLE -> 0f
+        }
+    }
+
+    private fun updateSubtitleOverlay(positionMs: Long) {
+        val prefs = controller.playerPreferences()
+        val track = if (prefs.subtitlesEnabled) subtitleTracks.getOrNull(activeSubtitleIndex) else null
+        val cue = track?.cueAt(positionMs, prefs.subtitleAppearance.offsetMs)
+        val text = cue?.text.orEmpty()
+        subtitleView.text = text
+        subtitleView.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun seekActivePlayback(positionMs: Long) {
+        when {
+            nativeModeActive -> runCatching { exoPlayer?.seekTo(positionMs) }
+            playbackProvider == null -> {}
+            else -> playbackWebView?.evaluateJavascript("PupuPlayer.seek(${positionMs / 1000.0})", null)
+        }
+    }
+
+    inner class PlayerBridge {
+        @JavascriptInterface
+        fun onStateJson(json: String) {
+            runOnUiThread {
+                val obj = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
+                webPositionMs = (obj.optDouble("pos", 0.0) * 1000).toLong()
+                webDurationMs = (obj.optDouble("dur", 0.0) * 1000).toLong()
+                updatePlaybackQuality(obj.optJSONArray("levels"), obj.optInt("q", -1))
+            }
+        }
+
+        @JavascriptInterface
+        fun onEvent(event: String) {
+            runOnUiThread {
+                val obj = runCatching { JSONObject(event) }.getOrNull() ?: return@runOnUiThread
+                val error = if (obj.isNull("error")) null else obj.optString("error").takeIf { it.isNotEmpty() }
+                if (error != null) {
+                    playbackSourceLabel.text = error
+                } else if (!obj.optBoolean("loading", false)) {
+                    val state = controller.state()
+                    if (state.playback?.source != null) render(state)
+                }
+            }
+        }
+    }
+
+    /** Quality selector: HLS levels from the page's S-state; hidden without a web HLS video. */
+    private fun updatePlaybackQuality(levelsJson: JSONArray?, q: Int) {
+        if (!::playbackQualitySpinner.isInitialized) return
+        val levels = mutableListOf<WebQualityLevel>()
+        if (levelsJson != null) {
+            for (index in 0 until levelsJson.length()) {
+                val item = levelsJson.optJSONObject(index) ?: continue
+                levels.add(WebQualityLevel(item.optInt("i", index), item.optInt("h", 0), item.optInt("bw", 0)))
+            }
+        }
+        val webVisible = playbackWebView?.visibility == View.VISIBLE && !nativeModeActive
+        val show = levels.isNotEmpty() && webVisible && playbackProvider != null
+        if (!show) {
+            playbackQualitySpinner.visibility = View.GONE
+            playbackQualityLabel.visibility = View.GONE
+            playbackQualitySignature = null
+            return
+        }
+        playbackQualitySpinner.visibility = View.VISIBLE
+        playbackQualityLabel.visibility = View.VISIBLE
+        val signature = levels.joinToString(",") { "${it.height}x${it.bitrate}" }
+        if (signature != playbackQualitySignature) {
+            playbackQualitySignature = signature
+            updatingPlaybackQuality = true
+            playbackQualityAdapter.clear()
+            playbackQualityAdapter.add("Авто")
+            levels.forEach { playbackQualityAdapter.add(qualityOptionLabel(it)) }
+            playbackQualityAdapter.notifyDataSetChanged()
+            updatingPlaybackQuality = false
+        }
+        val wanted = (q + 1).coerceIn(0, levels.size)
+        if (playbackQualitySpinner.selectedItemPosition != wanted) {
+            updatingPlaybackQuality = true
+            playbackQualitySpinner.setSelection(wanted)
+            updatingPlaybackQuality = false
+        }
+    }
+
+    private fun qualityOptionLabel(level: WebQualityLevel): String = buildString {
+        if (level.height > 0) append(level.height).append('p') else append("уровень ").append(level.level + 1)
+        if (level.bitrate > 0) append(" · ").append(level.bitrate / 1_000).append(" kbps")
+    }
+
+    private fun extrapolatedPlaybackPositionMs(source: PlaybackSource): Long {
+        if (!source.playing) return source.positionMs
+        val localNow = System.currentTimeMillis()
+        val serverNow = source.anchorAtMs + playbackServerOffsetMs
+        val elapsed = (localNow - serverNow).coerceAtLeast(0L)
+        return (source.positionMs + (elapsed * source.rate).toLong()).coerceAtLeast(0L)
+    }
+
+    private fun updatePlaybackPositionUi() {
+        val webVisible = playbackWebView?.visibility == View.VISIBLE && !nativeModeActive
+        if (webVisible && playbackLoadedUrl != null) {
+            val position = webPositionMs
+            val duration = webDurationMs
+            if (duration > 0) {
+                playbackSeek.max = duration.toInt()
+                if (!playbackScrubbing) playbackSeek.progress = position.toInt().coerceIn(0, duration.toInt())
+            }
+            // While scrubbing the label/subtitles follow the drag target, not the old position.
+            val display = if (playbackScrubbing) scrubTargetPositionMs else position
+            playbackTimeLabel.text = "${formatPlaybackTime(display)} / ${formatPlaybackTime(duration)}"
+            lastSubtitlePositionMs = display
+            updateSubtitleOverlay(display)
+            return
+        }
+        val player = exoPlayer
+        if (!nativeModeActive || player == null || player.duration <= 0) {
+            updateSubtitleOverlay(lastSubtitlePositionMs)
+            return
+        }
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val duration = player.duration.coerceAtLeast(0L)
+        playbackSeek.max = duration.toInt()
+        if (!playbackScrubbing) playbackSeek.progress = position.toInt().coerceIn(0, duration.toInt())
+        val display = if (playbackScrubbing) scrubTargetPositionMs else position
+        playbackTimeLabel.text = "${formatPlaybackTime(display)} / ${formatPlaybackTime(duration)}"
+        lastSubtitlePositionMs = display
+        updateSubtitleOverlay(display)
+    }
+
+    private fun formatPlaybackTime(millis: Long): String {
+        val totalSeconds = (millis / 1000).coerceAtLeast(0)
+        val minutes = totalSeconds / 60
+        val seconds = totalSeconds % 60
+        return "$minutes:${seconds.toString().padStart(2, '0')}"
+    }
+
+    private fun showImageDialog() {
+        AlertDialog.Builder(this).setTitle("Изображение в чат")
+            .setItems(arrayOf("Выбрать изображения", "Ссылка…")) { _, which ->
+                when (which) {
+                    0 -> pickChatImages()
+                    1 -> showImageUrlDialog()
+                }
+            }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun showImageUrlDialog() {
+        val url = EditText(this).apply { hint = "Ссылка на изображение (http/https)" }
+        AlertDialog.Builder(this).setTitle("Изображение по ссылке").setView(url)
+            .setPositiveButton("Отправить") { _, _ ->
+                val value = url.text.toString().trim()
+                if (value.isNotEmpty()) controller.sendChatImage(value)
+            }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun pickChatImages() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        startActivityForResult(Intent.createChooser(intent, "Изображение в чат"), REQUEST_CHAT_IMAGES)
+    }
+
+    /**
+     * Shares a video from this device with the room (master-spec §121): the file never leaves the
+     * phone except as bytes streamed directly to whoever is watching.
+     */
+    private fun pickLocalFile() {
+        if (controller.state().room == null) {
+            Toast.makeText(this, "Сначала войдите в комнату", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (controller.state().activeTransport == ActiveTransport.INTERNET) {
+            Toast.makeText(
+                this,
+                "В интернет-комнате файл пока открывает только владелец — прямой канал в работе",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "video/*"
+        }
+        startActivityForResult(Intent.createChooser(intent, "Видеофайл"), REQUEST_LOCAL_FILE)
+    }
+
+    private fun startLocalFileFrom(uri: Uri) {
+        val source = ContentUriMediaSource.open(this, uri)
+        if (source == null) {
+            Toast.makeText(this, "Не удалось определить размер файла", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val name = source.uri.lastPathSegment?.substringAfterLast('/') ?: "Видео"
+        controller.startLocalFilePlayback(source, name, source.contentType)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_SUBTITLES) {
+            if (resultCode != RESULT_OK || data == null) return
+            val subtitleUris = mutableListOf<Uri>()
+            data.clipData?.let { clip ->
+                for (index in 0 until clip.itemCount) subtitleUris.add(clip.getItemAt(index).uri)
+            }
+            data.data?.let { uri -> if (uri !in subtitleUris) subtitleUris.add(uri) }
+            if (subtitleUris.isNotEmpty()) loadSubtitleUris(subtitleUris)
+            return
+        }
+        if (requestCode == REQUEST_LOCAL_FILE) {
+            if (resultCode == RESULT_OK) data?.data?.let(::startLocalFileFrom)
+            return
+        }
+        if (requestCode != REQUEST_CHAT_IMAGES || resultCode != RESULT_OK || data == null) return
+        val uris = mutableListOf<Uri>()
+        data.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) uris.add(clip.getItemAt(index).uri)
+        }
+        data.data?.let { uri -> if (uri !in uris) uris.add(uri) }
+        if (uris.isEmpty()) return
+        Thread({
+            val encoded = uris.map { uri -> uri to runCatching { encodeChatImageUri(uri) }.getOrNull() }
+            runOnUiThread {
+                val failed = encoded.count { it.second == null }
+                encoded.mapNotNull { it.second }.forEach(controller::sendChatImage)
+                if (failed > 0) Toast.makeText(this, "Не удалось подготовить изображений: $failed", Toast.LENGTH_SHORT).show()
+            }
+        }, "pupu-chat-encode-android").apply { isDaemon = true; start() }
+    }
+
+    private fun encodeChatImageUri(uri: Uri): String? {
+        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        val mime = contentResolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
+        val direct = "data:$mime;base64,${Base64.encodeToString(bytes, Base64.NO_WRAP)}"
+        if (direct.length <= ChatLimits.MAX_IMAGE_DATA_URL_LENGTH) return direct
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+
+        repeat(6) {
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+            for (quality in intArrayOf(85, 70, 55, 40)) {
+                val out = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                val url = "data:image/jpeg;base64,${Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)}"
+                if (url.length <= ChatLimits.MAX_IMAGE_DATA_URL_LENGTH) return url
+            }
+            sample *= 2
+        }
+        return null
+    }
+
+    private fun chatImageBitmap(imageUrl: String?): Bitmap? {
+        if (imageUrl.isNullOrBlank() || !imageUrl.startsWith("data:image/")) return null
+        chatBitmapCache[imageUrl]?.let { return it }
+        val bitmap = runCatching {
+            val comma = imageUrl.indexOf(',')
+            if (comma < 0) return null
+            val bytes = Base64.decode(imageUrl.substring(comma + 1), Base64.DEFAULT)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 720) sample *= 2
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull()
+        chatBitmapCache[imageUrl] = bitmap
+        if (chatBitmapCache.size > 32) {
+            val oldest = chatBitmapCache.keys.firstOrNull { it != imageUrl }
+            if (oldest != null) chatBitmapCache.remove(oldest)
+        }
+        return bitmap
+    }
+
+    private fun renderPrimaryActions(inRoom: Boolean) {
+        primaryActions.removeAllViews()
+        if (inRoom) {
+            primaryActions.addView(smallButton("Приглашение") { createInvite() })
+            primaryActions.addView(smallButton("Ссылка") { copyRoomLink() })
+            primaryActions.addView(smallButton("Меню") { showOverflowMenu() })
+        } else {
+            primaryActions.addView(smallButton("Создать") { showCreateRoomDialog(lan = false) })
+            primaryActions.addView(smallButton("Войти") { showJoinDialog(null) })
+            primaryActions.addView(smallButton("Меню") { showOverflowMenu() })
+        }
+    }
+
+    private fun showOverflowMenu() {
+        val inRoom = controller.state().room != null
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        if (!inRoom) {
+            items += "Создать интернет-комнату" to { showCreateRoomDialog(lan = false) }
+            items += "Войти по коду или ссылке" to { showJoinDialog(null) }
+            items += "Локальная сеть" to { withLanAccess { controller.startLanDiscovery() } }
+            items += "Создать локальную комнату" to { withLanAccess { controller.startLanDiscovery(); showCreateRoomDialog(lan = true) } }
+        } else {
+            items += "Скопировать ссылку комнаты" to ::copyRoomLink
+            items += "Создать приглашение" to ::createInvite
+            items += "Настройки комнаты" to ::showRoomSettingsDialog
+            items += "Права комнаты" to ::showDefaultPermissionDialog
+            items += "Блокировки" to ::showBansDialog
+            items += "Обновить локальную сеть" to { withLanAccess { controller.startLanDiscovery() } }
+            items += "Обновить подключение" to { controller.refreshConnection() }
+            items += "Выйти из комнаты" to { controller.leaveCurrent() }
+        }
+        items += "Профиль" to ::showProfileDialog
+        items += "Новые комнаты" to ::showNewRoomTemplateDialog
+
+        AlertDialog.Builder(this)
+            .setTitle("Действия")
+            .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun showParticipantActionsDialog(participant: app.pupu.watch.core.room.Participant) {
+        val nickname = participant.nickname
+        val items = arrayOf("Права", "Кик", "Бан", "Сделать владельцем")
+        AlertDialog.Builder(this)
+            .setTitle(nickname)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showIndividualPermissionDialog(participant.installationId, nickname)
+                    1 -> controller.kick(participant.id)
+                    2 -> controller.ban(participant.id)
+                    3 -> controller.transferOwnership(participant.id)
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
     private fun showCreateRoomDialog(lan: Boolean) {
@@ -145,8 +1865,11 @@ class MainActivity : Activity() {
             }.setNegativeButton("Отмена", null).show()
     }
 
-    private fun showJoinDialog() {
-        val locator = EditText(this).apply { hint = "Код или ссылка" }
+    private fun showJoinDialog(initialLocator: String?) {
+        val locator = EditText(this).apply {
+            hint = "Код (AAAAA-BBBBB) или ссылка"
+            if (!initialLocator.isNullOrBlank()) setText(initialLocator)
+        }
         val password = EditText(this).apply { hint = "Пароль"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
         val invite = EditText(this).apply { hint = "Приглашение (если закрытая)" }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(locator); addView(password); addView(invite) }
@@ -327,6 +2050,13 @@ class MainActivity : Activity() {
         action()
     }
 
+    /** The media notification (§95) needs the POST_NOTIFICATIONS grant on Android 13+. */
+    private fun requestPlaybackNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_LAN) return
@@ -347,7 +2077,20 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        controller.close()
+        controller.removeListener(stateListener)
+        playbackUiHandler.removeCallbacks(playbackPositionTick)
+        // The player is process-scoped (§95): a destroyed activity must not stop the playback
+        // the foreground service is keeping alive. It idles without media items and decoder.
+        NativePlayer.onError = null
+        exoPlayer = null
+        playbackWebView?.let { web ->
+            runCatching {
+                (web.parent as? android.view.ViewGroup)?.removeView(web)
+                web.destroy()
+            }
+        }
+        playbackWebView = null
+        if (!isChangingConfigurations) controller.close()
         multicastLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }
@@ -379,5 +2122,24 @@ class MainActivity : Activity() {
     }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    companion object { private const val REQUEST_LAN = 1001 }
+    companion object {
+        private const val REQUEST_LAN = 1001
+        private const val REQUEST_CHAT_IMAGES = 1002
+        private const val REQUEST_SUBTITLES = 1003
+        private const val REQUEST_NOTIFICATIONS = 1004
+        private const val REQUEST_LOCAL_FILE = 1005
+
+        /** Visible build stamp in the app title — tells the user which APK is actually running. */
+        private const val BUILD_STAMP = "22.10.10"
+
+        /**
+         * After a local user action (pause/play/seek) the next authoritative playback_state may
+         * still be the pre-action one; syncing to it used to rewind the video or toggle playback
+         * back. Skip room-sync for this long so the local intent wins the race.
+         */
+        private const val SYNC_GUARD_MS = 2_000L
+
+        /** [SubtitleTrack.id] prefix for tracks downloaded from the video's own service (§69). */
+        private const val SOURCE_TRACK_PREFIX = "source::"
+    }
 }

@@ -1,6 +1,100 @@
 # Фактический статус
 
-Дата: 2026-09-16
+Дата: 2026-11-30
+
+## Текущая работа и план
+
+План ведётся по master-spec §115–§145; приоритет — закрыть device-тесты и жалобы с реальных устройств.
+
+**Направление с 2026-11-30 по решению пользователя:** основная линия — новая функциональность master-spec §135 (локальные видео → веб-источник → screen share → несколько источников/плитка → индивидуальный звук → адаптивная нагрузка); device-тесты и жалобы — коротким контуром по мере поступления. Архитектурное ограничение: **backend только связывает участников, байты тяжёлых потоков идут между клиентами напрямую** (`docs/CHANGES.md` «Изменение 2026-11-30», `docs/ARCHITECTURE.md` §11).
+
+Сделано 2026-11-30, четвёртый разрез — **§121 разрез 2: выбор файла в UI (ПК и Android)**, штампы **b22.10.10**:
+
+- общий API `RoomClientController.startLocalFilePlayback(source, name, mime)`: один `LocalMediaServer` на приложение, одна живая шара за раз, `stopPlayback()`/выход из комнаты/`close()` отзывают шару и гасят сервер (§57);
+- desktop — кнопка **«Файл…»** рядом с «Играть» (`JFileChooser`, фильтр видео) → `FileMediaSource`; Android — кнопка **«Файл»** (`ACTION_GET_CONTENT video/*`) → новый `ContentUriMediaSource` (чтение из `content://` без копии, `OpenableColumns.SIZE`/`AssetFileDescriptor`, неизвестный размер → честная ошибка вместо висящего плеера);
+- честное поведение в интернет-комнате до P2P: предупреждение на обеих платформах «файл пока открывает только владелец — прямой канал в работе»;
+- ошибки прав плеера теперь несут свой код (`userFacingError(Throwable)` читает `PlaybackRuleViolation.code`);
+- проверки: 4 модуля compile = 0, `scripts/verify-all-local.sh` **EXIT=0** (все JVM-верификации + `LAN_LOCAL_FILE_INTEGRATION_OK`, backend **28/28** + network/recovery);
+- **дистрибутивы пересобраны 2026-11-30**: `PupuWatch-0.1.0-Setup.exe` (18:12:09, 60 269 442), `PupuWatch-0.1.0-Portable.zip` (18:11:48, 72 153 685) — `b22.10.10` в `PupuWindow.class`, старого `b22.10.9` нет; `android-app-debug.apk` (18:11:32, 8 267 683, production URL) — `22.10.10` в dex, рядом маркеры `ContentUriMediaSource`, `startLocalFilePlayback`, `pupu-file`.
+
+Сделано 2026-11-30, третий разрез — **master-spec §121 «локальные видео», разрез 1** (протокол + модель + LAN-путь; UI и WebRTC — следующие):
+
+- **находка**: `core/playback/LocalMedia.kt` уже содержал готовый локальный HTTP-сервер `LocalMediaServer` (Range/Seek, `206`/`Content-Range`, `FileMediaSource`, `pickLanAddress()`), но не был подключён нигде и **не работал** — `localFileToken()` требовал полного URL, а сервер отдавал ему путь запроса → всегда 404. Исправлено;
+- **protocol 1.6 + флаг `local-file-v1`**: `Protocol.kt`, `backend/src/protocol.mjs`, features в `hello_ack`, `protocol/PROTOCOL.md` (changelog, флаги, новый раздел «Локальный файл»);
+- **модель**: `LocalFileShare(fileId, name, sizeBytes, mime)` → необязательное `PlaybackSource.localFile`, валидация `PLAYBACK_LOCAL_FILE_INVALID`, wire encode/decode + `PlaybackWireCodec.decodeLocalFile`;
+- **§57**: владелец покинул комнату с локальным файлом → источник **закрывается** (`source = null`), а не становится `ORPHANED` — в Kotlin `PlaybackRoom.ownerLeft` и в JS-зеркале `backend/src/playback.mjs`; claim/`ownerReturned` для локального файла игнорируются;
+- **проводка**: `playback_start` несёт `localFile` через `InternetRoomClient`/`InternetRoomSession`/`LanRoomClient`/`LanRoomSession`/`LanRoomHost`/`RoomClientController`;
+- **новый тест `LocalFileLanIntegration`** (зарегистрирован в `desktop-build/build.gradle.kts`, `verify-all.sh`, `verify-all-local.sh`): владелец шарит файл 512 КБ+7 → зритель получает дескриптор → полный GET байт-в-байт → `Range` даёт `206` + верный `Content-Range` → открытый диапазон → неизвестный токен `404` → после `revokeAll()` файл не отдаётся → §57: уход владельца закрывает источник;
+- проверки: `:core/:client-common` compile = 0, `scripts/verify-all-local.sh` **EXIT=0** (все прежние верификации + `LAN_LOCAL_FILE_INTEGRATION_OK`, backend **28/28**);
+- **остаётся в §121**: UI выбора файла (desktop `JFileChooser`, Android `ACTION_GET_CONTENT` + адаптер `content://` → `MediaSource`), P2P-канал для интернет-комнат (WebRTC DataChannel, сигналинг по room WebSocket), кэш зрителя §56 (512 МБ Windows / 256 МБ Android) и очистка при выходе, честное поведение для внешних зрителей, тесты §143.
+
+Сделано 2026-11-30, второй раунд (штампы **b22.10.9**):
+
+- **онлайн-проба YouTube (пункт плана №6) закрыта**: `youtubeExtractionProbe` с share-ссылкой `watch?v=…&list=RD…&start_radio=1` → `YOUTUBE_EXTRACTION_OK best=320x240 progressive=1 subtitles=2`; раньше падал `connection reset` на любом YouTube URL (сетевая блокировка, не регрессия);
+- **первый прогон device-тестов на Android-эмуляторе** (AVD `Medium_Phone`): реальные интернет-комнаты через production backend, сценарии плана №4 — обрыв сети 90 с, кнопка «Обновить подключение», сон экрана;
+- **найден и исправлен дефект**: при пропаже сети статус показывал **сырую английскую ошибку сервера** `Installation already has a participant in this room` вместо «Переподключение…» (кадр `error` handshake'а из `reenter()` публиковался в `statusText` как есть, а при `CONNECTED` застрявший `error` не очищался). Фикс в `client-common`: кадры `error` игнорируются в `RECONNECTING`, при `CONNECTED` очищается `error` и сбрасывается статус, серверные ошибки локализуются по `code` (`userFacingError` + `SERVER_ERROR_TEXTS`, ~100 кодов) — сырые английские строки больше не доходят до UI ни на одном пути. Protocol/backend не менялись;
+- **повторный прогон на b22.10.9**: сеть выкл. 90 с → «Переподключение…», шапка комнаты на месте; сеть вкл. → «Готово», комната и чат живы; «Обновить подключение» → «Соединение проверено · состояние обновлено»; сон экрана 45 с → комната переживает. Пункты плана №4(б)/(д)/(г) подтверждены на эмуляторе;
+- проверки: `:core/:client-common/:desktop/:android-app` compile = 0, `testFatJar` пересобран, `scripts/verify-all-local.sh` **EXIT=0** (baseline и после фикса, backend **28/28**);
+- штампы → **b22.10.9** (окно ПК, заголовок APK);
+- **дистрибутивы пересобраны 2026-11-30**: `PupuWatch-0.1.0-Setup.exe` (13:45:38, 60 262 417) и `PupuWatch-0.1.0-Portable.zip` (13:45:01, 72 145 052) — `b22.10.9` в `PupuWindow.class` упакованного jar, `b22.10.8` нет; `android-app-debug.apk` (13:34:22, 8 265 072, production URL) — `22.10.9` в `classes12.dex`, рядом русские строки новой локализации ошибок.
+
+Сделано 2026-11-30 (штампы **b22.10.8**):
+
+- **устойчивое переподключение — «сон устройства → пересоздание комнаты» закрыт** (запрос пользователя; решение: автоматика + кнопка): три независимые причины, каждая из которых по отдельности рушила комнату после сна — (A) клиент сдавался через 30 с по часам (`ConnectionSupervisor.reconnectFailureAfterMs = 30_000` → первый же `update()` после сна возвращал `FAILED`, цикл выходил, все команды бросали `not connected: FAILED`); (B) сервер отпускал membership через 35 с (`RECONNECT_TIMEOUT_MS`) → `room_resume` навсегда отвечал `PARTICIPANT_NOT_FOUND`; (C) мёртвый сокет не детектировался — сокет утверждал `CONNECTED`, чат/видео просто переставали обновляться. Фикс: восстановление больше не сдаётся (окно `null` = неограниченно, backoff 250 мс → 4 с → 15 с), `reenter()` при отказе resume входит через `room_join` c recovery-capsule и паролем/invite из памяти процесса (participant id берётся из снапшота — backend может вернуть исходную membership), keepalive раз в 10 с (тишина ≥45 с → `abortTransport()` + resume, прикладной `ping` каждые 20 с), серверное окно 35 с → **10 минут** (= grace period), `RoomRegistry.join` забирает свою membership в окне `RECONNECTING` вместо `INSTALLATION_ALREADY_JOINED` (живой сокет той же installation по-прежнему отклоняется), терминальные отказы дают явную причину в статусе («Комната устарела…», «Комната под паролем…») вместо безмолвного `FAILED`;
+- **кнопка «Обновить подключение»** (общий `RoomClientController.refreshConnection()`): доказывает живость ping/pong и перечитывает `room_snapshot` + `chat_history` + `playback_request` (+ заявки для админа) **без выхода из комнаты** — это ответ на вторую часть запроса «не хочу перезаходить из-за рассинхрона чата/видео». ПК — в статус-строке (активна, только когда есть комната), Android — кнопка «Обновить» в строке статуса + пункт в меню «Действия»; LAN — `LanRoomSession.refresh()` с тем же ping/pong. Liveness решается по счётчику сообщений, а не по времени: сравнение «≤» по метке времени давало ложный «связь мертва», когда ответ приходил в ту же миллисекунду (поймано интеграционным тестом); после автоматического восстановления статус возвращается на «Готово» («Переподключение…» больше не залипает);
+- документация: `protocol/PROTOCOL.md` (раздел «Переподключение»: окно 10 минут, фолбэк-вход по capsule, забирание membership, живучесть, кнопка) и `docs/ARCHITECTURE.md` (окна grace/reconnect совпадают намеренно); `docs/CHANGES.md` — «Изменение 2026-11-30»;
+- проверки: `:core/:client-common/:desktop/:android-app` compile = 0, `scripts/verify-all-local.sh` **EXIT=0** (все JVM-верификации + backend **28/28** + network/recovery), `testFatJar` пересобран; `CoreVerification` += (окно восстановления не истекает ни через 30 с, ни через час; конечное окно доступно тесту; backoff 250/4000/15000 мс), `NetworkIntegration` += (проверка `refresh()` на живом соединении + второй внезапный обрыв возобновляет ту же membership), новый backend-тест забирания membership в `room-websocket.test.mjs`;
+- штампы → **b22.10.8** (окно ПК, заголовок APK);
+- **дистрибутивы пересобраны 2026-11-30**: `PupuWatch-0.1.0-Setup.exe` (12:16:00, 56 672 068) и `PupuWatch-0.1.0-Portable.zip` (12:15:38, 73 156 175) — штамп `b22.10.8` подтверждён по байтам в `PupuWindow.class` (input-jar и jar внутри portable), старого `b22.10.7` нет, portable-папка `dist/windows/PupuWatch-0.1.0-Portable/` заменена свежей распаковкой (jar 12:15:20); `android-app-debug.apk` (12:15:04, 8 265 072, production URL) — `22.10.8` в `classes12.dex`, рядом подтверждены маркеры новой кнопки (`refreshButton`, строка «Обновить подключение») и статуса «Соединение проверено»; в jar подтверждено, что метод `refresh` на месте, а отладочного вывода из этой итерации не осталось;
+- **production backend redeployed**: Layero deploy `73569aba-521f-4f84-8f88-a5ff60537c13` (`edge_ready: true`), `https://pupu-watch.layero.app/health` → `{"ok":true, "protocol":{"major":1,"minor":5}}` — серверная половина фикса (10-минутное окно reconnect + забирание membership) на проде.
+
+Сделано 2026-11-29 (второй раунд, штампы **b22.10.7**):
+
+- **тёмная тема по умолчанию**: ПК — FlatLaf Dark 3.8 (`com.formdev:flatlaf`, автобандлится fatJar) ставится до построения всех компонентов → тёмные виджеты, диалоги, файловый выбор, списки без точечной покраски; центральная палитра `desktop/Theme.kt` (`Ui`), статус-цвета/подсказки перекрашены под тёмный фон. Android — манифест `Theme.Material.Light.NoActionBar → Theme.Material.NoActionBar` (тема в APK подтверждена через aapt2: `@0x0103022e` = `Theme_Material_NoActionBar`), палитра `android-app/Theme.kt`, выровнены 7 светлых литералов (в т.ч. `#DDEEFF` → тёмное выделение строк); master-spec §82 выполнен, светлый режим (§83) — следующий шаг;
+- **фикс «иногда при включении звук есть, а видео не двигается, пока не передвинешь время»** — 4 уровня: страница плеера всегда пишет `currentTime` на старте (без этого Chromium не планировал первый кадр), самовосстановление при отсутствии кадров >4 с (до 3 мягких пересинков), GOP транскода закреплён на 2 с (был неопределён, замерен 4.267 с), перемотка внутри буфера больше не перезапускает транскод (мгновенный `currentTime` вместо чёрного экрана); плюс усиленные нуджи поверхностей JFXPanel/CEF/PlayerView при смене карточки;
+- **плеер отзывчивее**: слайдер в миллисекундах (был шаг до 3.6 с), живой предпросмотр при перетаскивании на обеих платформах, тики 400/500 → 250/300 мс, экстраполяция веб-позиции между push'ами, время/субтитры по цели во время драга, синхрон-команды не дёргают видео во время скраба, публикации состояния схлопываются в один рендер на 60 мс;
+- проверки: `:core/:desktop/:android-app` compile = 0, `verify-all-local.sh` **EXIT=0** (backend 27/27, `CoreVerification` += `-g 60`), E2E на репро-стойке: воспроизведение 0→20.041 с без ошибок, seek внутри буфера без рестарта транскода, ключевые кадры ровно каждые 2.000 с; смоук-запуск с FlatLaf + скриншот тёмного UI;
+- **дистрибутивы пересобраны**: Setup.exe (10:45:28) / Portable.zip (10:45:04) — `b22.10.7` в обоих jar, старого `b22.10.6` нет, portable-папка = свежая распаковка; APK (10:46:56, production URL) — `22.10.7` в `classes12.dex`; попутно: упаковка сперва упала из-за двух запущенных PupuWatch.exe из устанавливаемой папки (убиты, каталог очищен, повтор успешен).
+
+Сделано 2026-11-29:
+
+- **fix YouTube «playback on other websites has been disabled» (продолжение жалобы b22.10.5, ПК)**: корень — share-ссылки вида `watch?v=…&list=RD…&start_radio=1` (типично для «Поделиться» из плейлиста/радио) ломали извлечение: YouTube отдаёт mixlist-страницу, NewPipe не находит потоков → нет ни mediaUrl, ни hls → embed-фолбэк с ошибкой запрета встраивания. Фикс: `YouTubeStreamResolver.videoIdOf()` канонизирует любой watch-формат (`?v=`, `youtu.be`, `/shorts/`, `/embed/`, `/live/`, `/v/`) до голого id перед извлечением; protocol/backend не меняются;
+- **fix «Не удалось буферизовать видео: failed to execute appendBuffer on SourceBuffer» (ПК, транскод)**: master YouTube демуксирован — варианты `#EXT-X-STREAM-INF` видео-only, аудио в `#EXT-X-MEDIA` (GROUP-ID 233/234); `HlsPlaylist.parseVariants` игнорировал аудио-группы → ffmpeg получал видео-only URL → WebM без opus → Chromium отвергал инициализацию (`CHUNK_DEMUXER_ERROR_APPEND_FAILED: Initialization segment misses expected opus track`), MediaSource умирал, следующий `appendBuffer` кидал «SourceBuffer has been removed». Фикс: `Variant.audioUrl` (парсинг master в два прохода), `WebmTranscoder` с двумя входами ffmpeg (`-i video -i audio -map 0:v:0 -map 1:a:0`, входные опции повторяются на каждый вход), `HlsRelay.serve` пробрасывает аудио-URL; muxed-плейлисты (RuTube/VK) остались одновходовыми;
+- воспроизведение проверено на репро-стойке (реальная страница из jar + форсированная транскод-ветка CEF) с локальным демуксированным фикстуром: 20.041с из 20.041 целиком, буфер одним диапазоном, ноль `video:error`, opus декодируется; ffmpeg на выходе даёт vp8+opus (ffprobe);
+- проверки: `scripts/verify-all-local.sh` **EXIT=0** (все JVM-верификации + backend **27/27** + network/recovery), `CoreVerification` дополнен (демуксированный master, двухвходовые аргументы ffmpeg), новый `YouTubeUrlVerification` (11 проверок канонизации) включён в `verify-all.sh`/`verify-all-local.sh`/`runVerification`;
+- онлайн-проба YouTube (`youtubeExtractionProbe` с `&list=`-URL) сейчас падает с `connection reset` на **любом** YouTube URL — сетевая блокировка на время сборки; офлайн-проверки прошли, онлайн-повтор при восстановлении сети;
+- штампы → **b22.10.6** (окно ПК, заголовок APK);
+- **дистрибутивы пересобраны 2026-11-29**: `PupuWatch-0.1.0-Setup.exe` (02:13:40) и `PupuWatch-0.1.0-Portable.zip` (02:13:08) — штамп `b22.10.6` подтверждён в обоих jar (input + portable), старого `b22.10.5` нет, portable-папка = свежая распаковка; `android-app-debug.apk` (02:16:21, production URL) — `22.10.6` в `classes12.dex`.
+
+Сделано 2026-11-28:
+
+- **fix «кино на ПК сломало просмотр»**: корень — режим «кино» переносил видеокарточку (с нативными peers JavaFX/CEF) в другую панель и подменял `contentPane`; цикл `removeNotify`/`addNotify` убивал нативные поверхности → серый экран и в «кино», и после выхода. Фикс: «кино» ничего не переносит, а только прячет окружение плеера (`nav`, `status`, заголовок комнаты, участники, чат, контролы) и разворачивает окно; видеокарточка остаётся на месте, нативные peers не трогаются. Безопасность прятания проверена лейаут-тестом на JDK 17 (`BorderLayout.getChild` и `BasicSplitPaneUI.layoutContainer` пропускают невидимые компоненты);
+- **fix YouTube «playback on other websites has been disabled»**: ошибка жила в embed-фолбэке. (а) desktop: добавлен `JcefVideoEngine.loadHls` — если извлечение не дало progressive-стрима (но дало `hlsUrl`) либо JavaFX не смог открыть MP4, видео играет через HLS-адаптер страницы (`hls.js` + локальный прокси) вместо embed; allowlist `StreamResolver` дополнен `googlevideo.com` (манифесты и сегменты CDN YouTube), `refererFor` для него возвращает `null`; (б) Android: добавлен модуль `media3-exoplayer-hls` — без него `media3-exoplayer` не умеет `.m3u8` (`HlsMediaSource` грузится через `Class.forName` и отсутствует в ярнике), поэтому YouTube без progressive и прямые HLS-ссылки падали в нативном плеере и уходили в embed; плюс `handleNativePlaybackError` ретраит извлечённый `hlsUrl` (один раз) до embed-фолбэка;
+- проверки: `:desktop/:core/:android-app` compile = 0, `scripts/verify-all-local.sh` **EXIT=0** (все JVM-верификации + backend **27/27** + network/recovery), `CoreVerification` дополнен проверками allowlist/referer для googlevideo;
+- штампы → **b22.10.5** (окно ПК, заголовок APK);
+- попутно: `desktop-build/build.gradle.kts` (проект верификационного fat-jar) получил `jitpack.io` — без него `testFatJar` не собирался из-за NewPipeExtractor;
+- **дистрибутивы пересобраны 2026-11-28**: `PupuWatch-0.1.0-Setup.exe` (5:16:43) и `PupuWatch-0.1.0-Portable.zip` (5:16:19) — штамп `b22.10.5` подтверждён в обоих jar (input + portable), portable-папка = свежая распаковка; `android-app-debug.apk` (8:18:23, production URL) — `22.10.5` в `classes12.dex`; `youtubeExtractionProbe` → `YOUTUBE_EXTRACTION_OK`; первая попытка упаковки упала на залокированном старом app-image (`jpackage … already exists`) — остатки удалены вручную, повтор успешен.
+
+Сделано 2026-11-27:
+
+- **fix 2026-11-27 «просмотр ломается при отправке сообщений»** — первопричина найдена и исправлена на обеих платформах: разность часов клиент↔сервер пересчитывалась на каждом рендере (`PlaybackPanel.render`, `MainActivity.renderPlayback`), из-за чего `elapsed` в экстраполяции сворачивался в константу `serverTimeMs - anchorAtMs` и позиция замирала на последнем `playback_state`; через 1.5 с реального воспроизведения расхождение превышало порог, и любое обновление UI (отправка/приём сообщения в чат → `publish` → `render` → `syncMedia`/`syncNative`) делало seek назад. Фикс: сдвиг часов считается один раз — в момент прихода нового состояния воспроизведения (идентичность `PlaybackState`), а не на рендере;
+- проверки: `:desktop:compileKotlin` = 0, `:android-app:compileDebugKotlin` = 0, `scripts/verify-all-local.sh` **EXIT=0** (все JVM-верификации + backend **27/27** + network/recovery);
+- штампы → **b22.10.4** (окно ПК, заголовок APK);
+- дистрибутивы пересобраны 2026-11-27: `PupuWatch-0.1.0-Setup.exe` (19:01) и `PupuWatch-0.1.0-Portable.zip` (19:00) — в jar подтверждён `b22.10.4`, portable-папка заменена свежей распаковкой; `android-app-debug.apk` (20:06, production URL) — в dex подтверждён `22.10.4`; повторный `verify-all-local.sh` — EXIT=0;
+- попутно исправлен `scripts/package-windows.ps1` (диапазон `1..0` в PowerShell передавал gradle-у его же путь как задачу — сборка падала на первом же шаге).
+
+Следующие шаги:
+
+1. ~~пересобрать дистрибутивы Windows (`Setup.exe`/`Portable.zip`) и Android APK со штампом `b22.10.4`~~ — **ВЫПОЛНЕНО 2026-11-27**;
+2. ~~починить «кино» на ПК (серый экран) и YouTube «playback on other websites has been disabled»~~ — **ВЫПОЛНЕНО 2026-11-28**; дистрибутивы пересобраны со штампом **b22.10.5** (факты в блоке «Сделано 2026-11-28»);
+3. ~~две жалобы b22.10.5: embed-ошибка на share-ссылках с `&list=` и «Не удалось буферизовать видео: appendBuffer»~~ — **ВЫПОЛНЕНО 2026-11-29**; дистрибутивы пересобраны со штампом **b22.10.6** (факты в блоке «Сделано 2026-11-29»);
+4. device-тест переподключения на **реальных** устройствах (b22.10.9): на эмуляторе уже пройдено — обрыв сети 90 с («Переподключение…» → «Готово», комната и чат живы), кнопка «Обновить подключение» → «Соединение проверено · состояние обновлено», сон экрана 45 с. Остаётся на телефоне/ПК: (а) усыпить устройство в интернет-комнате на 1–5 минут и разбудить — комната восстанавливается **сама**, без пересоздания и перезахода; (б) то же при выключенном экране/сворачивании приложения Android; (в) после пробуждения чат и видео продолжают обновляться; (е) комната с паролем/закрытая — вход восстанавливается (пароль/invite в памяти процесса). Свежесть сборки — штамп `b22.10.9` в заголовке окна ПК и `22.10.9` в APK;
+5. device-ретест **b22.10.7** (сборка теперь `b22.10.9`): (а) тёмная тема — ПК (окно, диалоги, файловый выбор) и Android (интерфейс, диалоги); (б) плеер — живая перемотка слайдером, время без «шагов»; (в) баг «звук есть, видео стоит» не воспроизводится — старт видео, перемотка, смена качества; (г) «кино» не сереет (F11/Esc), share-ссылка `&list=` играет без embed-ошибки, переключение видео — без «Не удалось буферизовать видео», чат не отматывает видео назад;
+6. ~~онлайн-проба `youtubeExtractionProbe` с `&list=`-URL~~ — **ВЫПОЛНЕНО 2026-11-30**: `YOUTUBE_EXTRACTION_OK best=320x240 progressive=1 subtitles=2`;
+7. закрыть накопленные device-контрольные пункты: матрицы чата (§117), общий просмотр (§118), §119-инкремент (субтитры/громкость/F11), этап 6.1 (нативный YouTube + фоновая работа Android);
+8. после device-подтверждений — зафиксировать итоги в этом файле и в `docs/CHECKPOINT.md`;
+9. **основная линия — master-spec §135 «Второй крупный рубеж»** (решение пользователя 2026-11-30): локальные видео (§121, поток/буфер/seek/субтитры/восстановление) → веб-источник (§122) → screen share (§123) → несколько источников и плитка (§124) → индивидуальный звук → адаптивная нагрузка. Строгое ограничение: **backend только связывает участников**, байты файлов идут напрямую между клиентами (LAN — по своему TCP, интернет — прямым P2P-каналом, сигналинг по существующему room WebSocket), см. `docs/CHANGES.md` и `docs/ARCHITECTURE.md` §11. **§121 разрез 1 ВЫПОЛНЕН 2026-11-30** (протокол 1.6 `local-file-v1`, дескриптор `localFile`, §57, LAN-путь + тест `LocalFileLanIntegration`), **разрез 2 ВЫПОЛНЕН** (кнопка «Файл…»/«Файл» на обеих платформах, `ContentUriMediaSource`, шаринг через `LocalMediaServer`, штампы b22.10.10); следующий разрез — **P2P (WebRTC DataChannel) для интернет-комнат**, затем кэш §56 и тесты §143;
+10. опционально (master-spec §83): светлый режим и настройка темы — палитры `Ui` на обеих платформах уже к этому готовы.
 
 ## Этап 0 — фундамент
 
@@ -10,7 +104,7 @@
 
 ## Этап 1 — комнаты
 
-**Статус: в работе; основная логика и Windows shell реализованы, Android shell реализован в исходниках, но ещё не подтверждён реальной Android-сборкой/устройством.**
+**Статус: в работе; основная логика, Windows shell и Android shell (APK собран) реализованы и platform-verified на исходниках. Остаются device/emulator-тесты и production Layero deploy.**
 
 ### Готово и автоматически проверено в общем коде/сетевом контуре
 
@@ -37,7 +131,9 @@
 - скрытая LAN-комната не показывается в обычном списке, но разрешается по коду/ссылке;
 - автоматический LAN host migration работает через реальный пользовательский controller;
 - отдельное UX-состояние `STARTING_BACKEND` / «Запускаем сервер комнаты…»;
-- protocol `1.2`.
+- protocol `1.3`;
+- encrypted client-carried room recovery после полного backend restart/cold start;
+- локальное хранение recovery capsule и автоматическая передача в join/resume.
 
 ### Windows shell
 
@@ -79,9 +175,126 @@ Development JAR собирается скриптом `scripts/build-desktop-dev
 - kick/ban/unban;
 - передача владения.
 
-Текущая рабочая среда не содержит Android SDK/Gradle executable, поэтому **APK здесь ещё не собран и Android shell нельзя считать platform-verified**. Это следующий обязательный контроль до завершения этапа 1.
+Debug APK собран и platform-verified: `android-app/build/outputs/apk/debug/android-app-debug.apk` (~1.2 МБ) на Android SDK platform-37.2 + build-tools 37.0.0, Gradle 9.6.1, AGP 9.4.0. Исправлен manifest-merge конфликт `usesCleartextTraffic` (`tools:replace` в debug manifest).
+
+Сборочная среда Android обновлена 2026-10-15: Android Studio (`F:\Android\Android Studio`) и Android SDK (`F:\Android\Sdk`) доступны в среде; `local.properties` указывает `sdk.dir=F:\Android\Sdk`; `gradlew :android-app:assembleDebug` проходит локально с `ANDROID_HOME=F:\Android\Sdk`.
+
+**Live device-тест 2026-10-15:** телефон (Android APK) и ПК (Windows) одновременно вошли в одну интернет-комнату через production backend — сценарий готовности этапа 1 «Windows и Android устойчиво создают комнаты и подключаются друг к другу» подтверждён на реальных устройствах (пока матрица Windows↔Windows и Android↔Android на устройствах не прогонялась).
+
+**Android UX-полировка 2026-10-15:** по жалобе с device-теста (кнопки действий занимали почти весь экран, инфо о комнате — мелкое поле) layout переработан: заметная карточка комнаты сверху, контекстные primary-кнопки (Создать/Войти/Меню или Приглашение/Ссылка/Меню), остальные действия в overflow-диалоге «Действия», действия над участником — в диалоге «⋯». Пересборка APK выполнена; повторная device-проверка ожидается от пользователя.
 
 Для target SDK 37 предусмотрено runtime-разрешение `ACCESS_LOCAL_NETWORK`; multicast lock остаётся отдельным системным требованием Android.
+
+## Этап 2 — чат
+
+**Статус: реализован в общем коде (internet + LAN), UI обеих платформ закрыт, автоматические тесты зелёные; остаются device-тесты матриц.**
+
+Реализовано и проверено:
+
+- текстовые сообщения с автором и временем (§72);
+- системные сообщения: создание комнаты, вход, выход, kick/ban;
+- изображения по http(s)-URL и `data:image/...` (ограничения master-spec §75 — только изображения);
+- server-side история: ring buffer 200 сообщений, `chat_history` автоматически после create/join/admission/resume и по запросу — переподключение сохраняет ленту (§117 «переподключение»);
+- права `CHAT` / `SEND_IMAGES` (владелец bypass), ошибки `CHAT_REQUIRED`, `SEND_IMAGES_REQUIRED`, `CHAT_IMAGE_INVALID`;
+- protocol `1.4`, feature flag `chat-v1`;
+- UI: лента чата + ввод в Windows shell (третья колонка) и Android shell (секция «Чат»);
+- отправка изображений из файлов (§73): Windows — файловый диалог с множественным выбором + вставка из буфера `Ctrl+V`; Android — системный пикер `ACTION_GET_CONTENT` с множественным выбором (галерея/файлы); слишком большие картинки масштабируются/пережимаются до лимита 180000 символов;
+- показ изображений в ленте на обеих платформах (data-URI декодируется локально с уменьшением, http(s) на Windows грузится в фоне);
+- тесты: `backend/test/chat.test.mjs` 6/6, `ChatLanIntegration`, `ChatInternetIntegration` — плюс полный прогон backend и всех verification mains (см. ниже).
+
+Остаются для завершения этапа 2:
+
+- device-тесты чата: Windows ↔ Windows, Windows ↔ Android, Android ↔ Android (§117 «Готовность»);
+- проверка отправки/показа изображений на реальных устройствах.
+
+Известные ограничения (зафиксированы в `protocol/PROTOCOL.md`): история чата хранится вне `RoomState` и теряется при cold restart backend / смене LAN transport-host; на LAN нет системного сообщения о создании комнаты.
+
+## Этап 3 — воспроизведение и синхронизация
+
+**Статус: реализован в общем коде (internet + LAN) для первого сервиса — прямые MP4/WebM-ссылки; UI обеих платформ закрыт; автоматические тесты зелёные; остаются device-тесты готовности (§118).**
+
+Реализовано и проверено (2026-10-15):
+
+- единый authoritative источник на комнату (упрощение этапа против §47 multi-view, снимается в этапе 5): `playback/Playback.kt` в Kotlin core и зеркало `playback.mjs` на backend;
+- protocol `1.5`, feature flag `playback-v1`; wire-типы `playback_start/stop/command/claim/transfer/queue_add/queue_remove/queue_move/queue_next/suggest/suggestion_action/request` и `playback_state` (подробно — `protocol/PROTOCOL.md`, раздел «Воспроизведение»);
+- права: `SERVICE_VIDEO` на старт (владелец комнаты bypass), управление — владелец источника, `ADD_TO_QUEUE`/`SUGGEST_CONTENT` на очередь/предложения; orphaned при уходе/отключении/кике владельца, claim first-wins, возврат владельца → ACTIVE;
+- синхронизация позиции: authoritative `positionMs + anchorAtMs + rate`, клиенты экстраполируют от `serverTimeMs` и корректируют дрейф >1500 мс seek-ом (фикс 2026-11-27: разность часов считается один раз — в момент прихода `playback_state`, а не на каждом рендере, иначе экстраполяция замирала и любое обновление UI, включая отправку сообщения в чат, уводило видео назад);
+- очередь (до 100) с next/remove/move и предложения (до 50) с play_now/play_next/enqueue/reject;
+- UI Windows: `PlaybackPanel` (OpenJFX `javafx-media`) — плеер, play/pause/seek/скорость, очередь, предложения, claim; UI Android: `VideoView` + свои контролы, списки очереди/предложений с выбором тапом;
+- тесты: `backend/test/playback.test.mjs` 8/8, `PlaybackLanIntegration`, `PlaybackInternetIntegration` — плюс полный прогон (см. ниже); попутно исправлены два race persist recovery-capsule (`publish` до listener, двойной save в `leave()`), из-за которых recovery-тест падал нестабильно.
+
+Остаются для завершения этапа 3 (§118 «Готовность»):
+
+- device-тесты: Windows ↔ Windows, Windows ↔ Android, Android ↔ Android — общий просмотр прямой ссылки с синхронизацией play/pause/seek;
+- восстановление источника после cold restart backend / смене LAN host (осознанно вне Stage 3: playback-state вне RoomState).
+
+Известные ограничения: только прямые http(s)-ссылки (YouTube/RuTube/локальные файлы — этап 4+); backend не тикает очередь автоматически — инициатива `queue_next` на клиенте-владельце.
+
+## Этап 4 — YouTube и веб-источники
+
+**Статус: реализован (2026-10-16) для YouTube на обеих платформах и для RuTube/VK на desktop; UI перекомпонован так, что плеер стал главным элементом экрана.**
+
+Реализовано и проверено:
+
+- клиентский детект провайдера по host URL: `PlaybackProviders.detect` в Kotlin core (DIRECT/YOUTUBE/RUTUBE/VK), проверки в `CORE_VERIFICATION_OK`; protocol/backend не менялись (этап 4 — только плеерная сторона);
+- desktop: встроенный браузерный движок JCEF (embedded Chromium, `me.friwi:jcefmaven:146.0.10`) — страница источника и видео воспроизводятся прямо внутри окна приложения (как в Rave), без привязки к установленному Edge; нативы JCEF скачиваются один раз при первом запуске в `~/.pupu-watch/jcef-bundle`, управление реальным `<video>` страницы (play/pause/seek/rate/state) через CEF message router (`window.cefQuery`) с ожиданием появления элемента (до 90 с); JavaFX WebView отклонён (нет MSE, IFrame API ошибка 153), yt-dlp отклонён (нет progressive-форматов), внешний Edge-мост через CDP заменён по запросу (2026-10-16);
+- desktop UI: `PlaybackPanel` с абстракцией движков (JavaFX Media для прямых ссылок, встроенный JCEF-браузер для веб-провайдеров — компонент страницы размещается в том же окне), CardLayout с пустым состоянием «Ссылка не задана…»; RoomPanel перекомпонован — видео сверху во всю ширину (JSplitPane), участники/заявки справа, чат снизу;
+- Android: YouTube во встроенном WebView через IFrame Player API (JavascriptInterface bridge, синхронизация play/pause/seek/rate по таймеру); RuTube/VK — ручной режим (страница во WebView без синхронизации; с 2026-10-16 заменено синхронными embed-адаптерами этапа 5 — см. ниже); прямые ссылки — прежний `VideoView`;
+- валидация на реальном видео подтвердила все команды движка (JCEF: MSE подтверждён, play/pause/seek/rate на «Me at the zoo» — `JCEF_ENGINE_PROBE_OK`); `scripts/verify-all-local.sh` зелёный (EXIT=0), fatJar и debug APK (production URL) собраны.
+
+Ограничения: первый запуск веб-видео на desktop скачивает нативы JCEF (~100 МБ, один раз); VK desktop может не отдавать `<video>` в DOM; device-тесты этапа 4 ещё не выполнялись.
+
+## Этап 5 — дополнительные сервисы (RuTube/VK адаптеры)
+
+**Статус: реализован (2026-10-16) синхронный embed-плеер RuTube и VK на обеих платформах; protocol/backend не менялись; остаются device-тесты и проверка на сетях без ограничений CDN.**
+
+Реализовано:
+
+- Kotlin core `PlaybackProviders`: `videoRef(url)` (извлечение ID ролика YouTube/RuTube/VK) и `embedUrl(url)` (каноническая embed-страница: RuTube `https://rutube.ru/play/embed/{id}`, VK `https://vk.com/video_ext.php?oid={oid}&id={id}`, знак VK-oid сохраняется); проверки в `CoreVerification` (`CORE_VERIFICATION_OK`);
+- desktop: RUTUBE/VK открываются embed-страницей во встроенном JCEF с прежним DOM-управлением `<video>` (play/pause/seek/rate/state); если embed-страница за 90 с не отдала `<video>` — один fallback на исходную страницу видео, затем «ручной режим» (`JcefVideoEngine.load(fallbackUrl=…)`); `PlaybackPanel` для embed открывает canonical embed URL;
+- Android: RUTUBE/VK — embed-страница в том же WebView, синхронизация play/pause/seek/rate через `document.querySelector('video')` (`syncEmbedPlayer`), позиция/длительность — poll `EMBED_STATE_JS` через `YoutubeBridge`, seek слайдером работает для embed; если `<video>` не появился за 12 с — `ensureEmbedVideoFound` открывает исходную страницу (ручной режим); метки провайдера `· rutube` / `· vk`;
+- прогоны: `verify-all-local.sh` EXIT=0 (все JVM-верификации + backend 26/26), fatJar и debug APK (production URL) собраны.
+
+Известные ограничения: live-проба embed RuTube с машины разработки получила стаб CDN «Видео временно недоступно… INTEXCP_PRMCDN_RB_WEB» (`<video>` не создаётся) — отсюда fallback на страницу видео; VK embed (`video_ext.php`) в live-пробе на этой машине не проверялся (нет доступного публичного ролика); device-тесты матриц RuTube/VK не выполнялись.
+
+## Этап 6 — единый плеер («по-рave-ному»), починки C, Google Drive, UX входа
+
+**Статус: реализован (2026-10-16) по фидбеку device-тестов этапа 5; protocol/backend не менялись; остаются device-тесты плеера и UX входа.**
+
+Реализовано:
+
+- **`core/playback/PupuPlayerPage.kt`** — одна HTML-страница-плеер для обеих платформ с единым JS-API `window.PupuPlayer` (`load(spec)` / `commands(playing,posSec,rate)` / `seek(sec)` / `clear()`), состояние пушится в хост каждые 500 мс (`{hasVideo,paused,pos,dur,rate,error,loading}`); адаптеры: YouTube — официальный IFrame API; RuTube — официальный постMessage-протокол [RutubePlayerJSAPI](https://github.com/rutube/RutubePlayerJSAPI) (`player:play/pause/setCurrentTime{time}` → iframe, входящие `player:ready/changeState/currentTime/durationChange/error`, старт через `?bmstart=`); VK — официальный `VK.VideoPlayer(iframeElement)` (`vk.com/js/api/videoplayer.js`), embed с `&js_api=1` обязателел (проверено по исходнику их API), события `inited/started/resumed/paused/timeupdate/seeked/ended/error`; без VK API — control-less режим с локальной экстраполяцией;
+- desktop `JcefVideoEngine` переписан: браузер создаётся **один раз** и живёт поверх всех переключений (переключение = `PupuPlayer.load`, без пересоздания страницы), state приходит push'ем через message router (`S:`/`E:`), блокирующие 90 с и fallback-на-страницу удалены — фикс «иногда не переключается / само возвращает предыдущее»; страница отдаётся loopback HTTP-сервером JDK `HttpServer` (JCEF 146 не имеет `loadHTML`);
+- Android: один WebView под страницу-плеер, переключения через `PupuPlayer.load`; **блокировка ухода в приложение VK**: `shouldOverrideUrlLoading` не пропускает главный фрейм и любые не-http/https схемы (`intent://`, `vkvideo://`, App Links) — фикс «переносит в приложение VK»; старые ветки (`loadEmbedPlayback`/`ensureEmbedVideoFound`/`EMBED_STATE_JS`/DOM-мост) удалены;
+- Google Drive: `PlaybackProviders.directUrl` — `/file/d/{id}/view`, `/open?id=` и `drive.usercontent.google.com/download` → `https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t` (fix 16.10: `confirm=t` минует HTML-интерстишл Drive для файлов >100 МБ), воспроизводится нативным плеером на обеих платформах;
+- UX входа: desktop — крупный кликабельный «Код: XXXXX-XXXXX» (клик = копирование), диалог «Код (AAAAA-BBBBB) или ссылка»; Android — кликабельная строка кода в карточке комнаты (тап = копирование с Toast), уточнённые hint'ы;
+- проверки: `CoreVerification` — directUrl/Drive и содержимое страницы плеера; `scripts/verify-all-local.sh` EXIT=0 (все JVM-верификации + backend 26/26); собраны fatJar, debug APK (production URL) и Windows-пакет `dist/windows` (16.10, 19:36);
+- **fix 17.10 — «вечно Загрузка видео…» (два корня, оба закрыты)**: (1) JCEF молча игнорировал `loadURL()`, вызванный после создания браузера на `about:blank`, пока нативное окно не отрисовано — `ensureStarted()` теперь создаёт браузер сразу на URL страницы-плеера (`createBrowser(ensurePageUrl(), false, false)`), навигация происходит при создании, когда CEF всегда её выполняет (диагностика доказала root cause: `onLoadEnd code=200`, `pageLoaded=true`, `pending=0`, затем удалена); поздние перезагрузки переиздаются с EDT после показа карточки BROWSER (`onCardShown` + retry `navRetryTimer`); (2) существующий процесс PupuWatch.exe держал общий `~/.pupu-watch/jcef-cache` («Opening in existing browser session» → новый клиент молча присоединялся к чужому процессу, message router не видел запросов) — кэш изолируется per-PID (`jcef-cache-{pid}` + `sweepStaleCaches`);
+- пересобраны после fix: fatJar (BUILD_OK), Windows-пакет (`dist/windows/…`, 17.10) и `android-app-debug.apk` (17.10); `verify-all-local.sh` EXIT=0 (все JVM-верификации + backend 26/26).
+- **fix 20.10 — пауза/отмотка и размер/положение плеера (device-фидбек, 4 жалобы)**: (1) `play`/`pause` на сервере теперь принимают присланную клиентом `positionMs` как авторитетную позицию (`Playback.kt` + `playback.mjs`, wire-поле уже существовало — протокол не менялся; новый backend-тест, всего 27/27); (2) оба клиента применяют паузу/play оптимистически сразу после отправки (со своей позицией) и держат 2-секундный sync-guard, пока команда в полёте — «не всегда ставит паузу» и двойные нажатия закрыты; (3) страница-плеера больше не отматывает после локального seek (`localSeekQuietUntil`), YouTube ставит паузу и из buffering, RuTube добивает устаревшую паузу; (4) layout: Android-плеер вынесен из скролла и закреплён над списками с высотой 16:9 (letterbox `VideoView` по `onPrepared` — фикс «видео в левом верхнем углу»), desktop — видео занимает весь остаток `PlaybackPanel` (`BorderLayout.CENTER`), контролы/очередь в ограниченном `JScrollPane` (42% высоты, сжимаются первыми), CEF получает resize-nudge при показе карточки BROWSER, окно по умолчанию 1280×820; `verify-all-local.sh` EXIT=0; дистрибутивы пересобраны (APK 20.10 21:27, Setup/Portable 20.10 21:48); device-проверка всех четырёх пунктов остаётся.
+- **fix 20.10 №2 — скорость, «съезжает» видео, «Оформление», субтитры из источника (device-фидбек, 4 жалобы)**: (1) скорость на desktop не уходила с клиента — guard `rateCombo` сравнивал комбо с самим собой (`currentRate()` читал `selectedItem` того же виджета, разница всегда 0 → команда `rate` не отправлялась никогда); новый `applyRate()` оптимистично применяет локально (JavaFX `player.rate` / `browserEngine.applyState`) и шлёт в комнату, только если `source.rate` отличается; в Android UI скорости нет; (2) HLS-видео рендерилось мелким прямоугольником в левом верхнем углу чёрного поля — CSS страницы задавал `100%` только для `#host iframe, #host > div`, но не для `#host video` (hls.js создаёт `<video>`); добавлено `#host video { position: absolute; left/top: 0; width/height: 100%; object-fit: contain; background: #000 }` — работает и в CEF, и в Android WebView; (3) «Оформление» → метка «Оформление субтитров:» с расширенным тултипом, комбо сереет при выключенных субтитрах (`refreshSubtitleStyleEnabled()` — вызов методом, т.к. перекрёстная ссылка полей в инициализаторах гоняла Kotlin type checker в рекурсию), Android — тултип к кнопке; (4) субтитры из источника: `StreamResolver` разбирает `captions[]` из RuTube `play/options` (прямые `.srt` на `pic.rtbcdn.ru`, allowlist уже покрывает `rtbcdn.ru`), новый `captionTracks()` скачивает их через `httpGet` и парсит существующим `Subtitles.parse`; desktop — `JcefVideoEngine` грузит дорожки в отдельном потоке после resolve (gen-guard на load/unload + ref-guard на EDT), `onSourceSubtitleTracks` → комбо «Дорожка» (id `source::…`), автовыбор+включение; Android — в `loadWebPlayback` c token-guard, `replaceSourceSubtitleTracks`/`clearSourceSubtitleTracks`; локальные файлы-дорожки не затираются; master-плейлист HLS без `EXT-X-MEDIA` и VK API без субтитров (проверено — брать неоткуда), YouTube остаётся на `YT-суб`; jshell-прогон: реальный RuTube-SRT → 1 дорожка, 2317 cues; `verify-all-local.sh` EXIT=0 (backend 27/27), `:core/:desktop/:android-app` compile — 0; дистрибутивы пересобраны (Setup/Portable 20.10 22:41, APK 20.10 22:41:58) с маркерами фиксов по байтам; device-проверка всех четырёх пунктов остаётся.
+
+- **fix 21.10 №3 — ресайз видео, качество HLS, оверлей контролов (device-фидбек, 3 замечания)**: (1) окно увеличивалось без видео — `JSplitPane` RoomPanel стоял `resizeWeight = 0.0`, и весь прирост высоты забирал нижний чат (`BasicSplitPaneUI.distributeSpace`), видео не росло обратно, а при ужатии сжималось после чата (асимметрия); стало `resizeWeight = 1.0` — видео получает весь прирост, чат держит `~240px`; (2) качество HLS: страница `S.q`/`S.levels` + `fetchQualityList()` (`&levels=1`) + `setQuality()`/`PupuPlayer.quality` (hls.js → `currentLevel`, транскод → рестарт с `&q=`), релей `HlsRelay` — `levels`/`q` параметры, `levelsJson()`, `variantsOf()`, `HlsPlaylist.parseVariants`/`pickVariant` (дефолт max BANDWIDTH — ffmpeg больше не выбирает 256×144 сам), desktop `JcefVideoEngine` — `WebVideoQuality`/`parseQualities()`/`setQuality()`, Android — Spinner «Качество» в `playerRow1` с парсингом `levels`/`q` в `PlayerBridge.onStateJson`; (3) плеер «как в Rave»: транспорт (play/pause, слайдер, время, качество, скорость, mute, громкость, кино) перенесён поверх видео в `videoOverlay` (POPUP_LAYER, 48px, полупрозрачный фон), автоскрытие 4 с только при играющем видео, показ по движению мыши, dbl-click → кино; нижняя панель оставлена для URL/субтитров/очереди; `verify-all-local.sh` EXIT=0 (backend 27/27), `:core/:desktop/:android-app` compile — 0, `node --check` — 0; дистрибутивы пересобраны (Setup/Portable 21.10 03:12, APK 03:26) и маркеры подтверждены по байтам (в т.ч. javap `dconst_1 setResizeWeight`).
+
+- **fix 21.10 №4 — парный тест Android+PC: seek, контролы PC, Android-экран/чат (device-фидбек, 4 жалобы)**: (1) перемотка с Android не двигала PC — серверное правило «только владелец источника» для play/pause/seek/rate (`SOURCE_OWNER_REQUIRED`), Android применял seek локально и сервер его отклонял; теперь команды принимаются от любого полного участника (watch-together), в обеих реализациях (`backend/src/playback.mjs`, core `PlaybackRoom.command`), `PROTOCOL.md` обновлён, stop/очередь/перенос/предложения остались у владельца; **production backend redeployed на Layero (deploy `07052fea`, `/health` → protocol 1.5)**; `deploy-layero.bat` чинил от указания на старый checkout; (2) PC потерял контролы — Rave-оверлей автоскрывался через 4 с, но CEF/JavaFX съедают события мыши → вернуть панель было невозможно; автоскрытие удалено, транспорт виден всегда; (3)+(4) Android: чат перенесён под плеер (список 140dp + ввод, автоскролл `fullScroll`), настройки плеера — в скролл; видимая часть = видео, транспорт, URL, чат; `chat_message` автору отправляется всегда (покрыто `chat.test.mjs`) — «не видно в чате» закрывается переносом блока; `verify-all-local.sh` EXIT=0 (LAN/INTERNET playback-интеграции с новыми guest-правами, backend 27/27), playback-тесты 9/9; дистрибутивы пересобраны (Setup/Portable 21.10 15:36, APK 15:19); выровнен `CoreVerification` под «out-of-range → лучший вариант» (иначе транскод падал на нечитаемый оригинал).
+
+- **fix 22.10 №5 — транспорт под видео (heavyweight-корень), Android-экран/чат, единый chromeless-плеер (device-фидбек №5)**: (1) из волны №4 у пользователя подтвердился только серверный фикс «гости управляют временем» — на ПК контролы по-прежнему не работали: корень в том, что `videoOverlay` был lightweight-JPanel поверх видео, а CEF (native HWND) и JavaFX (JFXPanel) — heavyweight-поверхности, поверх которых Swing-панель не видна и не кликабельна независимо от `JLayeredPane`-слоя (та же физика ломала субтитры поверх видео); **фикс**: транспорт вынесен в сплошную полосу ПОД видео — `videoColumn` = `videoStack` + схлопываемая полоса субтитров `subtitleStrip` + `transportPanel` (48px), F11/кино переносит `videoColumn` целиком (транспорт и в кино), `showVideoOverlay`/`armOverlay` удалены; (2) Android-«плеер не видно / чат не работает»: карточка комнаты и кнопки действий уехали в скролл (компактная строка `roomHeader` наверху — тап = копия кода), список чата 140→120dp, видео ≤35% экрана, `windowSoftInputMode="adjustResize"` (клавиатура не выталкивает ввод чата за непрокручиваемый root), WebView в `videoContainer` вставляется под `subtitleView` (перекрывал субтитры); (3) build-stamp «b22.10» в заголовке окна ПК и в заголовке APK — по нему видно, что установлены свежие сборки; (4) единый плеер: YouTube-embed chromeless (`controls: 0`, `modestbranding: 1`, `disablekb: 1`, `iv_load_policy: 3`) — транспорт-полоса становится единственным интерфейсом управления для всех провайдеров; RuTube/VK свои контролы прятать не умеют (в официальных API нет такой опции), страница вокруг них идентична; desktop DIRECT остаётся JavaFX (CEF без H.264); `CoreVerification` получил checks `controls: 0`/`modestbranding`; пути `run-package*.ps1`/`finalize-portable.ps1` чинились от старого checkout; `verify-all-local.sh` EXIT=0 (27/27), дистрибутивы пересобраны (Setup/Portable 22.10 01:41, APK 01:44).
+
+- **fix 22.10.2 — Android-ретест: главный баг «плеер не видно» + LAN-чат хоста + отправка с клавиатуры (device-фидбек №5, повтор)**: (1) `videoContainer` (VideoView+WebView+субтитры) создавался, но `root.addView(videoContainer)` отсутствовал — subtree оставался detached, видео НИКОГДА не рендерилось на всех предыдущих сборках («плеера нет» и «много кнопок» = заголовок «Видео» + транспорт/URL без картинки); контейнер добавлен в root; (2) `renderPlayback` ставил `videoView` VISIBLE на каждом state-push (возвращал SurfaceView у web-источников) и никогда не прятал контейнер/транспорт/URL вне комнаты (чёрная коробка в лобби) — теперь видимость привязана к `directVisible` (комната+playback+DIRECT), остальное скрывается вместе с секцией; (3) `chatInput` без `inputType` = multiline → IME игнорируют `IME_ACTION_SEND` (клавиатура не отправляла) — задан `TYPE_CLASS_TEXT`; (4) core: у `LanRoomHost.broadcastChatMessage` не было локальной доставки — создатель LAN-комнаты не видел сообщения других участников, а мигрировавший хост (`isTransportHost` при `LAN_CLIENT`) не видел даже свои (и `requestChatHistory` был no-op) — добавлен `LanRoomChatListener { onChat(envelope) }` с тем же wire-конвертом: контроллер шлёт его в `handleLanMessage` (дедуп по id), сессия при миграции — в `wireListener`; (5) утечка `addListener` при повороте — listener полем + `removeListener` в `onDestroy`; штампы → **b22.10.2** (окно ПК и заголовок APK); `:core/:client-common/:desktop/:android-app` compile 0, `testFatJar`, `verify-all-local.sh` EXIT=0 (LAN_CHAT_INTEGRATION с новым check, backend 27/27); дистрибутивы пересобраны (Setup/Portable 22.10 02:33 — в jar `b22.10.2`/`LanRoomChatListener`, APK — в dex `22.10.2`/`stateListener`/`playbackControlRow`), portable-папка заменена свежей распаковкой (jar 02:33:42); **ретест 22.10.2**: причина «ошибок не исправлено» — на телефоне стояла старая сборка APK (свежесть = штамп `b22.10.2` в заголовке; версия в «О приложении» статична `0.1.0-dev` у всех сборок); диагностика расследования (versionName `0.1.0-dev+b…`, versionCode 22102, `BuildConfig.BUILD_STAMP`, строка «Сервер: …» в лобби, `copy-apk-stamped.ps1`) откачена — versionName/versionCode снова `0.1.0-dev`/1; ставить APK после удаления приложения (откат versionCode даёт downgrade).
+
+Известные ограничения: живой прогон RuTube/VK адаптеров (официальные протоколы реализованы, но не проверены на устройствах); RuTube CDN может не отдавать ролик с отдельных сетей (ошибка выводится честно); VK-ролики с авторизацией/возрастом не играют анонимно; rate-синхронизация для RuTube не поддерживается их API; Google Drive: интерстишл >100 МБ минуется `confirm=t`, но экзотичные контейнеры (AVI/XviD) нативные плееры не декодируют — рекомендуется MP4/H.264; фикс 16.10 — YouTube: `iframe_api` прекачивается при открытии страницы-плеера, переключение между YouTube-видеями переиспользует живой `YT.Player` (`loadVideoById` вместо пересоздания iframe), первый `load()` больше не теряется на desktop (очередь eval до `onLoadEnd`); fix 17.10 — веб-плеер (RuTube/YouTube) больше не зависает в «Загрузка видео…» (два корня закрыты, см. выше), остаётся device-повторная проверка.
+
+## Этап 6.1 — собственный плеер YouTube (ExoPlayer / JavaFX Media) и фоновая работа Android (§95)
+
+**Статус: реализован (2026-10-29) по решению пользователя; protocol/backend не менялись; остаются device-тесты обоих платформ.**
+
+Что сделано:
+
+- **клиентское извлечение потоков YouTube** — `client-common/youtube/YouTubeStreamResolver.kt` на (GPLv3) NewPipe Extractor `com.github.TeamNewPipe:NewPipeExtractor:v0.26.5` (JitPack подключён в root-репозиторий): `resolve(watch/youtu.be/shorts/id)` → `ResolvedYouTubeStream` (progressive/adaptive-форматы itag/разрешение/fps/mimeType, `hlsUrl`, VTT-субтитры, честные русские сообщения об ошибках «требует входа / приватное / недоступно»), `fetchVtt(url)` — загрузка дорожки; probe `:client-common:youtubeExtractionProbe` → `YOUTUBE_EXTRACTION_OK` на реальном видео; извлечение **только клиентское** (googlevideo-URL привязаны к IP зрителя), сервер шлёт watch-URL как раньше;
+- **Android (media3 1.9.4, ExoPlayer + PlayerView)**: `MainActivity.renderPlayback` — DIRECT и YOUTUBE идут в нативный плеер (`loadDirectNative`/`loadYoutubeNative`, токен-гард на смену источника во время извлечения), остальные провайдеры — прежний WebView; `setNativeMedia` применяет position/play/rate/`MediaMetadata.title` (уведомление), позиция через `extrapolatedPlaybackPositionMs`; «YT-суб» теперь управляет субтитрами источника в нативном режиме (`Subtitles.parse` VTT → overlay, префикс `source::`); ошибка нативного YouTube → fallback в embed с честной подписью; DIRECT/HLS играет нативно, VideoView и ручной letterbox удалены; `desugar_jdk_libs_nio 2.1.4` включён (NewPipe требует `java.time`/NIO на minSdk 26);
+- **desktop (JavaFX Media)**: `PlaybackPanel` — YOUTUBE, как и DIRECT, идёт в FX-плеер (`fxOwnsVideo()`/`webOwnsVideo()` разделяют владение картинкой), извлечение — в `youtubeResolverExecutor` (фон), токен-гард + повторное чтение state комнаты после извлечения (позиция/playing/rate могли уехать); играется **только progressive MP4** — без progressive (adaptive/HLS-only) или при сбое извлечения/воспроизведения — автоматически включается прежний JCEF-embed (`startWebVideo`) с честной подписью; «Субтитры YouTube» в нативном режиме грузит VTT-дорожки в комбо «Дорожка» (тот же механизм `source::`), транспорт/скорость/перемотка/громкость/кино работают одинаково для обоих движков;
+- **фоновая работа Android (§95)**: процессный плеер `NativePlayer` (ExoPlayer с аудиофокусом `handleAudioFocus=true` и `setHandleAudioBecomingNoisy`) — переживает уничтожение Activity (поворот, сворачивание, убийство активити в фоне), к нему привязываются и PlayerView, и сервис; `PlaybackService : MediaSessionService` — foreground `mediaPlayback`, media-уведомление (play/pause/stop, тап → приложение, заголовок из `MediaMetadata`), MediaSession (медиа-кнопки/гарнитура), `PARTIAL_WAKE_LOCK` + `WifiManager.WifiLock` на время реального play (экран выкл. не роняет сеть/CPU), `onTaskRemoved` не гасит играющий видео; сервис стартует при появлении источника и останавливается при `source == null`; манифест: `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS` (runtime-запрос на Android 13+), `WAKE_LOCK`; onDestroy Activity больше **не** освобождает плеер (освобождение за сервисом/процессом — иначе MediaSession падает на выпущенном плеере);
+- штампы → **b22.10.3** (окно ПК, заголовок APK).
 
 ## Исправленные пограничные дефекты этапа 1
 
@@ -98,27 +311,67 @@ Development JAR собирается скриптом `scripts/build-desktop-dev
 ./scripts/verify-all.sh
 ```
 
-Проверяет:
+Проверяет (все пройдены на Windows 2026-10-17):
 
 - `CORE_VERIFICATION_OK`;
 - `CONFORMANCE_KOTLIN_OK`;
 - `LAN_NETWORK_INTEGRATION_OK`;
 - `LAN_ADMISSION_INTEGRATION_OK`;
+- `LAN_CHAT_INTEGRATION_OK`;
+- `LAN_PLAYBACK_INTEGRATION_OK`;
 - `CLIENT_CONTROLLER_INTEGRATION_OK`;
 - `CLIENT_PREFERENCES_OK`;
 - `CLIENT_ADMISSION_INTEGRATION_OK`;
 - `LAN_HOST_MIGRATION_OK`;
-- Node backend: 9/9 tests;
-- `NETWORK_INTEGRATION_OK`.
+- Node backend: 26/26 tests (включая `chat.test.mjs` 6/6 и `playback.test.mjs` 8/8);
+- `NETWORK_INTEGRATION_OK`;
+- `INTERNET_CHAT_INTEGRATION_OK`;
+- `INTERNET_PLAYBACK_INTEGRATION_OK`;
+- `CLIENT_INTERNET_PLATFORM_MATRIX_OK`;
+- `INTERNET_RECOVERY_PHASE_ONE_OK`;
+- `INTERNET_RECOVERY_RESTART_OK`;
+- `ANDROID_PREFLIGHT_OK`;
+- `LAYERO_BACKEND_SMOKE_OK` при постоянном recovery secret.
+
+## Layero production
+
+Production backend задеплоен на Layero (2026-09-23):
+
+- проект `pupu-watch`, canonical address `https://pupu-watch.layero.app`;
+- runtime-приложение `node_web`, Node 22, `npm start`;
+- `PUPU_ROOM_RECOVERY_SECRET` задан как environment variable проекта и применён при deploy;
+- `/health` отвечает `{"ok":true,"service":"pupu-watch-backend","protocol":{"major":1,"minor":5},"roomRecoveryPersistent":true}` (после redeploy 2026-10-15 с протоколом 1.5/playback);
+- production WebSocket endpoint: `wss://pupu-watch.layero.app/ws`;
+- Windows installer + portable и Android debug APK пересобраны с этим production URL.
+
+## Layero Free recovery
+
+Реализован fallback для stateless/cold restart без платной базы: возвращающийся клиент хранит opaque серверно-подписанную/зашифрованную recovery capsule и может восстановить подтверждённое состояние комнаты после запуска нового backend-процесса. Полный restart проверяется автоматически отдельным Kotlin↔Node тестом.
+
+Для production Layero обязательно задать `PUPU_ROOM_RECOVERY_SECRET`. Без него backend продолжит работать, но `/health` покажет `roomRecoveryPersistent: false`, и старые capsule не переживут перезапуск процесса.
+
+Ограничение Free-инфраструктуры: если backend уже потерял in-memory состояние пустой комнаты и приходит совершенно новое устройство без ранее выданной capsule, один room code не содержит достаточно данных для восстановления. Это зафиксированное инфраструктурное ограничение, а не скрытая гарантия.
 
 ## Что ещё нужно для завершения этапа 1
 
-- реально собрать Android app с Android SDK 37 и устранить возможные platform/build issues;
-- прогнать Windows ↔ Android, Android ↔ Windows и Android ↔ Android на устройствах/эмуляторах;
+- ~~прогнать Windows ↔ Android на устройствах~~ — **ВЫПОЛНЕНО частично 2026-10-15**: живой device-тест Windows ↔ Android (интернет-комната через production backend) прошёл успешно; остаются Android ↔ Windows (та же матрица с другой стороны — формально тот же сценарий) и Android ↔ Android на двух устройствах/эмуляторах;
+- повторно проверить обновлённый Android UX (карточка комнаты + overflow-меню) на реальном устройстве после установки свежего debug APK;
 - проверить Android LAN discovery/permission/multicast на реальных версиях ОС;
-- подключить фактический Layero endpoint вместо локального development backend и проверить cold start;
-- упаковать Windows в настоящий installer и self-contained portable distribution;
-- зарегистрировать/проверить открытие room links на платформах;
-- финальная UX-полировка Stage-1 экранов после функциональной проверки.
+- ~~выполнить фактический deploy на пользовательский Layero-проект, задать `PUPU_ROOM_RECOVERY_SECRET`, получить production `wss://.../ws` endpoint и проверить реальный cold start~~ — **ВЫПОЛНЕНО 2026-09-23**: проект `pupu-watch` на Layero, backend задеплоен (`https://pupu-watch.layero.app`, `/health` → `roomRecoveryPersistent: true`), secret задан, Windows+Android пересобраны с `wss://pupu-watch.layero.app/ws`;
+- Windows installer + portable собраны (`dist/windows/PupuWatch-0.1.0-Setup.exe` через Inno Setup 6, `dist/windows/PupuWatch-0.1.0-Portable.zip` через jpackage); installer регистрирует `pupuwatch://` в HKCU;
+- проверить зарегистрированные `pupuwatch://room/...` links на реальных установленных сборках — **ВЫПОЛНЕНО 2026-09-23**: installer установлен в `{localappdata}\Programs\PupuWatch`, протокол `pupuwatch://` зарегистрирован в HKCU (`...\pupuwatch\shell\open\command` → `PupuWatch.exe "%1"`); запуск `pupuwatch://room/TESTCODE` открыл Pupu Watch;
+- финальная UX-полировка Stage-1 экранов после функциональной проверки — **продолжается 2026-10-15**: Windows shell (Л&Ф, цветной индикатор, empty-states) готов; Android shell переработан после device-теста (карточка комнаты + overflow-меню), ожидается повторная device-проверка;
 
-Этап 2 (чат) не следует считать начатым до завершения этих контрольных пунктов этапа 1.
+Подготовка к этапам 3+ (не блокирует завершение этапа 1): сохранено техническое исследование адаптеров видеосервисов и файловых хостингов в `docs/SOURCE-ADAPTERS.md` (YouTube/RuTube/VK/Drive/Яндекс/ Dropbox/прямые ссылки/локальные файлы; CORS-матрица, нативный плеер vs WebView, fallback-цепочки).
+
+Этап 2 (чат) начат 2026-10-15 параллельно с оставшимися device-проверками этапа 1: общая логика, UI и тесты готовы, закрытие этапа 2 (device-тесты матриц чата) остаётся отдельным контрольным пунктом.
+
+Этап 3 (воспроизведение, прямая ссылка) реализован 2026-10-15: общая логика, UI и автоматические тесты готовы; готовность этапа по master-spec §118 требует device-тестов обобщённого просмотра на трёх матрицах устройств.
+
+Этап 4 (YouTube и веб-источники) реализован 2026-10-16: desktop — встроенный JCEF-браузер (embedded Chromium внутри окна приложения, управление `<video>` через CEF message router; внешний Edge-мост отклонён), Android — YouTube IFrame API во WebView; плеер в desktop UI вынесен на первый план; device-тесты этапа 4 (общий просмотр YouTube-ссылки) остаются отдельным контрольным пунктом.
+
+Этап 5 master-spec §120 (дополнительные сервисы: RuTube/VK адаптеры) реализован 2026-10-16: embed-страницы RuTube/VK синхронно управляются на обеих платформах (desktop JCEF + Android WebView, DOM-мост `<video>`), с fallback на исходную страницу и ручной режим; device-тесты и проверка embed на сетях без ограничений CDN RuTube остаются отдельным контрольным пунктом. ~~Дом-мост и fallback~~ — заменены этапом 6 (единая страница-плеер, официальные протоколы).
+
+Этап 6 (единый плеер «по-рave-ному», починки C, Google Drive, UX входа) реализован 2026-10-16 по фидбеку device-тестов этапа 5: единая страница-плеер `PupuPlayerPage` с одним API на все веб-провайдеры (YouTube IFrame API / RuTube RutubePlayerJSAPI / VK VideoPlayer+`js_api=1`), переключение без пересоздания движка (фикс «возврата предыдущего видео»), блокировка `intent://` в Android WebView (фикс ухода в приложение VK), Google Drive → нативный плеер, кликабельный код комнаты на обеих платформах; device-тесты плеера и входа остаются отдельным контрольным пунктом. Fix 17.10 — «вечно Загрузка видео…» на desktop-веб-видео (два корня: CEF игнорировал `loadURL` после `about:blank` → браузер создаётся сразу на URL страницы-плеера; общий `~/.pupu-watch/jcef-cache` между процессами → per-PID изоляция кэша) — плеер RuTube/YouTube больше не зависает; остаётся device-повторная проверка.
+
+master-spec §119 (проигрыватель) — инкремент 2026-10-17: скорость была закрыта ранее; теперь закрыты субтитры (внешние `.srt`/`.vtt`, несколько дорожек, сдвиг ±30 с, локальное оформление §70, сервисные субтитры YouTube через `cc_load_policy` с мягкой перезагрузкой видео) и часть настроек (viewer-local громкость/mute, хоткеи Space/M/↑/↓/←/→/N/F11/Esc, кино-режим на desktop — максимизация со снятием хрома, immersive fullscreen на Android); всё — viewer-local, в wire не попадает. **Зафиксированные ограничения §119:** аудиодорожки и главы не реализованы (провайдерские API и нативные движки их не имеют), качество — провайдерский UI; загруженные файлы субтитров не переживают перезапуск приложения. Device-проверка инкремента (субтитры поверх видео, громкость, F11/Esc, immersive) остаётся отдельным контрольным пунктом.

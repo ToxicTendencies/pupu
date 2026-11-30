@@ -2,36 +2,72 @@ package app.pupu.watch.desktop
 
 import app.pupu.watch.client.*
 import app.pupu.watch.core.ParticipantId
+import app.pupu.watch.core.chat.ChatLimits
+import app.pupu.watch.core.chat.ChatMessage
+import app.pupu.watch.core.chat.ChatMessageKind
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.invite.RoomLocator
 import app.pupu.watch.core.network.BackendEndpoints
+import app.pupu.watch.core.network.ConnectionState
 import app.pupu.watch.core.network.lan.DiscoveredLanRoom
 import app.pupu.watch.core.room.*
+import com.formdev.flatlaf.FlatDarkLaf
 import java.awt.*
+import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
+import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Base64
+import javax.imageio.IIOImage
+import javax.imageio.ImageIO
+import javax.imageio.ImageWriteParam
 import javax.swing.*
+import javax.swing.border.Border
 import javax.swing.border.EmptyBorder
+import javax.swing.filechooser.FileNameExtensionFilter
+import java.awt.Color
+import kotlin.math.max
 
 fun main(args: Array<String>) {
+    applySystemLookAndFeel()
+    if (args.any { it == "--print-data-dir" }) {
+        println(DesktopPaths.resolve(args).dataDirectory.absolutePath)
+        return
+    }
     SwingUtilities.invokeLater {
         val paths = DesktopPaths.resolve(args)
-        val backend = System.getenv("PUPU_BACKEND_URL")?.takeIf { it.isNotBlank() } ?: "ws://127.0.0.1:8080/ws"
-        val fallbacks = System.getenv("PUPU_BACKEND_FALLBACKS")
+        val backend = System.getenv("PUPU_BACKEND_URL")?.takeIf { it.isNotBlank() }
+            ?: System.getProperty("pupu.backend.url")?.takeIf { it.isNotBlank() }
+            ?: "ws://127.0.0.1:8080/ws"
+        val fallbacks = (System.getenv("PUPU_BACKEND_FALLBACKS")?.takeIf { it.isNotBlank() }
+            ?: System.getProperty("pupu.backend.fallbacks")?.takeIf { it.isNotBlank() })
             ?.split(',')?.map(String::trim)?.filter(String::isNotBlank).orEmpty()
         val controller = RoomClientController(paths.dataDirectory, BackendEndpoints(backend, fallbacks))
-        PupuWindow(controller, paths).isVisible = true
+        val window = PupuWindow(controller, paths)
+        window.isVisible = true
+        args.firstOrNull { it.startsWith("pupuwatch://", ignoreCase = true) }?.let { locator ->
+            SwingUtilities.invokeLater { window.openLocator(locator) }
+        }
     }
 }
 
 private data class DesktopPaths(val dataDirectory: File, val portable: Boolean) {
     companion object {
         fun resolve(args: Array<String>): DesktopPaths {
-            val portable = args.any { it == "--portable" } || System.getenv("PUPU_PORTABLE") == "1"
+            val applicationDirectory = detectApplicationDirectory()
+            val portable = args.any { it == "--portable" }
+                || System.getenv("PUPU_PORTABLE") == "1"
+                || File(applicationDirectory, "pupu-portable.marker").isFile
             val dir = if (portable) {
-                File(System.getProperty("user.dir"), "data")
+                val explicitHome = System.getenv("PUPU_PORTABLE_HOME")?.takeIf { it.isNotBlank() }
+                    ?: System.getProperty("pupu.portable.home")?.takeIf { it.isNotBlank() }
+                File(explicitHome?.let(::File) ?: applicationDirectory, "data")
             } else {
                 val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
                 File(appData ?: File(System.getProperty("user.home"), ".pupu-watch").absolutePath, "PupuWatch")
@@ -39,30 +75,91 @@ private data class DesktopPaths(val dataDirectory: File, val portable: Boolean) 
             dir.mkdirs()
             return DesktopPaths(dir, portable)
         }
+
+        private fun detectApplicationDirectory(): File {
+            val command = runCatching { ProcessHandle.current().info().command().orElse(null) }.getOrNull()
+            if (!command.isNullOrBlank()) {
+                val executable = File(command)
+                val lower = executable.name.lowercase()
+                if (lower !in setOf("java", "java.exe", "javaw", "javaw.exe")) {
+                    executable.parentFile?.let { return it }
+                }
+            }
+
+            val codeLocation = runCatching {
+                File(PupuWindow::class.java.protectionDomain.codeSource.location.toURI())
+            }.getOrNull()
+            if (codeLocation != null) {
+                val base = if (codeLocation.isFile) codeLocation.parentFile else codeLocation
+                if (base != null) {
+                    // jpackage stores application jars under <image>/app/.
+                    if (base.name.equals("app", ignoreCase = true)) base.parentFile?.let { return it }
+                    return base
+                }
+            }
+            return File(System.getProperty("user.dir"))
+        }
     }
 }
 
 private class PupuWindow(
     private val controller: RoomClientController,
     private val paths: DesktopPaths,
-) : JFrame("Pupu Watch — Stage 1") {
+) : JFrame("Pupu Watch — Stage 1 · b22.10.10"), CinemaHost {
     private val content = JPanel(CardLayout())
-    private val status = JLabel("Готово")
+    private var normalExtendedState = 0
+    private var cinemaActive = false
+    /** Card shown before cinema started; restored on exit (cinema always shows the player). */
+    private var cardBeforeCinema: String? = null
+    private var currentCard = "home"
+    private val statusDot = JLabel("\u25CF")
+    private val statusText = JLabel("Готово")
+    /**
+     * Safety net next to the connection indicator: reconnect itself is fully automatic, but a user
+     * who sees «чат/видео не обновляются» can force a health check and a resync of the room state
+     * without leaving the room.
+     */
+    private val refreshConnectionButton = JButton("Обновить подключение").apply {
+        toolTipText = "Проверить связь с сервером и обновить состояние комнаты, не выходя из неё"
+        addActionListener { controller.refreshConnection() }
+    }
+    private val status = JPanel(FlowLayout(FlowLayout.LEFT, 6, 4)).apply {
+        add(statusDot); add(statusText); add(Box.createHorizontalStrut(12)); add(refreshConnectionButton)
+    }
     private val roomPanel = RoomPanel(controller)
     private val localPanel = LocalRoomsPanel(controller)
     private val homePanel = HomePanel(controller)
     private val profilePanel = ProfilePanel(controller)
     private val newRoomSettingsPanel = NewRoomSettingsPanel(controller)
     private val profileLabel = JLabel()
+    /**
+     * Publishes arrive from many sources (chat, playback, LAN discovery every second) and each
+     * one re-rendered the whole window on the EDT. Bursts coalesce into one render pass per
+     * 60 ms; a lone publish still paints immediately, so control feedback never waits.
+     */
+    private var pendingRender: ClientUiState? = null
+    private var lastRenderAt = 0L
+    private val renderCoalescer = Timer(60) {
+        val state = pendingRender
+        pendingRender = null
+        // The event source is the Swing timer itself (ActionEvent is fired by it).
+        (it.source as? Timer)?.stop()
+        if (state != null) {
+            lastRenderAt = System.currentTimeMillis()
+            renderState(state)
+        }
+    }
+    /** Left navigation column; hidden in cinema mode so the video card fills the window. */
+    private lateinit var nav: JPanel
 
     init {
         defaultCloseOperation = DO_NOTHING_ON_CLOSE
         minimumSize = Dimension(900, 620)
-        size = Dimension(1180, 760)
+        size = Dimension(1280, 820)
         setLocationRelativeTo(null)
         layout = BorderLayout()
 
-        val nav = JPanel().apply {
+        nav = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             border = EmptyBorder(16, 12, 16, 12)
             preferredSize = Dimension(190, 0)
@@ -74,6 +171,8 @@ private class PupuWindow(
         nav.add(navButton("Главная") { show("home") })
         nav.add(navButton("Локальная сеть") { show("local") })
         nav.add(navButton("Комната") { show("room") })
+        nav.add(navButtonDisabled("Публичные", "Публичный каталог появится позже"))
+        nav.add(navButtonDisabled("Недавние", "История просмотра появится позже"))
         nav.add(navButton("Профиль") { show("profile") })
         nav.add(navButton("Настройки") { show("settings") })
         nav.add(Box.createVerticalGlue())
@@ -86,28 +185,107 @@ private class PupuWindow(
         content.add(newRoomSettingsPanel, "settings")
         add(nav, BorderLayout.WEST)
         add(content, BorderLayout.CENTER)
-        add(status.apply { border = EmptyBorder(7, 12, 7, 12) }, BorderLayout.SOUTH)
+        add(status, BorderLayout.SOUTH)
+        status.border = EmptyBorder(4, 12, 4, 12)
 
         controller.addListener { state ->
             SwingUtilities.invokeLater {
-                status.text = state.statusText
-                profileLabel.text = state.profile.nickname
-                localPanel.render(state)
-                roomPanel.render(state)
-                profilePanel.render(state)
-                newRoomSettingsPanel.render(state)
-                if (state.room != null || state.awaitingApproval) show("room")
-                if (state.error != null) status.toolTipText = state.error
+                val now = System.currentTimeMillis()
+                if (now - lastRenderAt < 60) {
+                    pendingRender = state
+                    if (!renderCoalescer.isRunning) renderCoalescer.start()
+                    return@invokeLater
+                }
+                pendingRender = null
+                renderCoalescer.stop()
+                lastRenderAt = now
+                renderState(state)
             }
         }
         controller.startLanDiscovery()
         addWindowListener(object : WindowAdapter() {
             override fun windowClosing(e: WindowEvent?) {
-                controller.close()
+                // Swing Timer (таймер позиции плеера) держит EDT активным, из-за чего AWT
+                // не завершает JVM автоматически — процесс переживает закрытие окна и
+                // блокирует portable-папку. Останавливаем локальные ресурсы и выходим сами.
+                runCatching { roomPanel.shutdown() }
+                runCatching { renderCoalescer.stop() }
+                runCatching { controller.close() }
                 dispose()
+                System.exit(0)
             }
         })
         show("home")
+        roomPanel.attachCinemaHost(this)
+        installCinemaHotkeys()
+    }
+
+    /** One full UI pass for a (possibly coalesced) client state — always on the EDT. */
+    private fun renderState(state: ClientUiState) {
+        statusText.text = state.statusText
+        refreshConnectionButton.isEnabled = state.room != null ||
+            state.awaitingApproval ||
+            state.activeTransport != ActiveTransport.NONE
+        val color = connectionColor(state)
+        statusText.foreground = color
+        statusDot.foreground = color
+        profileLabel.text = state.profile.nickname
+        localPanel.render(state)
+        roomPanel.render(state)
+        profilePanel.render(state)
+        newRoomSettingsPanel.render(state)
+        if (state.room != null || state.awaitingApproval) show("room")
+        if (state.error != null) statusText.toolTipText = state.error
+    }
+
+    /**
+     * F11/Esc are bound on the window root pane, not on PlaybackPanel: in cinema mode the panel is
+     * removed from the window's component tree, so its own WHEN_IN_FOCUSED_WINDOW bindings are
+     * not consulted and neither key could leave «кино».
+     */
+    private fun installCinemaHotkeys() {
+        val map = rootPane.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+        val actions = rootPane.actionMap
+        fun bind(key: String, id: String, handler: () -> Unit) {
+            map.put(KeyStroke.getKeyStroke(key), id)
+            actions.put(id, object : AbstractAction() {
+                override fun actionPerformed(e: java.awt.event.ActionEvent?) = handler()
+            })
+        }
+        bind("F11", "pupuCinemaToggle") { roomPanel.toggleCinema() }
+        bind("ESCAPE", "pupuCinemaExit") { if (cinemaActive) roomPanel.toggleCinema() }
+    }
+
+    /**
+     * Cinema («кино») mode hides everything around the video — nav, status bar, room header,
+     * participant column, chat and the player's own control area — and maximizes the window.
+     *
+     * The video card itself never moves: it owns native peers (JavaFX JFXPanel, CEF browser
+     * window) and reparenting those destroys the surfaces — the screen stayed gray even after
+     * leaving cinema. Hiding is layout-safe: BorderLayout and JSplitPane both skip invisible
+     * children, so the card simply grows into the freed space.
+     */
+    override fun setCinemaMode(on: Boolean) {
+        if (cinemaActive == on) return
+        cinemaActive = on
+        if (on) {
+            normalExtendedState = extendedState
+            cardBeforeCinema = currentCard
+            show("room")
+            nav.isVisible = false
+            status.isVisible = false
+            roomPanel.setCinemaMode(true)
+            extendedState = extendedState or java.awt.Frame.MAXIMIZED_BOTH
+        } else {
+            roomPanel.setCinemaMode(false)
+            nav.isVisible = true
+            status.isVisible = true
+            extendedState = normalExtendedState
+            cardBeforeCinema?.let { show(it) }
+            cardBeforeCinema = null
+        }
+        revalidate()
+        repaint()
     }
 
     private fun navButton(label: String, action: () -> Unit) = JButton(label).apply {
@@ -116,7 +294,21 @@ private class PupuWindow(
         addActionListener { action() }
     }
 
-    private fun show(card: String) = (content.layout as CardLayout).show(content, card)
+    private fun navButtonDisabled(label: String, reason: String) = JButton(label).apply {
+        maximumSize = Dimension(Int.MAX_VALUE, 40)
+        horizontalAlignment = SwingConstants.LEFT
+        isEnabled = false
+        toolTipText = reason
+    }
+
+    fun openLocator(locator: String) {
+        JoinInternetDialog.show(this, locator)?.let { controller.joinRoom(it.locator, it.password, it.inviteToken) }
+    }
+
+    private fun show(card: String) {
+        currentCard = card
+        (content.layout as CardLayout).show(content, card)
+    }
 }
 
 private class HomePanel(private val controller: RoomClientController) : JPanel(GridBagLayout()) {
@@ -132,7 +324,7 @@ private class HomePanel(private val controller: RoomClientController) : JPanel(G
         box.add(Box.createVerticalStrut(28))
         box.add(bigButton("Создать интернет-комнату") { CreateRoomDialog.show(this, false, controller.state().newRoomTemplate)?.let { controller.createInternetRoom(it.settings, it.password) } })
         box.add(Box.createVerticalStrut(10))
-        box.add(bigButton("Войти по коду или ссылке") { JoinInternetDialog.show(this)?.let { controller.joinRoom(it.locator, it.password, it.inviteToken) } })
+        box.add(bigButton("Войти по коду или ссылке") { JoinInternetDialog.show(this, null)?.let { controller.joinRoom(it.locator, it.password, it.inviteToken) } })
         box.add(Box.createVerticalStrut(10))
         box.add(bigButton("Создать локальную комнату") { CreateRoomDialog.show(this, true, controller.state().newRoomTemplate)?.let { controller.createLanRoom(it.settings, it.password) } })
         add(box)
@@ -167,12 +359,22 @@ private class LocalRoomsPanel(private val controller: RoomClientController) : JP
         }
     }
 
+    private val emptyHint = JLabel("Нет видимых комнат в локальной сети. Создайте комнату или попросите кого-то в той же сети создать её.").apply {
+        border = EmptyBorder(24, 24, 24, 24)
+        foreground = Ui.hint
+        isVisible = true
+    }
+
     init {
         border = EmptyBorder(20, 24, 20, 24)
         add(JLabel("Комнаты в локальной сети").apply { font = font.deriveFont(Font.BOLD, 24f) }, BorderLayout.NORTH)
-        add(JScrollPane(list), BorderLayout.CENTER)
+        val center = JPanel(BorderLayout())
+        center.add(JScrollPane(list), BorderLayout.CENTER)
+        center.add(emptyHint, BorderLayout.NORTH)
+        add(center, BorderLayout.CENTER)
         val buttons = JPanel(FlowLayout(FlowLayout.LEFT))
         buttons.add(JButton("Войти").apply { addActionListener { joinSelected() } })
+        buttons.add(JButton("Обновить").apply { addActionListener { controller.startLanDiscovery() } })
         add(buttons, BorderLayout.SOUTH)
         list.addMouseListener(object : java.awt.event.MouseAdapter() {
             override fun mouseClicked(e: java.awt.event.MouseEvent) { if (e.clickCount == 2) joinSelected() }
@@ -182,6 +384,7 @@ private class LocalRoomsPanel(private val controller: RoomClientController) : JP
     fun render(state: ClientUiState) {
         model.clear()
         state.localRooms.forEach(model::addElement)
+        emptyHint.isVisible = state.localRooms.isEmpty()
     }
 
     private fun joinSelected() {
@@ -274,6 +477,14 @@ private class NewRoomSettingsPanel(private val controller: RoomClientController)
 private class RoomPanel(private val controller: RoomClientController) : JPanel(BorderLayout()) {
     private val title = JLabel("Нет активной комнаты").apply { font = font.deriveFont(Font.BOLD, 25f) }
     private val meta = JLabel(" ")
+    private val codeLabel = JLabel(" ").apply {
+        font = font.deriveFont(Font.BOLD, 17f)
+        foreground = Ui.accent
+        toolTipText = "Код для входа в комнату — нажмите, чтобы скопировать"
+        addMouseListener(object : java.awt.event.MouseAdapter() {
+            override fun mouseClicked(e: java.awt.event.MouseEvent?) = copyRoomCode()
+        })
+    }
     private val participantsModel = DefaultListModel<Participant>()
     private val participants = JList(participantsModel).apply {
         cellRenderer = object : DefaultListCellRenderer() {
@@ -295,11 +506,73 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
         }
     }
     private val requestsPanel = JPanel().apply { layout = BoxLayout(this, BoxLayout.Y_AXIS) }
+    private val noParticipantsHint = JLabel("В комнате пока нет других участников.").apply {
+        border = EmptyBorder(12, 12, 12, 12)
+        foreground = Ui.hint
+        isVisible = false
+    }
+    private val noRequestsHint = JLabel("Нет ожидающих заявок на вход.").apply {
+        border = EmptyBorder(12, 12, 12, 12)
+        foreground = Ui.hint
+        isVisible = false
+    }
+    private val chatModel = DefaultListModel<ChatMessage>()
+    private val chatImageIcons = mutableMapOf<String, Icon?>()
+    private val chatList = JList(chatModel).apply {
+        visibleRowCount = 8
+        cellRenderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(list: JList<*>?, value: Any?, index: Int, isSelected: Boolean, cellHasFocus: Boolean): Component {
+                val c = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus) as JLabel
+                val message = value as? ChatMessage ?: return c
+                c.border = EmptyBorder(4, 6, 4, 6)
+                c.horizontalAlignment = JLabel.LEFT
+                c.verticalAlignment = JLabel.TOP
+                c.verticalTextPosition = JLabel.TOP
+                c.horizontalTextPosition = JLabel.RIGHT
+                when (message.kind) {
+                    ChatMessageKind.SYSTEM -> {
+                        c.icon = null
+                        c.text = "— ${message.text.orEmpty()}"
+                    }
+                    ChatMessageKind.TEXT -> {
+                        c.icon = null
+                        c.text = "${message.authorNickname ?: "Участник"}: ${message.text.orEmpty()}"
+                    }
+                    ChatMessageKind.IMAGE -> {
+                        val icon = chatImageIcon(message)
+                        c.icon = icon
+                        val reference = message.imageUrl.orEmpty()
+                        val shown = when {
+                            icon != null -> ""
+                            reference.startsWith("data:image/") -> "изображение"
+                            reference.isBlank() -> "изображение"
+                            else -> reference.take(120)
+                        }
+                        c.text = "${message.authorNickname ?: "Участник"}: $shown".trimEnd()
+                    }
+                }
+                return c
+            }
+        }
+    }
+    private val chatInput = JTextField()
+    private var renderedChatIds: List<String> = emptyList()
+    private val playbackPanel = PlaybackPanel(controller)
+
+    // Cinema mode hides the room chrome around the player instead of moving the player:
+    // reparenting the video subtree would destroy the native JavaFX/CEF peers (gray screen).
+    private lateinit var top: JPanel
+    private lateinit var right: JPanel
+    private lateinit var chatBox: JPanel
+    private lateinit var split: JSplitPane
+    private var cinemaMode = false
+    private var savedDividerSize = 10
+    private var savedBorder: Border? = null
 
     init {
         border = EmptyBorder(18, 22, 18, 22)
-        val top = JPanel(BorderLayout())
-        val heading = JPanel().apply { layout = BoxLayout(this, BoxLayout.Y_AXIS); add(title); add(meta) }
+        top = JPanel(BorderLayout())
+        val heading = JPanel().apply { layout = BoxLayout(this, BoxLayout.Y_AXIS); add(title); add(codeLabel); add(meta) }
         top.add(heading, BorderLayout.CENTER)
         val actions = JPanel(FlowLayout(FlowLayout.RIGHT))
         actions.add(JButton("Копировать ссылку").apply { addActionListener { copyLink() } })
@@ -309,10 +582,10 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
         top.add(actions, BorderLayout.EAST)
         add(top, BorderLayout.NORTH)
 
-        val center = JPanel(GridLayout(1, 2, 16, 0))
         val participantsBox = JPanel(BorderLayout()).apply {
             add(JLabel("Участники"), BorderLayout.NORTH)
             add(JScrollPane(participants), BorderLayout.CENTER)
+            add(noParticipantsHint, BorderLayout.SOUTH)
             val admin = JPanel(FlowLayout(FlowLayout.LEFT))
             admin.add(JButton("Кик").apply { addActionListener { participants.selectedValue?.let { controller.kick(it.id) } } })
             admin.add(JButton("Бан").apply { addActionListener { participants.selectedValue?.let { controller.ban(it.id) } } })
@@ -325,23 +598,81 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
         val requestsBox = JPanel(BorderLayout()).apply {
             add(JLabel("Запросы на вход"), BorderLayout.NORTH)
             add(JScrollPane(requestsPanel), BorderLayout.CENTER)
+            add(noRequestsHint, BorderLayout.SOUTH)
         }
-        center.add(participantsBox)
-        center.add(requestsBox)
-        add(center, BorderLayout.CENTER)
+        chatBox = JPanel(BorderLayout()).apply {
+            add(JLabel("Чат"), BorderLayout.NORTH)
+            add(JScrollPane(chatList), BorderLayout.CENTER)
+            val inputRow = JPanel(BorderLayout(6, 0))
+            inputRow.add(chatInput, BorderLayout.CENTER)
+            val chatButtons = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0))
+            chatButtons.add(JButton("Картинка…").apply { addActionListener { pickChatImages() } })
+            chatButtons.add(JButton("Ссылка…").apply { addActionListener { sendChatImageByUrl() } })
+            chatButtons.add(JButton("Отправить").apply { addActionListener { sendChatText() } })
+            inputRow.add(chatButtons, BorderLayout.EAST)
+            add(inputRow, BorderLayout.SOUTH)
+        }
+        participantsBox.preferredSize = Dimension(320, 280)
+        participantsBox.maximumSize = Dimension(360, Int.MAX_VALUE)
+        requestsBox.preferredSize = Dimension(320, 200)
+        requestsBox.maximumSize = Dimension(360, Int.MAX_VALUE)
+        right = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            alignmentX = Component.LEFT_ALIGNMENT
+            add(participantsBox.apply { alignmentX = Component.LEFT_ALIGNMENT })
+            add(Box.createVerticalStrut(10))
+            add(requestsBox.apply { alignmentX = Component.LEFT_ALIGNMENT })
+        }
+        chatBox.preferredSize = Dimension(0, 240)
+        // Without a minimum the divider can be dragged to zero and the input row disappears
+        // with no visible way back; 160px keeps «Чат», the list and the field on screen.
+        chatBox.minimumSize = Dimension(0, 160)
+        split = JSplitPane(JSplitPane.VERTICAL_SPLIT, playbackPanel, chatBox).apply {
+            // Extra window height must go to the video: BasicSplitPaneUI.distributeSpace gives the
+            // whole delta to one side by weight (0.0 → the chat, 1.0 → the player). With 0.0 the
+            // player never grew back after a shrink — enlarging the window only stretched the chat.
+            // 1.0 keeps the chat at its ~240px and lets the video take every extra pixel (the chat
+            // only shrinks when the video hits its minimum).
+            resizeWeight = 1.0
+            border = null
+        }
+        add(split, BorderLayout.CENTER)
+        add(right, BorderLayout.EAST)
+        // The room card starts hidden in the window's CardLayout, so a one-shot resize call would
+        // run against a zero-height pane and be ignored. Apply the chat height on first layout.
+        split.addComponentListener(object : java.awt.event.ComponentAdapter() {
+            private var applied = false
+            override fun componentResized(e: java.awt.event.ComponentEvent?) {
+                if (applied || split.height <= 0) return
+                applied = true
+                split.setDividerLocation((split.height - 240).coerceAtLeast(0))
+            }
+        })
+
+        chatInput.addActionListener { sendChatText() }
+        chatInput.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_V, InputEvent.CTRL_DOWN_MASK), "pupuPasteChat")
+        chatInput.actionMap.put("pupuPasteChat", object : AbstractAction() {
+            override fun actionPerformed(e: java.awt.event.ActionEvent?) = pasteChatClipboard()
+        })
     }
 
     fun render(state: ClientUiState) {
         val room = state.room
         if (room == null) {
             title.text = if (state.awaitingApproval) "Ожидаем подтверждение" else "Нет активной комнаты"
+            codeLabel.text = " "
             meta.text = state.statusText
             participantsModel.clear()
+            noParticipantsHint.isVisible = false
+            noParticipantsHint.text = if (state.awaitingApproval) "Вы ожидаете подтверждения владельцем." else "Создайте или войдите в комнату, чтобы увидеть участников."
         } else {
             title.text = room.settings.name
-            meta.text = "Код: ${RoomLocator.displayCode(room.id)} · ${room.settings.visibility.name.lowercase()} · ${room.settings.accessMode.name.lowercase()} · ревизия ${room.revision}"
+            codeLabel.text = "Код: ${RoomLocator.displayCode(room.id)}"
+            meta.text = "${room.settings.visibility.name.lowercase()} · ${room.settings.accessMode.name.lowercase()} · ревизия ${room.revision}"
             participantsModel.clear()
             room.participants.values.sortedBy { it.joinedAtMs }.forEach(participantsModel::addElement)
+            noParticipantsHint.isVisible = room.participants.size <= 1
+            noParticipantsHint.text = "В комнате пока нет других участников. Поделитесь кодом или ссылкой."
         }
         requestsPanel.removeAll()
         state.pendingRequests.forEach { request ->
@@ -351,14 +682,254 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
                 add(JButton("Отклонить").apply { addActionListener { controller.approveJoin(request.requestId, false) } })
             })
         }
+        noRequestsHint.isVisible = state.pendingRequests.isEmpty()
         requestsPanel.revalidate()
         requestsPanel.repaint()
+        renderChat(state)
+        playbackPanel.render(state)
+    }
+
+    fun shutdown() {
+        playbackPanel.shutdown()
+    }
+
+    /** Wires the room's player into the window's cinema (F11) mode. */
+    fun attachCinemaHost(host: CinemaHost) {
+        playbackPanel.cinemaHost = host
+    }
+
+    /**
+     * F11/Esc live on the window root pane so they fire no matter which component has focus;
+     * the panel itself never leaves the component tree in cinema mode (see [setCinemaMode]).
+     */
+    fun toggleCinema() = playbackPanel.toggleCinema()
+
+    /**
+     * Cinema mode hides everything around the player (header, participant column, chat) instead of
+     * moving the player itself: the video card holds native peers (JavaFX JFXPanel, CEF browser
+     * window) and reparenting them destroys those surfaces — the screen stays gray even after
+     * leaving cinema. Hiding is safe: both BorderLayout and JSplitPane skip invisible children, so
+     * the player simply grows into the freed space.
+     */
+    fun setCinemaMode(on: Boolean) {
+        if (cinemaMode == on) return
+        cinemaMode = on
+        top.isVisible = !on
+        right.isVisible = !on
+        if (on) {
+            savedBorder = border
+            border = EmptyBorder(0, 0, 0, 0)
+            savedDividerSize = split.dividerSize
+            split.dividerSize = 0
+            chatBox.isVisible = false
+            // The split pane skips the invisible chat, but the divider must be parked at the
+            // bottom edge, otherwise the player keeps only its pre-cinema share of the height.
+            split.setDividerLocation(split.height)
+        } else {
+            savedBorder?.let { border = it }
+            chatBox.isVisible = true
+            split.dividerSize = savedDividerSize
+            split.setDividerLocation((split.height - 240).coerceAtLeast(0))
+        }
+        playbackPanel.setCinemaMode(on)
+        revalidate()
+        repaint()
+    }
+
+    private fun renderChat(state: ClientUiState) {
+        val ids = state.chatMessages.map { it.id }
+        if (ids == renderedChatIds) return
+        renderedChatIds = ids
+        chatModel.clear()
+        state.chatMessages.forEach { message ->
+            chatModel.addElement(message)
+        }
+        if (chatModel.size() > 0) chatList.ensureIndexIsVisible(chatModel.size() - 1)
+    }
+
+    private fun sendChatText() {
+        val text = chatInput.text
+        if (text.isBlank()) return
+        controller.sendChatText(text)
+        chatInput.text = ""
+    }
+
+    private fun pickChatImages() {
+        val chooser = JFileChooser().apply {
+            fileSelectionMode = JFileChooser.FILES_ONLY
+            isMultiSelectionEnabled = true
+            isAcceptAllFileFilterUsed = false
+            fileFilter = FileNameExtensionFilter("Изображения (png, jpg, gif, webp, bmp)", "png", "jpg", "jpeg", "gif", "webp", "bmp")
+        }
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return
+        chooser.selectedFiles.orEmpty().forEach { file ->
+            val dataUrl = encodeChatImageFile(file)
+            if (dataUrl != null) {
+                controller.sendChatImage(dataUrl)
+            } else {
+                JOptionPane.showMessageDialog(this, "Не удалось подготовить изображение: ${file.name}", "Изображение в чат", JOptionPane.WARNING_MESSAGE)
+            }
+        }
+    }
+
+    private fun sendChatImageByUrl() {
+        val url = JOptionPane.showInputDialog(this, "Ссылка на изображение (http/https):", "Изображение в чат", JOptionPane.PLAIN_MESSAGE)
+            ?: return
+        if (url.isBlank()) return
+        controller.sendChatImage(url.trim())
+    }
+
+    private fun pasteChatClipboard() {
+        val image = runCatching {
+            Toolkit.getDefaultToolkit().systemClipboard.getData(DataFlavor.imageFlavor) as? Image
+        }.getOrNull()
+        if (image != null) {
+            val dataUrl = encodeChatImage(image)
+            if (dataUrl != null) {
+                controller.sendChatImage(dataUrl)
+                return
+            }
+        }
+        chatInput.paste()
+    }
+
+    private fun encodeChatImageFile(file: File): String? {
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        val mime = when (file.extension.lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            else -> "image/png"
+        }
+        val direct = "data:$mime;base64,${Base64.getEncoder().encodeToString(bytes)}"
+        if (direct.length <= ChatLimits.MAX_IMAGE_DATA_URL_LENGTH) return direct
+        if (mime == "image/gif") return null
+        val decoded = runCatching { ImageIO.read(ByteArrayInputStream(bytes)) }.getOrNull() ?: return null
+        return fitChatImageToDataUrl(decoded)
+    }
+
+    private fun encodeChatImage(image: Image): String? {
+        val buffered = when (image) {
+            is BufferedImage -> image
+            else -> {
+                val width = image.getWidth(null).takeIf { it > 0 } ?: return null
+                val height = image.getHeight(null).takeIf { it > 0 } ?: return null
+                BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB).also { target ->
+                    val g = target.createGraphics()
+                    g.drawImage(image, 0, 0, null)
+                    g.dispose()
+                }
+            }
+        }
+        return fitChatImageToDataUrl(buffered)
+    }
+
+    private fun fitChatImageToDataUrl(source: BufferedImage): String? {
+        var scale = 1.0
+        repeat(10) {
+            val image = if (scale >= 1.0) source else scaleChatImage(source, scale)
+            for (format in listOf("png", "jpg")) {
+                val bytes = encodeChatImageBytes(image, format) ?: continue
+                val mime = if (format == "png") "image/png" else "image/jpeg"
+                val url = "data:$mime;base64,${Base64.getEncoder().encodeToString(bytes)}"
+                if (url.length <= ChatLimits.MAX_IMAGE_DATA_URL_LENGTH) return url
+            }
+            scale *= 0.72
+        }
+        return null
+    }
+
+    private fun scaleChatImage(source: BufferedImage, scale: Double): BufferedImage {
+        val width = max(1, (source.width * scale).toInt())
+        val height = max(1, (source.height * scale).toInt())
+        val target = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+        val g = target.createGraphics()
+        g.drawImage(source, 0, 0, width, height, null)
+        g.dispose()
+        return target
+    }
+
+    private fun encodeChatImageBytes(image: BufferedImage, format: String): ByteArray? {
+        val writers = ImageIO.getImageWritersByFormatName(format)
+        if (!writers.hasNext()) return null
+        val writer = writers.next()
+        val source = if (format == "jpg") flattenToRgb(image) else image
+        return runCatching {
+            val out = ByteArrayOutputStream()
+            ImageIO.createImageOutputStream(out).use { stream ->
+                writer.output = stream
+                val params = writer.defaultWriteParam
+                if (format == "jpg") {
+                    params.compressionMode = ImageWriteParam.MODE_EXPLICIT
+                    params.compressionQuality = 0.85f
+                }
+                writer.write(null, IIOImage(source, null, null), params)
+            }
+            out.toByteArray()
+        }.getOrNull().also {
+            writer.dispose()
+        }
+    }
+
+    private fun flattenToRgb(image: BufferedImage): BufferedImage {
+        if (image.type == BufferedImage.TYPE_INT_RGB) return image
+        val target = BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_RGB)
+        val g = target.createGraphics()
+        g.color = Color.WHITE
+        g.fillRect(0, 0, image.width, image.height)
+        g.drawImage(image, 0, 0, null)
+        g.dispose()
+        return target
+    }
+
+    private fun chatImageIcon(message: ChatMessage): Icon? {
+        val reference = message.imageUrl ?: return null
+        if (chatImageIcons.containsKey(reference)) return chatImageIcons[reference]
+        if (reference.startsWith("data:image/")) {
+            val icon = runCatching { decodeChatDataUrl(reference) }.getOrNull()?.let(::scaleChatIcon)
+            chatImageIcons[reference] = icon
+            return icon
+        }
+        chatImageIcons[reference] = null
+        Thread({
+            val loaded = runCatching { ImageIO.read(java.net.URL(reference)) }.getOrNull()
+            SwingUtilities.invokeLater {
+                chatImageIcons[reference] = loaded?.let(::scaleChatIcon)
+                chatList.revalidate()
+                chatList.repaint()
+            }
+        }, "pupu-chat-image").apply { isDaemon = true; start() }
+        return null
+    }
+
+    private fun decodeChatDataUrl(reference: String): BufferedImage? {
+        val comma = reference.indexOf(',')
+        if (comma < 0) return null
+        val bytes = Base64.getDecoder().decode(reference.substring(comma + 1))
+        return ImageIO.read(ByteArrayInputStream(bytes))
+    }
+
+    private fun scaleChatIcon(image: BufferedImage): Icon {
+        val maxWidth = 320
+        val maxHeight = 240
+        val scale = minOf(maxWidth.toDouble() / image.width, maxHeight.toDouble() / image.height, 1.0)
+        if (scale >= 1.0) return ImageIcon(image)
+        return ImageIcon(scaleChatImage(image, scale))
     }
 
     private fun copyLink() {
         val room = controller.state().room ?: return
         val link = RoomLocator.link(room.id)
         Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(link), null)
+    }
+
+    private fun copyRoomCode() {
+        val room = controller.state().room ?: return
+        val code = RoomLocator.displayCode(room.id)
+        Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(code), null)
+        codeLabel.toolTipText = "Код скопирован: $code — вставьте его в поле «Войти» на другом устройстве"
     }
 
 
@@ -455,11 +1026,11 @@ private object CreateRoomDialog {
 private data class JoinInternetResult(val locator: String, val password: String?, val inviteToken: String?)
 
 private object JoinInternetDialog {
-    fun show(parent: Component): JoinInternetResult? {
-        val locator = JTextField()
+    fun show(parent: Component, initialLocator: String?): JoinInternetResult? {
+        val locator = JTextField(initialLocator.orEmpty())
         val password = JPasswordField()
         val invite = JTextField()
-        val panel = formPanel("Код или ссылка" to locator, "Пароль" to password, "Приглашение (если закрытая)" to invite)
+        val panel = formPanel("Код (AAAAA-BBBBB) или ссылка" to locator, "Пароль" to password, "Приглашение (если закрытая)" to invite)
         if (JOptionPane.showConfirmDialog(parent, panel, "Вход в комнату", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return null
         if (locator.text.isBlank()) return null
         return JoinInternetResult(locator.text.trim(), String(password.password).takeIf { it.isNotEmpty() }, invite.text.trim().takeIf { it.isNotEmpty() })
@@ -547,3 +1118,37 @@ private fun formPanel(vararg rows: Pair<String, JComponent>) = JPanel(GridBagLay
         add(component, c)
     }
 }
+
+/**
+ * Dark theme is the default (master-spec §83): FlatLaf Dark is installed before any Swing
+ * component exists (this runs as the first statement of `main()`), so every panel, dialog,
+ * combo, list, checkbox and text field picks up dark defaults with no per-component styling.
+ * Falls back to the native Windows L&F when FlatLaf is absent from the classpath (the
+ * dependency-less dev-jar build), keeping the app usable there.
+ */
+private fun applySystemLookAndFeel() {
+    SwingUtilities.invokeAndWait {
+        val applied = runCatching {
+            UIManager.setLookAndFeel(FlatDarkLaf())
+            true
+        }.getOrDefault(false)
+        if (applied) return@invokeAndWait
+        runCatching {
+            for (info in UIManager.getInstalledLookAndFeels()) {
+                if (info.name == "Windows") {
+                    UIManager.setLookAndFeel(info.className)
+                    return@invokeAndWait
+                }
+            }
+            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName())
+        }
+    }
+}
+
+private fun connectionColor(state: ClientUiState): Color = when (state.connectionState) {
+    ConnectionState.CONNECTED -> Ui.connected
+    ConnectionState.STARTING_BACKEND -> Ui.busy
+    ConnectionState.RECONNECTING -> Ui.busy
+    else -> if (state.error != null) Ui.connectionError else Ui.hint
+}
+

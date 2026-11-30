@@ -1,10 +1,13 @@
 import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import { ConnectionHub } from './hub.mjs';
 import { PROTOCOL } from './protocol.mjs';
 import { upgradeToWebSocket } from './websocket.mjs';
+import { createRecoveryCodecFromEnvironment } from './recovery-capsule.mjs';
 
-export function createBackend() {
-  const hub = new ConnectionHub();
+export function createBackend({ recoverySecret = process.env.PUPU_ROOM_RECOVERY_SECRET, now = () => Date.now() } = {}) {
+  const recovery = createRecoveryCodecFromEnvironment({ now, env: { ...process.env, PUPU_ROOM_RECOVERY_SECRET: recoverySecret } });
+  const hub = new ConnectionHub({ now, recoveryCodec: recovery.codec });
   const server = createServer((request, response) => {
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -14,6 +17,7 @@ export function createBackend() {
         protocol: PROTOCOL,
         connections: hub.connectionCount,
         rooms: hub.roomCount,
+        roomRecoveryPersistent: recovery.persistentAcrossRestarts,
       }));
       return;
     }
@@ -41,14 +45,28 @@ export function createBackend() {
   heartbeatTimer.unref();
   server.on('close', () => clearInterval(heartbeatTimer));
 
-  return { server, hub };
+  return { server, hub, recoveryPersistent: recovery.persistentAcrossRestarts };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainEntrypoint(import.meta.url, process.argv[1])) {
   const port = Number(process.env.PORT ?? 8080);
   const host = process.env.HOST ?? '0.0.0.0';
-  const { server } = createBackend();
+  const { server, recoveryPersistent } = createBackend();
+  if (!recoveryPersistent) {
+    console.warn(JSON.stringify({ level: 'warn', event: 'ephemeral_room_recovery_key', message: 'Set PUPU_ROOM_RECOVERY_SECRET for restart-safe room recovery' }));
+  }
   server.listen(port, host, () => {
     console.log(JSON.stringify({ level: 'info', event: 'listening', host, port }));
   });
+}
+
+function isMainEntrypoint(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    const meta = new URL(metaUrl);
+    const argv = pathToFileURL(argv1);
+    return meta.pathname === argv.pathname || metaUrl === argv.href;
+  } catch {
+    return false;
+  }
 }

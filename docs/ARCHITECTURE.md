@@ -23,11 +23,11 @@ Windows и Android должны использовать этот слой, чт
 
 ### `desktop`
 
-Windows/JVM Stage-1 shell. Сейчас это функциональный Swing UI для проверки комнат. Финальная визуальная система и медиаплеер появятся позже; installer/self-contained portable будут отдельным packaging шагом.
+Windows/JVM Stage-1 shell. Сейчас это функциональный Swing UI для проверки комнат. Медиаплеер: OpenJFX `javafx-media` для прямых ссылок и YouTube (прогрессивный MP4, извлечение потоков — клиентское, NewPipe Extractor в `client-common`; см. `docs/SOURCE-ADAPTERS.md`) + встроенный браузер JCEF как fallback и для RuTube/VK; installer/self-contained portable — отдельный packaging шаг.
 
 ### `android-app`
 
-Android Stage-1 shell поверх тех же `core` + `client-common`. Android-specific обязанности: runtime permissions, `WifiManager.MulticastLock`, позже foreground/background service, capture/media APIs и PiP/overlay.
+Android Stage-1 shell поверх тех же `core` + `client-common`. Android-specific обязанности: runtime permissions, `WifiManager.MulticastLock`, foreground/background service (`PlaybackService : MediaSessionService`, §95 — фоновое воспроизведение с media-уведомлением, MediaSession, wake/wifi-lock), capture/media APIs и PiP/overlay.
 
 ### `backend`
 
@@ -47,7 +47,7 @@ Portable Windows identity живёт в portable `data/`; AppData-версия �
 
 `CREATING -> ACTIVE -> EMPTY_GRACE_PERIOD -> DESTROYED`.
 
-Grace period — 10 минут. Краткий разрыв сначала даёт presence `RECONNECTING`; только reconnect timeout превращает его в фактический уход.
+Grace period — 10 минут. Краткий разрыв сначала даёт presence `RECONNECTING`; только reconnect timeout (10 минут, окно `RECONNECT_TIMEOUT_MS`) превращает его в фактический уход. Окна совпадают намеренно: устройство, ушедшее в сон, успевает вернуться либо через `room_resume`, либо — если membership уже отпущен — через повторный `room_join` с recovery capsule.
 
 `RoomState` содержит room settings, permissions, participants, primary/temporary owner, bans, sources model и revision.
 
@@ -74,7 +74,7 @@ Permissions состоят из room defaults и individual overrides; override 
 
 ## 6. Internet transport
 
-Versioned JSON protocol, current `1.2`.
+Versioned JSON protocol, current `1.3`.
 
 Состояния UI:
 
@@ -91,6 +91,17 @@ Primary + fallback endpoints конфигурируются без измене�
 ## 7. Layero
 
 Backend слушает `PORT`, предоставляет `/health` и `/ws`. Cold start Layero отражается отдельным пользовательским состоянием «Запускаем сервер комнаты…». Технические термины пользователю не показываются.
+
+Layero Free runtime рассматривается как stateless: локальный диск backend не является постоянным хранилищем. Для Stage 1 используется client-carried recovery capsule:
+
+- backend шифрует и аутентифицирует подтверждённый snapshot комнаты AES-256-GCM;
+- постоянный server-side ключ задаётся только через `PUPU_ROOM_RECOVERY_SECRET`;
+- клиент хранит opaque capsule локально, но не является источником истины и не может незаметно изменить её содержимое;
+- после fresh/cold process start `room_resume` или `room_join` может предъявить capsule, после чего backend проверяет authenticity, room id и grace/age before restore;
+- password plaintext в capsule не хранится — только уже существующий password verifier; invite tokens представлены только hash/verifier material;
+- `/health.roomRecoveryPersistent=true` означает, что backend запущен с постоянным recovery secret.
+
+Это fallback для бесплатной stateless инфраструктуры, а не эквивалент серверной БД. Если backend полностью потерял память пустой комнаты и приходит новое устройство, у которого никогда не было recovery capsule, восстановить комнату только по её коду невозможно. Возвращающийся участник с последним локальным capsule может восстановить подтверждённое состояние в допустимом grace window.
 
 ## 8. LAN
 
@@ -124,6 +135,19 @@ Admission connection после успешного join теперь перед�
 
 Profile/template и identity разделены логически. Room password не сохраняется в шаблоне новых комнат.
 
+Интернет-клиент также хранит opaque recovery capsule отдельно от installation private key. Capsule можно считать временным room recovery material: она не раскрывает room password и проверяется backend перед использованием.
+
 ## 10. Защита от расхождения Kotlin и Node
 
 Критические room rules проверяются общими machine-readable conformance fixtures. Новое правило должно сопровождаться тестом и реализацией в Kotlin room engine и Node authoritative engine.
+
+## 11. Тяжёлые потоки — только напрямую
+
+Правило (уточнение пользователя 2026-11-30, `docs/CHANGES.md`): **backend только связывает участников**. Он маршрутизирует команды комнаты, чат, состояние воспроизведения и служит сигналингом, но **не несёт байты тяжёлых потоков** — локального файла, screen share, веб-источника.
+
+Как устроено:
+
+- **LAN-комната**: поток идёт напрямую по уже существующему защищённому TCP-каналу между host и клиентом; центральный сервер не участвует вовсе;
+- **интернет-комната**: прямой канал между устройствами (P2P, по примеру пользователя — WebRTC DataChannel); существующий room WebSocket используется только как сигналинг для обмена SDP/ICE и для команд комнаты — модель комнаты и протокол комнаты при этом не меняются;
+- **сети без прямого соединения**: по master-spec §14 предусмотрена резервная инфраструктура. Сейчас она не разворачивается — вместо неё показывается честное состояние «сеть не позволяет прямое соединение». Любая ретрансляция (TURN) требует отдельного решения, потому что прямо противоречит правилу «сервер не несёт медиатрафик»;
+- **кэш зрителя** (§56: до 512 МБ на Windows, 256 МБ на Android, конфигурируемо) — локальный, по комнате; после выхода из комнаты очищается. Уже полученные части не дают продолжить просмотр без владельца источника (§57).

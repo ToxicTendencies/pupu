@@ -7,6 +7,7 @@ import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.network.json.Json
 import app.pupu.watch.core.network.ws.SimpleWebSocketClient
 import app.pupu.watch.core.network.ws.WebSocketListener
+import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.protocol.Protocol
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.RoomSettings
@@ -50,6 +51,19 @@ class InternetRoomClient(
     @Volatile var connectionState: ConnectionState = ConnectionState.DISCONNECTED
         private set
 
+    /**
+     * Last sign of life from the backend: any protocol message *or* WebSocket pong. The server
+     * pings every 15 s, so a healthy-but-idle room keeps this fresh; a device that slept (or a
+     * network that silently changed) stops producing both, which is how the session notices a
+     * socket that still claims to be CONNECTED.
+     */
+    @Volatile var lastInboundAtMs: Long = System.currentTimeMillis()
+        private set
+
+    /** Counts every inbound frame (protocol message or pong); used for exact liveness checks. */
+    @Volatile var receivedCount: Int = 0
+        private set
+
     private fun setConnectionState(value: ConnectionState) {
         if (connectionState == value) return
         connectionState = value
@@ -66,6 +80,11 @@ class InternetRoomClient(
                     "sessionId" to sessionId.value,
                     "publicKey" to identity.publicKeyBase64Url,
                 ))
+            }
+
+            override fun onPong() {
+                receivedCount++
+                lastInboundAtMs = System.currentTimeMillis()
             }
 
             override fun onText(text: String) {
@@ -128,12 +147,14 @@ class InternetRoomClient(
         nickname: String,
         password: String? = null,
         inviteToken: String? = null,
+        recoveryCapsule: String? = null,
     ): String = sendEnvelope("room_join", buildMap {
         put("roomId", roomId.value)
         put("participantId", participantId)
         put("nickname", nickname)
         if (password != null) put("password", password)
         if (inviteToken != null) put("inviteToken", inviteToken)
+        if (recoveryCapsule != null) put("recoveryCapsule", recoveryCapsule)
     })
 
     fun decideAdmission(roomId: RoomId, requestId: String, approve: Boolean): String =
@@ -147,8 +168,12 @@ class InternetRoomClient(
     fun setRoomPassword(roomId: RoomId, password: String?): String =
         sendEnvelope("room_password_set", mapOf("roomId" to roomId.value, "password" to password))
 
-    fun resumeRoom(roomId: RoomId, participantId: String): String =
-        sendEnvelope("room_resume", mapOf("roomId" to roomId.value, "participantId" to participantId))
+    fun resumeRoom(roomId: RoomId, participantId: String, recoveryCapsule: String? = null): String =
+        sendEnvelope("room_resume", buildMap {
+            put("roomId", roomId.value)
+            put("participantId", participantId)
+            if (recoveryCapsule != null) put("recoveryCapsule", recoveryCapsule)
+        })
 
     fun leaveRoom(roomId: RoomId, participantId: String): String =
         sendEnvelope("room_leave", mapOf("roomId" to roomId.value, "participantId" to participantId))
@@ -161,6 +186,81 @@ class InternetRoomClient(
 
     fun requestSnapshot(roomId: RoomId): String = sendEnvelope("room_snapshot_request", mapOf("roomId" to roomId.value))
     fun ping(): String = sendEnvelope("ping", emptyMap<String, Any?>())
+
+    fun sendChatText(roomId: RoomId, text: String): String =
+        sendEnvelope("chat_send", mapOf("roomId" to roomId.value, "kind" to "text", "text" to text))
+
+    fun sendChatImage(roomId: RoomId, imageUrl: String, width: Int? = null, height: Int? = null): String =
+        sendEnvelope("chat_send", buildMap {
+            put("roomId", roomId.value)
+            put("kind", "image")
+            put("imageUrl", imageUrl)
+            width?.let { put("width", it) }
+            height?.let { put("height", it) }
+        })
+
+    fun requestChatHistory(roomId: RoomId): String =
+        sendEnvelope("chat_history_request", mapOf("roomId" to roomId.value))
+
+    fun playbackStart(roomId: RoomId, url: String, title: String? = null, localFile: LocalFileShare? = null): String =
+        sendEnvelope("playback_start", buildMap {
+            put("roomId", roomId.value)
+            put("url", url)
+            title?.let { put("title", it) }
+            localFile?.let {
+                put("localFile", linkedMapOf(
+                    "fileId" to it.fileId,
+                    "name" to it.name,
+                    "sizeBytes" to it.sizeBytes,
+                    "mime" to it.mime,
+                ))
+            }
+        })
+
+    fun playbackStop(roomId: RoomId): String = sendEnvelope("playback_stop", mapOf("roomId" to roomId.value))
+
+    fun playbackCommand(roomId: RoomId, action: String, positionMs: Long? = null, rate: Double? = null): String =
+        sendEnvelope("playback_command", buildMap {
+            put("roomId", roomId.value)
+            put("action", action)
+            positionMs?.let { put("positionMs", it) }
+            rate?.let { put("rate", it) }
+        })
+
+    fun playbackClaim(roomId: RoomId): String = sendEnvelope("playback_claim", mapOf("roomId" to roomId.value))
+
+    fun playbackTransfer(roomId: RoomId, targetInstallationId: String): String =
+        sendEnvelope("playback_transfer", mapOf("roomId" to roomId.value, "targetInstallationId" to targetInstallationId))
+
+    fun playbackQueueAdd(roomId: RoomId, url: String, title: String? = null): String =
+        sendEnvelope("playback_queue_add", buildMap {
+            put("roomId", roomId.value)
+            put("url", url)
+            title?.let { put("title", it) }
+        })
+
+    fun playbackQueueRemove(roomId: RoomId, queueItemId: String): String =
+        sendEnvelope("playback_queue_remove", mapOf("roomId" to roomId.value, "queueItemId" to queueItemId))
+
+    fun playbackQueueMove(roomId: RoomId, queueItemId: String, toIndex: Int): String =
+        sendEnvelope("playback_queue_move", mapOf("roomId" to roomId.value, "queueItemId" to queueItemId, "toIndex" to toIndex))
+
+    fun playbackQueueNext(roomId: RoomId): String = sendEnvelope("playback_queue_next", mapOf("roomId" to roomId.value))
+
+    fun playbackSuggest(roomId: RoomId, url: String, title: String? = null): String =
+        sendEnvelope("playback_suggest", buildMap {
+            put("roomId", roomId.value)
+            put("url", url)
+            title?.let { put("title", it) }
+        })
+
+    fun playbackSuggestionAction(roomId: RoomId, suggestionId: String, action: String): String =
+        sendEnvelope("playback_suggestion_action", mapOf(
+            "roomId" to roomId.value, "suggestionId" to suggestionId, "action" to action,
+        ))
+
+    fun playbackRequest(roomId: RoomId): String =
+        sendEnvelope("playback_request", mapOf("roomId" to roomId.value))
 
     fun awaitMessage(type: String, timeoutMs: Long = 5_000): WireMessage? {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
@@ -194,6 +294,8 @@ class InternetRoomClient(
     }
 
     private fun handleIncoming(text: String) {
+        receivedCount++
+        lastInboundAtMs = System.currentTimeMillis()
         val objectValue = Json.parseObject(text)
         val protocol = objectValue.obj("protocol")
         val major = protocol.long("major").toInt()
@@ -233,8 +335,10 @@ class InternetRoomClient(
     }
 
     private fun publish(message: WireMessage) {
-        inbox.offer(message)
+        // Deliver to the session listener first so side effects (e.g. recovery capsule
+        // persistence) complete before awaitMessage consumers can proceed and close().
         listener.onMessage(message)
+        inbox.offer(message)
     }
 
     private fun encodeSettings(settings: RoomSettings): Map<String, Any?> = linkedMapOf(

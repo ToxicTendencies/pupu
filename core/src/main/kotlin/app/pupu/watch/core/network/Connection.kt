@@ -20,7 +20,14 @@ data class BackendEndpoints(
 class ConnectionSupervisor(
     private val backendWakeHintAfterMs: Long = 2_500,
     private val initialFailureAfterMs: Long = 35_000,
-    private val reconnectFailureAfterMs: Long = 30_000,
+    /**
+     * A reconnecting session never gives up by default. The previous 30 s window measured wall
+     * clock time, so a device that slept for a minute woke up already past the deadline: the very
+     * first `update()` returned FAILED, the retry loop exited and the room was unrecoverable
+     * until the user recreated it. Recovery now keeps retrying for as long as it takes; pass a
+     * finite value only where the old give-up behaviour is explicitly under test.
+     */
+    private val reconnectFailureAfterMs: Long? = null,
 ) {
     var state: ConnectionState = ConnectionState.DISCONNECTED
         private set
@@ -50,7 +57,8 @@ class ConnectionSupervisor(
         val started = attemptStartedAtMs ?: return state
         val elapsed = atMs - started
         state = if (reconnecting) {
-            if (elapsed >= reconnectFailureAfterMs) ConnectionState.FAILED else ConnectionState.RECONNECTING
+            val limit = reconnectFailureAfterMs
+            if (limit != null && elapsed >= limit) ConnectionState.FAILED else ConnectionState.RECONNECTING
         } else {
             when {
                 elapsed >= initialFailureAfterMs -> ConnectionState.FAILED
@@ -63,7 +71,10 @@ class ConnectionSupervisor(
 
     fun retryDelayMs(attempt: Int): Long {
         require(attempt >= 0)
-        val base = 250L shl attempt.coerceAtMost(4)
-        return base.coerceAtMost(4_000L)
+        if (attempt <= 4) return (250L shl attempt).coerceAtMost(4_000L)
+        // Long outages (device asleep, backend restarting, network switched) back off further so a
+        // sleeping client does not hammer the backend, while still retrying often enough to notice
+        // a recovery quickly.
+        return (4_000L shl (attempt - 4).coerceAtMost(2)).coerceAtMost(15_000L)
     }
 }

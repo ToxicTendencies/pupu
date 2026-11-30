@@ -1,0 +1,32 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: android-actions/setup-android@v3
+      - run: yes | sdkmanager --licenses >/dev/null || true
+      - run: sdkmanager 'platform-tools' 'platforms;android-37' 'build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+      - run: gradle :core:compileTestKotlin :client-common:compileTestKotlin :desktop:classes :android-app:assembleDebug
+      - run: npm test
+        working-directory: backend
+      - run: ./scripts/verify-layero-backend.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pupu-watch-android-debug
+          path: android-app/build/outputs/apk/debug/*.apk

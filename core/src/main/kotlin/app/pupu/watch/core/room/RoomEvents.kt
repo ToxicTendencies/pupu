@@ -3,6 +3,7 @@ package app.pupu.watch.core.room
 import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.SessionId
+import app.pupu.watch.core.SourceId
 import app.pupu.watch.core.rights.Permission
 
 sealed interface RoomEvent {
@@ -34,5 +35,35 @@ sealed interface RoomEvent {
     data class LifecycleChanged(
         val lifecycle: RoomLifecycle,
         val atMs: Long,
+    ) : RoomEvent
+
+    // Screen share events
+    data class ScreenShareStarted(
+        val participantId: ParticipantId,
+        val sourceId: SourceId,
+        val sourceType: app.pupu.watch.core.source.SourceType,
+    ) : RoomEvent
+
+    data class ScreenShareStopped(val participantId: ParticipantId) : RoomEvent
+
+    // Remote control events
+    data class CursorPositionChanged(
+        val participantId: ParticipantId,
+        val x: Float,
+        val y: Float,
+    ) : RoomEvent
+
+    data class MouseClickEvent(
+        val participantId: ParticipantId,
+        val button: Int,
+        val x: Float,
+        val y: Float,
+    ) : RoomEvent
+
+    data class KeyboardInputEvent(
+        val participantId: ParticipantId,
+        val key: String,
+        val type: String,
+        val modifiers: List<String>,
     ) : RoomEvent
 }

@@ -8,6 +8,7 @@ import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.network.RoomWireCodec
 import app.pupu.watch.core.network.asObject
 import app.pupu.watch.core.network.string
+import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.room.RoomState
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -136,6 +137,77 @@ class LanRoomClient(
     })
 
     fun requestSnapshot(roomId: RoomId) = send("room_snapshot_request", mapOf("roomId" to roomId.value))
+
+    fun sendChatText(roomId: RoomId, text: String) = send("chat_send", mapOf(
+        "roomId" to roomId.value, "kind" to "text", "text" to text,
+    ))
+
+    fun sendChatImage(roomId: RoomId, imageUrl: String, width: Int? = null, height: Int? = null) = send("chat_send", buildMap {
+        put("roomId", roomId.value)
+        put("kind", "image")
+        put("imageUrl", imageUrl)
+        width?.let { put("width", it) }
+        height?.let { put("height", it) }
+    })
+
+    fun requestChatHistory(roomId: RoomId) = send("chat_history_request", mapOf("roomId" to roomId.value))
+
+    fun playbackStart(roomId: RoomId, url: String, title: String? = null, localFile: LocalFileShare? = null) = send("playback_start", buildMap {
+        put("roomId", roomId.value)
+        put("url", url)
+        title?.let { put("title", it) }
+        localFile?.let {
+            put("localFile", linkedMapOf(
+                "fileId" to it.fileId,
+                "name" to it.name,
+                "sizeBytes" to it.sizeBytes,
+                "mime" to it.mime,
+            ))
+        }
+    })
+
+    fun playbackStop(roomId: RoomId) = send("playback_stop", mapOf("roomId" to roomId.value))
+
+    fun playbackCommand(roomId: RoomId, action: String, positionMs: Long? = null, rate: Double? = null) = send("playback_command", buildMap {
+        put("roomId", roomId.value)
+        put("action", action)
+        positionMs?.let { put("positionMs", it) }
+        rate?.let { put("rate", it) }
+    })
+
+    fun playbackClaim(roomId: RoomId) = send("playback_claim", mapOf("roomId" to roomId.value))
+
+    fun playbackTransfer(roomId: RoomId, targetInstallationId: String) = send(
+        "playback_transfer", mapOf("roomId" to roomId.value, "targetInstallationId" to targetInstallationId)
+    )
+
+    fun playbackQueueAdd(roomId: RoomId, url: String, title: String? = null) = send("playback_queue_add", buildMap {
+        put("roomId", roomId.value)
+        put("url", url)
+        title?.let { put("title", it) }
+    })
+
+    fun playbackQueueRemove(roomId: RoomId, queueItemId: String) = send(
+        "playback_queue_remove", mapOf("roomId" to roomId.value, "queueItemId" to queueItemId)
+    )
+
+    fun playbackQueueMove(roomId: RoomId, queueItemId: String, toIndex: Int) = send(
+        "playback_queue_move", mapOf("roomId" to roomId.value, "queueItemId" to queueItemId, "toIndex" to toIndex)
+    )
+
+    fun playbackQueueNext(roomId: RoomId) = send("playback_queue_next", mapOf("roomId" to roomId.value))
+
+    fun playbackSuggest(roomId: RoomId, url: String, title: String? = null) = send("playback_suggest", buildMap {
+        put("roomId", roomId.value)
+        put("url", url)
+        title?.let { put("title", it) }
+    })
+
+    fun playbackSuggestionAction(roomId: RoomId, suggestionId: String, action: String) = send(
+        "playback_suggestion_action", mapOf("roomId" to roomId.value, "suggestionId" to suggestionId, "action" to action)
+    )
+
+    fun playbackRequest(roomId: RoomId) = send("playback_request", mapOf("roomId" to roomId.value))
 
     fun decideAdmission(roomId: RoomId, requestId: String, approve: Boolean) = send(
         "room_admission_decision", mapOf("roomId" to roomId.value, "requestId" to requestId, "approve" to approve)

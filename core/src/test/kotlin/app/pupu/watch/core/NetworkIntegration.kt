@@ -95,6 +95,17 @@ fun main(args: Array<String>) {
             while (!afterReconnect.permissions.defaults.getValue(Permission.WEB_SOURCE)) {
                 afterReconnect = guest.decodeRoomSnapshot(requireNotNull(guest.awaitMessage("room_snapshot")))
             }
+
+            // What the «Обновить подключение» button calls: prove the room is still attached and
+            // pull a fresh copy of its state without leaving the room.
+            check(owner.refresh(timeoutMs = 3_000)) { "Refresh must succeed on a healthy connection" }
+
+            // Recovery is not one-shot: a second abrupt drop must resume the same membership again.
+            owner.abortTransportForTest()
+            waitUntil(8_000) { owner.successfulReconnects >= 2 && owner.connectionState == ConnectionState.CONNECTED }
+            val resumedTwice = requireNotNull(owner.lastSnapshot)
+            check(resumedTwice.participants.getValue(ParticipantId("owner-participant")).installationId == ownerIdentity.installationId)
+            check(resumedTwice.participants.getValue(ParticipantId("owner-participant")).presence.name == "CONNECTED")
         }
     }
 

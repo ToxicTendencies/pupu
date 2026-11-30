@@ -1,0 +1,627 @@
+package app.pupu.watch.desktop
+
+import app.pupu.watch.core.playback.PlaybackVideoRef
+import app.pupu.watch.core.playback.PupuPlayerPage
+import app.pupu.watch.core.playback.ResolvedStream
+import app.pupu.watch.core.playback.StreamResolver
+import app.pupu.watch.core.playback.SubtitleTrack
+import me.friwi.jcefmaven.CefAppBuilder
+import me.friwi.jcefmaven.IProgressHandler
+import org.cef.CefApp
+import org.cef.CefClient
+import org.cef.browser.CefBrowser
+import org.cef.browser.CefMessageRouter
+import org.cef.callback.CefQueryCallback
+import org.cef.handler.CefMessageRouterHandlerAdapter
+import java.awt.BorderLayout
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import javax.swing.JPanel
+import javax.swing.SwingUtilities
+
+/** One HLS rendition reported by the player page: [level] is the index used by [setQuality]. */
+internal data class WebVideoQuality(val level: Int, val height: Int, val bitrate: Int)
+
+internal data class WebVideoState(
+    val hasVideo: Boolean,
+    val playing: Boolean,
+    val positionMs: Long,
+    val durationMs: Long,
+    val rate: Double,
+    val error: String? = null,
+    val loading: Boolean = false,
+    /** HLS levels for the quality selector; empty for YouTube/Direct/transcode-less paths. */
+    val levels: List<WebVideoQuality> = emptyList(),
+    /** Chosen level, -1 = auto. */
+    val currentLevel: Int = -1,
+    /** When the page pushed this sample; lets the slider advance between the 300ms pushes. */
+    val updatedAtMs: Long = 0L,
+) {
+    /** Forwards the pushed sample by the time it has been waiting here — the page ticks far
+     *  less often than the UI, and displaying the raw sample made the slider step visibly. */
+    fun positionMsNow(): Long {
+        if (!playing || updatedAtMs <= 0L) return positionMs
+        val elapsed = System.currentTimeMillis() - updatedAtMs
+        if (elapsed <= 0L) return positionMs
+        return (positionMs + (elapsed * rate).toLong()).coerceAtLeast(0L)
+    }
+}
+
+/**
+ * In-app video engine backed by a single embedded Chromium (JCEF) instance that hosts the shared
+ * player page ([PupuPlayerPage]). All web providers (YouTube/RuTube/VK) are driven through the
+ * page's uniform window.PupuPlayer API — the page pushes its state back every 500ms through the
+ * CEF message router (window.cefQuery), so video switching never blocks on page readiness and a
+ * stale load can no longer overwrite the newly started one.
+ */
+internal class JcefVideoEngine(private val onStatus: (String) -> Unit) {
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pupu-jcef-video").apply { isDaemon = true }
+    }
+    private val lastState = AtomicReference(WebVideoState(false, false, 0L, 0L, 1.0))
+
+    /** Container placed into the video card of PlaybackPanel; hosts the embedded browser component. */
+    val container = JPanel(BorderLayout()).apply {
+        // CEF's own default backdrop is white; without this the letterboxed video sits on a white
+        // frame until (and around) the page paints black.
+        background = Ui.videoBg
+    }
+
+    @Volatile private var client: CefClient? = null
+    @Volatile private var browser: CefBrowser? = null
+    @Volatile private var started = false
+    @Volatile private var disposed = false
+    @Volatile private var pageUrl: String? = null
+    @Volatile private var pageServer: com.sun.net.httpserver.HttpServer? = null
+    @Volatile private var pageLoaded = false
+    @Volatile private var cacheDir: File? = null
+    /**
+     * CEF silently drops loadURL while the browser component is not shown by a real, visible
+     * window (an off-screen holder still leaves the browser on about:blank). The BROWSER card
+     * starts hidden inside PlaybackPanel's CardLayout, so navigation is deferred until the
+     * engine is told the card is on screen via [onCardShown].
+     */
+    @Volatile private var navigationRequested = false
+    private val pendingEval = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val navRetryTimer = java.util.Timer("pupu-jcef-nav-retry", true)
+    /** Bumped on every load/unload so a slow source-captions fetch can never land on a newer video. */
+    private val subtitleGen = java.util.concurrent.atomic.AtomicInteger()
+
+    val latestState: WebVideoState get() = lastState.get()
+
+    /**
+     * Source-provided subtitle tracks (§69 «субтитры берутся из источника»): parsed off the UI
+     * thread after [loadVideo] resolves the stream, delivered as `emptyList()` when the current
+     * video has none (so the panel can drop the previous video's tracks). Carries the [ref] the
+     * tracks belong to so a fetch that outlived its video can be recognised and dropped.
+     * Invoked on any thread — consumers must hop to the EDT themselves.
+     */
+    @Volatile var onSourceSubtitleTracks: ((PlaybackVideoRef, List<SubtitleTrack>) -> Unit)? = null
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread {
+            runCatching { shutdownNow() }
+        })
+    }
+
+    /**
+     * Starts the embedded browser and loads the player page in the background so the first
+     * web video (YouTube/RuTube/VK) does not pay CEF init + page load + iframe_api fetch
+     * on the critical path. Safe to call multiple times; no-op after [shutdown].
+     */
+    fun prewarm() {
+        executor.execute {
+            if (disposed) return@execute
+            runCatching { ensureStarted() }
+        }
+    }
+
+    fun loadVideo(ref: PlaybackVideoRef, playing: Boolean, positionMs: Long, rate: Double) {
+        executor.execute {
+            if (disposed) return@execute
+            try {
+                ensureStarted()
+            } catch (t: Throwable) {
+                if (!disposed) onStatus("Не удалось открыть встроенный браузер: ${t.message}")
+                return@execute
+            }
+            lastState.set(WebVideoState(false, false, 0L, 0L, rate, error = null, loading = true))
+            onStatus("Загрузка видео…")
+            maybeNavigate()
+            val resolved = StreamResolver.resolve(ref)
+            val spec = if (resolved != null) {
+                hlsSpec(resolved.url, playing, positionMs, rate)
+            } else {
+                "{\"provider\":\"" + ref.provider.name.lowercase() + "\"," +
+                    "\"id\":" + jsonString(ref.id) + "," +
+                    "\"ownerId\":" + (ref.ownerId?.let { jsonString(it) } ?: "null") + "," +
+                    "\"autoplay\":" + (if (playing) "true" else "false") + "," +
+                    "\"positionSec\":" + (positionMs / 1000.0) + "," +
+                    "\"rate\":" + rate + "}"
+            }
+            eval("PupuPlayer.load($spec)")
+            dispatchSourceCaptions(ref, resolved)
+        }
+    }
+
+    /**
+     * Plays an already-resolved HLS URL through the player page's hls adapter (hls.js behind
+     * [HlsProxy]). Used for YouTube videos that expose no progressive MP4: their own HLS manifest
+     * plays here instead of the embed player, which the video owner may have disabled
+     * ("playback on other websites has been disabled").
+     */
+    fun loadHls(src: String, playing: Boolean, positionMs: Long, rate: Double) {
+        executor.execute {
+            if (disposed) return@execute
+            try {
+                ensureStarted()
+            } catch (t: Throwable) {
+                if (!disposed) onStatus("Не удалось открыть встроенный браузер: ${t.message}")
+                return@execute
+            }
+            lastState.set(WebVideoState(false, false, 0L, 0L, rate, error = null, loading = true))
+            onStatus("Загрузка видео…")
+            onCardShown()
+            maybeNavigate()
+            eval("PupuPlayer.load(" + hlsSpec(src, playing, positionMs, rate) + ")")
+        }
+    }
+
+    /** The `{provider:"hls", …}` spec the player page consumes; shared by resolved and raw HLS. */
+    private fun hlsSpec(src: String, playing: Boolean, positionMs: Long, rate: Double): String {
+        val port = runCatching { java.net.URI(ensurePageUrl()).port }.getOrDefault(0)
+        return "{\"provider\":\"hls\"," +
+            "\"src\":" + jsonString(src) + "," +
+            "\"proxy\":" + jsonString(HlsProxy.prefix(port)) + "," +
+            "\"autoplay\":" + (if (playing) "true" else "false") + "," +
+            "\"positionSec\":" + (positionMs / 1000.0) + "," +
+            "\"rate\":" + rate + "}"
+    }
+
+    /**
+     * Delivers the provider's own caption tracks (§69 «из источника»), fetched and parsed off the
+     * JCEF thread — this executor also runs commands()/state evals, which must not wait on the
+     * network. Bumping [subtitleGen] on every load/unload drops any fetch still in flight; the
+     * [ref] lets the panel double-check a callback that raced past the generation guard.
+     */
+    private fun dispatchSourceCaptions(ref: PlaybackVideoRef, resolved: ResolvedStream?) {
+        val gen = subtitleGen.incrementAndGet()
+        val captions = resolved?.captions.orEmpty()
+        val callback = onSourceSubtitleTracks ?: return
+        if (captions.isEmpty()) {
+            callback(ref, emptyList())
+            return
+        }
+        Thread({
+            val tracks = runCatching { StreamResolver.captionTracks(captions) }.getOrElse { emptyList() }
+            if (!disposed && subtitleGen.get() == gen) callback(ref, tracks)
+        }, "pupu-source-subs").apply { isDaemon = true }.start()
+    }
+
+    fun applyState(playing: Boolean, positionMs: Long, rate: Double) {
+        executor.execute {
+            if (disposed || browser == null) return@execute
+            runCatching { eval("PupuPlayer.commands($playing,${positionMs / 1000.0},$rate)") }
+        }
+    }
+
+    /**
+     * Viewer-local sound (§38 «громкость источника регулируется зрителем отдельно»).
+     * The page remembers the value and re-applies it whenever an adapter boots.
+     */
+    fun setVolume(volume01: Double, muted: Boolean) {
+        executor.execute {
+            if (disposed) return@execute
+            runCatching { eval("PupuPlayer.volume(${volume01.coerceIn(0.0, 1.0)},${muted})") }
+        }
+    }
+
+    /**
+     * YouTube service captions. Toggling while a video is up reloads it in place at its position;
+     * calling this before [loadVideo] only stores the preference for the next boot.
+     */
+    fun setCaptions(on: Boolean) {
+        executor.execute {
+            if (disposed) return@execute
+            runCatching { eval("PupuPlayer.captions(${on})") }
+        }
+    }
+
+    /**
+     * Viewer-local quality pick (§ «нет настройки качества»): -1 = auto, otherwise a level index
+     * from [WebVideoState.levels]. The page applies it to hls.js or restarts the transcode.
+     */
+    fun setQuality(level: Int) {
+        executor.execute {
+            if (disposed) return@execute
+            runCatching { eval("PupuPlayer.quality($level)") }
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        executor.execute {
+            if (disposed || browser == null) return@execute
+            runCatching {
+                val state = lastState.get()
+                val clamped = if (state.durationMs > 0) {
+                    positionMs.coerceIn(0L, (state.durationMs - 300).coerceAtLeast(0L))
+                } else {
+                    positionMs.coerceAtLeast(0L)
+                }
+                eval("PupuPlayer.seek(${clamped / 1000.0})")
+            }
+        }
+    }
+
+    fun refreshState() {
+        // The player page pushes its state every 500ms; nothing to poll.
+    }
+
+    fun unload() {
+        subtitleGen.incrementAndGet()
+        executor.execute {
+            runCatching { eval("PupuPlayer.clear()") }
+            lastState.set(WebVideoState(false, false, 0L, 0L, 1.0))
+        }
+    }
+
+    fun shutdown() {
+        disposed = true
+        executor.shutdownNow()
+        runCatching { shutdownNow() }
+    }
+
+    private fun shutdownNow() {
+        runCatching { navRetryTimer.cancel() }
+        runCatching { disposeBrowser() }
+        runCatching { pageServer?.stop(0) }
+        pageServer = null
+        pageUrl = null
+        runCatching {
+            val app = synchronized(companionLock) {
+                val current = existingApp
+                existingApp = null
+                current
+            }
+            app?.dispose()
+        }
+        // Per-instance cache: drop it after the browser process is gone so restarts start clean
+        // and dead leftovers never accumulate in ~/.pupu-watch.
+        cacheDir?.let { dir ->
+            runCatching { dir.deleteRecursively() }
+        }
+        cacheDir = null
+    }
+
+    /**
+     * CEF refuses to open a second browser against the same root_cache_path ("Opening in
+     * existing browser session") — the new client then silently attaches to the foreign
+     * process, its message router never sees page queries, and web playback hangs on
+     * "Загрузка видео…" forever. Give every app instance its own cache directory and sweep
+     * leftovers of dead processes on startup.
+     */
+    private fun resolveCacheDir(home: File): File {
+        System.getProperty("pupu.jcef.cache")?.let { return File(it) }
+        sweepStaleCaches(home)
+        val pid = ProcessHandle.current().pid()
+        val dir = File(home, "jcef-cache-$pid")
+        cacheDir = dir
+        return dir
+    }
+
+    private fun sweepStaleCaches(home: File) {
+        val entries = home.listFiles { f -> f.isDirectory && f.name.startsWith("jcef-cache-") } ?: return
+        for (f in entries) {
+            val pid = f.name.removePrefix("jcef-cache-").toLongOrNull() ?: continue
+            val alive = try {
+                ProcessHandle.of(pid).map { p -> p.isAlive }.orElse(false)
+            } catch (e: Exception) {
+                false
+            }
+            if (!alive) runCatching { f.deleteRecursively() }
+        }
+    }
+
+    private fun ensureStarted() {
+        if (disposed) return
+        if (started && browser != null) return
+        val app = ensureApp()
+        disposeBrowser()
+        val newClient = app.createClient()
+        val router = CefMessageRouter.create(object : CefMessageRouterHandlerAdapter() {
+            override fun onQuery(
+                browser: CefBrowser?,
+                frame: org.cef.browser.CefFrame?,
+                queryId: Long,
+                query: String?,
+                persistent: Boolean,
+                callback: CefQueryCallback?,
+            ): Boolean {
+                val q = query ?: return false
+                when {
+                    q.startsWith("S:") -> {
+                        handleStatePush(q.removePrefix("S:"))
+                        callback?.success("")
+                        return true
+                    }
+                    q.startsWith("E:") -> {
+                        handleStatusPush(q.removePrefix("E:"))
+                        callback?.success("")
+                        return true
+                    }
+                }
+                return false
+            }
+        })
+        newClient.addMessageRouter(router)
+        pageLoaded = false
+        pendingEval.clear()
+        newClient.addLoadHandler(object : org.cef.handler.CefLoadHandlerAdapter() {
+            override fun onLoadEnd(browser: CefBrowser?, frame: org.cef.browser.CefFrame?, httpStatusCode: Int) {
+                if (frame?.isMain != true) return
+                // Ignore the initial about:blank load — only the served player page arms the queue.
+                val url = browser?.url
+                val expected = pageUrl
+                if (expected == null || url == null || !url.startsWith(expected)) return
+                pageLoaded = true
+                while (true) {
+                    val expr = pendingEval.poll() ?: break
+                    runCatching { evalNow(expr) }
+                }
+            }
+        })
+        var newBrowser: CefBrowser? = null
+        // CEF silently drops loadURL() calls issued after creation until the native window is
+        // fully realized and painted, even when Swing reports the component isShowing with a
+        // real size. Create the browser directly at the player page URL so the first navigation
+        // happens at creation time, when CEF always honors it; maybeNavigate() still re-issues
+        // later navigations (page reloads) once the component is shown.
+        val startUrl = ensurePageUrl()
+        SwingUtilities.invokeAndWait {
+            newBrowser = newClient.createBrowser(startUrl, false, false)
+        }
+        val created = newBrowser ?: error("Browser creation failed")
+        client = newClient
+        browser = created
+        pageLoaded = false
+        SwingUtilities.invokeAndWait {
+            container.removeAll()
+            container.add(created.uiComponent, BorderLayout.CENTER)
+            container.revalidate()
+            container.repaint()
+        }
+        started = true
+        // The initial navigation was issued at creation time; only re-issue if it was dropped.
+        maybeNavigate()
+    }
+
+    /**
+     * Must be called on the EDT once the [container] is inside a visible window. CEF ignores
+     * loadURL until then, so the first web video would otherwise hang on "Загрузка видео…"
+     * forever when the BROWSER card starts hidden in PlaybackPanel's CardLayout.
+     */
+    fun onCardShown() {
+        navigationRequested = true
+        // The BROWSER card is 0×0 while hidden in CardLayout; the CEF native window can keep
+        // that initial pixel size after the card is shown and render the page (the video) in
+        // the top-left corner of the enlarged area. Nudge a resize to the real bounds.
+        SwingUtilities.invokeLater { nudgeBounds() }
+        // The card can still be un-sized for several layout passes — the old single 300ms shot
+        // gave up there and the video stayed black (audio played) until a window resize.
+        retryNudge(300, 10)
+    }
+
+    /** Resizes the CEF widget to its parent; false while the card is still 0×0 (retry later). */
+    private fun nudgeBounds(): Boolean {
+        if (disposed) return false
+        val ui = browser?.uiComponent ?: return false
+        val parent = ui.parent ?: return false
+        if (parent.width <= 0 || parent.height <= 0) return false
+        ui.setSize(parent.width, parent.height)
+        parent.revalidate()
+        parent.repaint()
+        return true
+    }
+
+    private fun retryNudge(delayMs: Long, attemptsLeft: Int) {
+        if (attemptsLeft <= 0 || disposed) return
+        navRetryTimer.schedule(object : java.util.TimerTask() {
+            override fun run() {
+                if (disposed) return
+                SwingUtilities.invokeLater {
+                    if (!disposed && !nudgeBounds()) retryNudge(delayMs, attemptsLeft - 1)
+                }
+            }
+        }, delayMs)
+    }
+
+    private fun maybeNavigate() {
+        if (disposed || !navigationRequested) return
+        val expected = pageUrl ?: return
+        val b = browser ?: return
+        if (b.url == expected && pageLoaded) return
+        // CEF silently drops loadURL until the embedded component is actually shown and laid
+        // out inside the visible BROWSER card (isDisplayable alone is not enough — a hidden
+        // CardLayout child is displayable yet its native window never paints, so loadURL is a
+        // no-op). Issue the navigation from the EDT after a layout pass has sized the widget,
+        // and retry until it takes; onLoadEnd then re-arms the pending-eval queue.
+        fun issueOrRetry() {
+            val shown = container.isShowing && container.width > 0 && container.height > 0
+            if (!shown) {
+                navRetryTimer.schedule(object : java.util.TimerTask() {
+                    override fun run() { if (!disposed) SwingUtilities.invokeLater { issueOrRetry() } }
+                }, 200)
+                return
+            }
+            pageLoaded = false
+            b.loadURL(expected)
+        }
+        if (SwingUtilities.isEventDispatchThread()) issueOrRetry()
+        else SwingUtilities.invokeLater { issueOrRetry() }
+    }
+
+    /**
+     * JCEF has no loadHTML API, so the shared player page is served from a loopback HTTP server.
+     * The server starts on the first web video and is stopped together with the engine.
+     */
+    private fun ensurePageUrl(): String {
+        pageUrl?.let { return it }
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "pupu-player-http").apply { isDaemon = true }
+        }
+        server.createContext("/p") { exchange ->
+            val bytes = PupuPlayerPage.HTML.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            runCatching { exchange.responseBody.use { it.write(bytes) } }
+            exchange.close()
+        }
+        server.createContext(HlsProxy.SCRIPT_PATH) { exchange ->
+            runCatching { HlsProxy.serveScript(exchange) }
+            runCatching { exchange.close() }
+        }
+        server.createContext(HlsProxy.PATH) { exchange ->
+            runCatching { HlsProxy.serve(exchange) }
+        }
+        server.start()
+        pageServer = server
+        val url = "http://127.0.0.1:${server.address.port}/p"
+        pageUrl = url
+        return url
+    }
+
+    private fun handleStatePush(json: String) {
+        if (!json.contains("\"hasVideo\":true")) {
+            // Keep the last playing position while the page reloads, but drop "video ready".
+            val current = lastState.get()
+            if (current.hasVideo) lastState.set(current.copy(hasVideo = false, positionMs = 0L))
+            return
+        }
+        val positionMs = ((Regex(""""pos":([\d.]+)""").find(json)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0) * 1000).toLong()
+        val durationMs = ((Regex(""""dur":([\d.]+)""").find(json)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0) * 1000).toLong()
+        val rate = Regex(""""rate":([\d.]+)""").find(json)?.groupValues?.get(1)?.toDoubleOrNull() ?: 1.0
+        val playing = !json.contains("\"paused\":true")
+        val currentLevel = Regex(""""q":(-?\d+)""").find(json)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+        val levels = parseQualities(json)
+        lastState.set(
+            WebVideoState(
+                true, playing, positionMs, durationMs, rate,
+                levels = levels, currentLevel = currentLevel,
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    /** Parses `"levels":[{"i":0,"h":720,"bw":2500000},…]` — the exact key order the page emits. */
+    private fun parseQualities(json: String): List<WebVideoQuality> {
+        val inner = Regex(""""levels":\[(.*?)\]""").find(json)?.groupValues?.get(1) ?: return emptyList()
+        return Regex("""\{"i":(\d+),"h":(\d+),"bw":(\d+)\}""").findAll(inner).map { match ->
+            WebVideoQuality(
+                level = match.groupValues[1].toIntOrNull() ?: 0,
+                height = match.groupValues[2].toIntOrNull() ?: 0,
+                bitrate = match.groupValues[3].toIntOrNull() ?: 0,
+            )
+        }.toList()
+    }
+
+    private fun handleStatusPush(json: String) {
+        val error = when {
+            json.contains("\"error\":null") -> null
+            else -> Regex(""""error":"([^"]*)"""").find(json)?.groupValues?.get(1)
+        }
+        val loading = json.contains("\"loading\":true")
+        val status = when {
+            error != null -> error
+            loading -> "Загрузка видео…"
+            else -> "Видео воспроизводится внутри приложения"
+        }
+        onStatus(status)
+        if (error != null) {
+            lastState.updateAndGet { it.copy(error = error, loading = false, hasVideo = false) }
+        }
+    }
+
+    private fun eval(expr: String) {
+        // Queue commands until the player page has finished loading, so the first load() call
+        // is never executed against about:blank and lost.
+        if (!pageLoaded) {
+            pendingEval.add(expr)
+            return
+        }
+        evalNow(expr)
+    }
+
+    private fun evalNow(expr: String) {
+        val b = browser ?: return
+        val url = pageUrl ?: "about:blank"
+        SwingUtilities.invokeLater { b.executeJavaScript(expr, url, 0) }
+    }
+
+    private fun disposeBrowser() {
+        val b = browser
+        val c = client
+        browser = null
+        client = null
+        started = false
+        pageLoaded = false
+        navigationRequested = false
+        pendingEval.clear()
+        if (b != null) {
+            SwingUtilities.invokeLater {
+                runCatching { container.remove(b.uiComponent) }
+                runCatching { b.close(true) }
+            }
+        }
+        if (c != null) {
+            SwingUtilities.invokeLater { runCatching { c.dispose() } }
+        }
+    }
+
+    private fun ensureApp(): CefApp {
+        synchronized(companionLock) {
+            existingApp?.let { return it }
+            val home = File(System.getProperty("user.home"), ".pupu-watch")
+            val bundle = File(home, "jcef-bundle")
+            val cache = resolveCacheDir(home).absolutePath
+            val builder = CefAppBuilder()
+            builder.setInstallDir(bundle)
+            builder.setProgressHandler(IProgressHandler { state, percent ->
+                val text = when {
+                    state.name.contains("DOWNLOAD") -> "Загрузка встроенного браузера… ${"%.0f".format(percent)}%"
+                    state.name.contains("EXTRACT") -> "Распаковка встроенного браузера…"
+                    else -> "Инициализация встроенного браузера…"
+                }
+                onStatus(text)
+            })
+            builder.addJcefArgs("--autoplay-policy=no-user-gesture-required")
+            val settings = builder.getCefSettings()
+            settings.root_cache_path = cache
+            settings.windowless_rendering_enabled = false
+            val app = builder.build()
+            existingApp = app
+            return app
+        }
+    }
+
+    private fun jsonString(value: String): String = buildString(value.length + 2) {
+        append('"')
+        value.forEach { ch ->
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) append("\\u").append(ch.code.toString(16).padStart(4, '0')) else append(ch)
+            }
+        }
+        append('"')
+    }
+
+    companion object {
+        private val companionLock = Any()
+        @Volatile private var existingApp: CefApp? = null
+    }
+}

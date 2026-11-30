@@ -2,16 +2,32 @@ import { envelope, PROTOCOL, validateEnvelope } from './protocol.mjs';
 import { RoomRegistry } from './room-registry.mjs';
 import { normalizeRoomSettings, RoomRuleViolation } from './room-engine.mjs';
 import { AUTH_CHALLENGE_TTL_MS, createAuthChallenge, validateHelloIdentity, verifyAuthProof } from './auth.mjs';
+import { ChatStore, ChatValidationError, requireChatPermission } from './chat.mjs';
+import { PlaybackRoom, PlaybackValidationError } from './playback.mjs';
 
 export class ConnectionHub {
   #connections = new Set();
   #rooms;
+  #chat;
+  #playback;
 
-  constructor({ now = () => Date.now() } = {}) {
+  constructor({ now = () => Date.now(), recoveryCodec = null } = {}) {
+    this.#chat = new ChatStore();
+    this.#playback = new Map();
     this.#rooms = new RoomRegistry({
       now,
+      recoveryCodec,
       onMutation: (mutation) => this.#broadcastRoomMutation(mutation),
     });
+  }
+
+  #playbackFor(roomId) {
+    let room = this.#playback.get(roomId);
+    if (!room) {
+      room = new PlaybackRoom();
+      this.#playback.set(roomId, room);
+    }
+    return room;
   }
 
   attach(peer) {
@@ -38,14 +54,31 @@ export class ConnectionHub {
 
   heartbeat(nowMs = Date.now()) {
     for (const connection of this.#connections) {
-      if (nowMs - connection.lastSeenAtMs > 45_000) connection.peer.close(1001, 'heartbeat timeout');
-      else connection.peer.ping();
+      if (nowMs - connection.lastSeenAtMs > 45_000) {
+        connection.peer.close(1001, 'heartbeat timeout');
+        continue;
+      }
+      for (const roomId of connection.rooms.keys()) {
+        const recoveryCapsule = this.#recoveryCapsule(roomId);
+        if (recoveryCapsule) connection.peer.sendJson(envelope('room_recovery_capsule', { roomId, recoveryCapsule }));
+      }
+      connection.peer.ping();
     }
   }
 
   #detach(connection) {
     if (!this.#connections.delete(connection)) return;
+    const roomIds = [...connection.rooms.keys()];
     this.#rooms.connectionClosed(connection);
+    if (connection.installationId) {
+      for (const roomId of roomIds) {
+        const playback = this.#playback.get(roomId);
+        if (!playback) continue;
+        const before = JSON.stringify(playback.snapshot().source);
+        playback.ownerLeft(connection.installationId);
+        if (JSON.stringify(playback.snapshot().source) !== before) this.#broadcastPlaybackState(roomId);
+      }
+    }
   }
 
   #onText(connection, raw) {
@@ -81,6 +114,20 @@ export class ConnectionHub {
         case 'room_leave': this.#leaveRoom(connection, message); break;
         case 'room_command': this.#roomCommand(connection, message); break;
         case 'room_snapshot_request': this.#snapshot(connection, message); break;
+        case 'chat_send': this.#chatSend(connection, message); break;
+        case 'chat_history_request': this.#chatHistoryRequest(connection, message); break;
+        case 'playback_start': this.#playbackStart(connection, message); break;
+        case 'playback_stop': this.#playbackStop(connection, message); break;
+        case 'playback_command': this.#playbackCommand(connection, message); break;
+        case 'playback_claim': this.#playbackClaim(connection, message); break;
+        case 'playback_transfer': this.#playbackTransfer(connection, message); break;
+        case 'playback_queue_add': this.#playbackQueueAdd(connection, message); break;
+        case 'playback_queue_remove': this.#playbackQueueRemove(connection, message); break;
+        case 'playback_queue_move': this.#playbackQueueMove(connection, message); break;
+        case 'playback_queue_next': this.#playbackQueueNext(connection, message); break;
+        case 'playback_suggest': this.#playbackSuggest(connection, message); break;
+        case 'playback_suggestion_action': this.#playbackSuggestionAction(connection, message); break;
+        case 'playback_request': this.#playbackRequest(connection, message); break;
         default:
           connection.peer.sendJson(envelope('error', {
             code: 'UNSUPPORTED_MESSAGE', message: `Unsupported message type: ${message.type}`,
@@ -150,6 +197,7 @@ export class ConnectionHub {
       features: [
         'room-core-v1', 'reconnect-v1', 'room-replication-v1', 'installation-proof-v1',
         'room-privacy-v1', 'room-admission-v1', 'room-invite-v1', 'room-template-permissions-v1',
+        'client-carried-room-recovery-v1', 'chat-v1', 'playback-v1', 'screen-share-v1', 'local-file-v1',
       ],
     }, message.messageId));
   }
@@ -172,7 +220,10 @@ export class ConnectionHub {
       permissions: payload.permissions ?? null,
     });
     connection.peer.sendJson(envelope('room_created', { roomId: state.id, revision: state.revision }, message.messageId));
-    connection.peer.sendJson(envelope('room_snapshot', { room: state }));
+    connection.peer.sendJson(envelope('room_snapshot', this.#snapshotPayload(state.id, state)));
+    this.#sendChatHistory(connection, state.id);
+    this.#sendPlaybackState(connection, state.id);
+    this.#appendAndBroadcastSystemMessage(state.id, `${payload.nickname} создал(а) комнату`);
   }
 
   #joinRoom(connection, message) {
@@ -186,6 +237,7 @@ export class ConnectionHub {
       nickname: payload.nickname,
       password: typeof payload.password === 'string' ? payload.password : null,
       inviteToken: typeof payload.inviteToken === 'string' ? payload.inviteToken : null,
+      recoveryCapsule: typeof payload.recoveryCapsule === 'string' ? payload.recoveryCapsule : null,
       connection,
     });
     if (result.status === 'PENDING') {
@@ -199,7 +251,12 @@ export class ConnectionHub {
       return;
     }
     connection.peer.sendJson(envelope('room_joined', { roomId: payload.roomId, revision: result.state.revision }, message.messageId));
-    connection.peer.sendJson(envelope('room_snapshot', { room: result.state }));
+    connection.peer.sendJson(envelope('room_snapshot', this.#snapshotPayload(payload.roomId, result.state)));
+    this.#sendChatHistory(connection, payload.roomId);
+    this.#sendPlaybackState(connection, payload.roomId);
+    this.#playbackFor(payload.roomId).ownerReturned(connection.installationId);
+    this.#broadcastPlaybackState(payload.roomId);
+    this.#appendAndBroadcastSystemMessage(payload.roomId, `${payload.nickname} вошёл(ла) в комнату`);
   }
 
   #admissionDecision(connection, message) {
@@ -225,7 +282,12 @@ export class ConnectionHub {
         revision: result.state.revision,
         requestId: payload.requestId,
       }));
-      result.applicantConnection.peer.sendJson(envelope('room_snapshot', { room: result.state }));
+      result.applicantConnection.peer.sendJson(envelope('room_snapshot', this.#snapshotPayload(payload.roomId, result.state)));
+      this.#sendChatHistory(result.applicantConnection, payload.roomId);
+      this.#sendPlaybackState(result.applicantConnection, payload.roomId);
+      this.#playbackFor(payload.roomId).ownerReturned(result.applicantConnection.installationId);
+      this.#broadcastPlaybackState(payload.roomId);
+      this.#appendAndBroadcastSystemMessage(payload.roomId, `${result.request.nickname} вошёл(ла) в комнату`);
     } else {
       result.applicantConnection.peer.sendJson(envelope('room_join_rejected', {
         roomId: payload.roomId,
@@ -246,10 +308,13 @@ export class ConnectionHub {
     const payload = message.payload ?? {};
     requireId(payload.roomId, 'roomId');
     const token = this.#rooms.createInvite({ roomId: payload.roomId, connection });
+    const recoveryCapsule = this.#recoveryCapsule(payload.roomId);
     connection.peer.sendJson(envelope('room_invite_created', {
       roomId: payload.roomId,
       inviteToken: token,
+      recoveryCapsule,
     }, message.messageId));
+    this.#broadcastRecoveryCapsule(payload.roomId, recoveryCapsule);
   }
 
   #setPassword(connection, message) {
@@ -270,16 +335,34 @@ export class ConnectionHub {
     const payload = message.payload ?? {};
     requireId(payload.roomId, 'roomId');
     requireId(payload.participantId, 'participantId');
-    const result = this.#rooms.resume({ roomId: payload.roomId, participantId: payload.participantId, connection });
+    const result = this.#rooms.resume({
+      roomId: payload.roomId, participantId: payload.participantId,
+      recoveryCapsule: typeof payload.recoveryCapsule === 'string' ? payload.recoveryCapsule : null,
+      connection,
+    });
     connection.peer.sendJson(envelope('room_resumed', { roomId: payload.roomId, revision: result.state.revision }, message.messageId));
+    this.#sendChatHistory(connection, payload.roomId);
+    this.#sendPlaybackState(connection, payload.roomId);
+    this.#playbackFor(payload.roomId).ownerReturned(connection.installationId);
+    this.#broadcastPlaybackState(payload.roomId);
   }
 
   #leaveRoom(connection, message) {
     const payload = message.payload ?? {};
     requireId(payload.roomId, 'roomId');
     requireId(payload.participantId, 'participantId');
+    const nickname = this.#rooms.get(payload.roomId)?.participants?.[payload.participantId]?.nickname;
     const result = this.#rooms.leave({ roomId: payload.roomId, participantId: payload.participantId, connection });
-    connection.peer.sendJson(envelope('room_left', { roomId: payload.roomId, revision: result.state.revision }, message.messageId));
+    connection.peer.sendJson(envelope('room_left', {
+      roomId: payload.roomId, revision: result.state.revision, recoveryCapsule: this.#recoveryCapsule(payload.roomId),
+    }, message.messageId));
+    if (connection.installationId) {
+      const playback = this.#playbackFor(payload.roomId);
+      const before = JSON.stringify(playback.snapshot().source);
+      playback.ownerLeft(connection.installationId);
+      if (JSON.stringify(playback.snapshot().source) !== before) this.#broadcastPlaybackState(payload.roomId);
+    }
+    if (nickname) this.#appendAndBroadcastSystemMessage(payload.roomId, `${nickname} покинул(а) комнату`);
   }
 
   #roomCommand(connection, message) {
@@ -289,6 +372,12 @@ export class ConnectionHub {
     const targetParticipantId = command?.targetParticipantId;
     const removedConnection = (command?.type === 'kick' || command?.type === 'ban') && typeof targetParticipantId === 'string'
       ? this.#rooms.connectionForParticipant(payload.roomId, targetParticipantId)
+      : null;
+    const targetNickname = (command?.type === 'kick' || command?.type === 'ban') && typeof targetParticipantId === 'string'
+      ? this.#rooms.get(payload.roomId)?.participants?.[targetParticipantId]?.nickname
+      : null;
+    const targetInstallationId = (command?.type === 'kick' || command?.type === 'ban') && typeof targetParticipantId === 'string'
+      ? this.#rooms.get(payload.roomId)?.participants?.[targetParticipantId]?.installationId
       : null;
     const result = this.#rooms.command({
       roomId: payload.roomId,
@@ -305,16 +394,203 @@ export class ConnectionHub {
         reason: command.type === 'ban' ? 'BANNED' : 'KICKED',
       }));
     }
+    if (targetNickname) {
+      const verb = command.type === 'ban' ? 'заблокирован(а)' : 'исключён(а)';
+      this.#appendAndBroadcastSystemMessage(payload.roomId, `${targetNickname} ${verb}`);
+    }
+    if (targetInstallationId) {
+      const playback = this.#playbackFor(payload.roomId);
+      const before = JSON.stringify(playback.snapshot().source);
+      playback.ownerLeft(targetInstallationId);
+      if (JSON.stringify(playback.snapshot().source) !== before) this.#broadcastPlaybackState(payload.roomId);
+    }
+  }
+
+  #chatSend(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    if (!connection.rooms.has(payload.roomId)) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
+    const state = this.#rooms.snapshotFor(payload.roomId);
+    const kind = payload.kind === 'image' ? 'image' : 'text';
+    const permission = kind === 'image' ? 'SEND_IMAGES' : 'CHAT';
+    requireChatPermission(state, connection.installationId, permission);
+    const nickname = state.participants[connection.rooms.get(payload.roomId)]?.nickname ?? 'Участник';
+    const chatMessage = kind === 'image'
+      ? this.#chat.createImage({
+        roomId: payload.roomId, installationId: connection.installationId, nickname,
+        imageUrl: payload.imageUrl, width: payload.width, height: payload.height,
+      })
+      : this.#chat.createText({
+        roomId: payload.roomId, installationId: connection.installationId, nickname, text: payload.text,
+      });
+    this.#chat.append(payload.roomId, chatMessage);
+    this.#broadcastChatMessage(payload.roomId, chatMessage);
+  }
+
+  #chatHistoryRequest(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    if (!connection.rooms.has(payload.roomId)) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
+    this.#sendChatHistory(connection, payload.roomId);
+  }
+
+  #sendChatHistory(connection, roomId) {
+    connection.peer.sendJson(envelope('chat_history', {
+      roomId,
+      messages: this.#chat.history(roomId),
+    }));
+  }
+
+  #broadcastChatMessage(roomId, chatMessage) {
+    let connections;
+    try { connections = this.#rooms.connectionsFor(roomId); }
+    catch { return; }
+    for (const connection of connections) {
+      connection.peer.sendJson(envelope('chat_message', { roomId, message: chatMessage }));
+    }
+  }
+
+  #appendAndBroadcastSystemMessage(roomId, text) {
+    try {
+      const message = this.#chat.createSystem({ roomId, text });
+      this.#chat.append(roomId, message);
+      this.#broadcastChatMessage(roomId, message);
+    } catch {}
+  }
+
+  #playbackContext(connection, payload) {
+    requireId(payload.roomId, 'roomId');
+    if (!connection.rooms.has(payload.roomId)) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
+    const state = this.#rooms.snapshotFor(payload.roomId);
+    const participantId = connection.rooms.get(payload.roomId);
+    const nickname = state.participants[participantId]?.nickname ?? 'Участник';
+    return { state, nickname };
+  }
+
+  #playbackStart(connection, message) {
+    const payload = message.payload ?? {};
+    const { state, nickname } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).start(state, connection.installationId, nickname, payload.url, payload.title, undefined, payload.localFile ?? null);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackStop(connection, message) {
+    const payload = message.payload ?? {};
+    const { state } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).stop(state, connection.installationId);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackCommand(connection, message) {
+    const payload = message.payload ?? {};
+    const { state } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).command(state, connection.installationId, payload.action, {
+      positionMs: Number.isInteger(payload.positionMs) ? payload.positionMs : null,
+      rate: typeof payload.rate === 'number' ? payload.rate : null,
+    });
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackClaim(connection, message) {
+    const payload = message.payload ?? {};
+    const { nickname } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).claim(connection.installationId, nickname);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackTransfer(connection, message) {
+    const payload = message.payload ?? {};
+    const { state } = this.#playbackContext(connection, payload);
+    const target = payload.targetInstallationId;
+    if (typeof target !== 'string' || target.length < 1) throw new RoomRuleViolation('BAD_REQUEST', 'targetInstallationId is required');
+    const foundTarget = Object.values(state.participants).find((p) => p.installationId === target);
+    if (!foundTarget) throw new RoomRuleViolation('BAD_REQUEST', 'Target participant not found');
+    this.#playbackFor(payload.roomId).transfer(connection.installationId, target, foundTarget.nickname);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackQueueAdd(connection, message) {
+    const payload = message.payload ?? {};
+    const { state } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).queueAdd(state, connection.installationId, payload.url, payload.title);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackQueueRemove(connection, message) {
+    const payload = message.payload ?? {};
+    this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).queueRemove(connection.installationId, payload.queueItemId);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackQueueMove(connection, message) {
+    const payload = message.payload ?? {};
+    this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).queueMove(connection.installationId, payload.queueItemId, payload.toIndex);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackQueueNext(connection, message) {
+    const payload = message.payload ?? {};
+    const { nickname } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).queueNext(connection.installationId, nickname);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackSuggest(connection, message) {
+    const payload = message.payload ?? {};
+    const { state, nickname } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).suggest(state, connection.installationId, nickname, payload.url, payload.title);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackSuggestionAction(connection, message) {
+    const payload = message.payload ?? {};
+    const { nickname } = this.#playbackContext(connection, payload);
+    this.#playbackFor(payload.roomId).suggestionAction(connection.installationId, nickname, payload.suggestionId, payload.action);
+    this.#broadcastPlaybackState(payload.roomId);
+  }
+
+  #playbackRequest(connection, message) {
+    const payload = message.payload ?? {};
+    this.#playbackContext(connection, payload);
+    this.#sendPlaybackState(connection, payload.roomId);
+  }
+
+  #sendPlaybackState(connection, roomId) {
+    connection.peer.sendJson(envelope('playback_state', {
+      roomId,
+      playback: this.#playbackFor(roomId).snapshot(),
+    }));
+  }
+
+  #broadcastPlaybackState(roomId) {
+    let connections;
+    try { connections = this.#rooms.connectionsFor(roomId); }
+    catch { return; }
+    const encoded = envelope('playback_state', {
+      roomId,
+      playback: this.#playbackFor(roomId).snapshot(),
+    });
+    for (const connection of connections) {
+      connection.peer.sendJson(encoded);
+    }
   }
 
   #snapshot(connection, message) {
     const payload = message.payload ?? {};
     requireId(payload.roomId, 'roomId');
     if (!connection.rooms.has(payload.roomId)) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
-    connection.peer.sendJson(envelope('room_snapshot', { room: this.#rooms.snapshotFor(payload.roomId) }, message.messageId));
+    const state = this.#rooms.snapshotFor(payload.roomId);
+    connection.peer.sendJson(envelope('room_snapshot', this.#snapshotPayload(payload.roomId, state), message.messageId));
   }
 
   #broadcastRoomMutation({ roomId, events, state }) {
+    if (state.lifecycle === 'DESTROYED') {
+      this.#chat.clear(roomId);
+      this.#playback.get(roomId)?.clear();
+      this.#playback.delete(roomId);
+    }
     let connections;
     try { connections = this.#rooms.connectionsFor(roomId); }
     catch { return; }
@@ -324,12 +600,34 @@ export class ConnectionHub {
         revision: state.revision,
         events,
       }));
-      connection.peer.sendJson(envelope('room_snapshot', { room: state }));
+      connection.peer.sendJson(envelope('room_snapshot', this.#snapshotPayload(roomId, state)));
     }
   }
 
+  #recoveryCapsule(roomId) {
+    try { return this.#rooms.recoveryCapsuleFor(roomId); }
+    catch { return null; }
+  }
+
+  #broadcastRecoveryCapsule(roomId, capsule = this.#recoveryCapsule(roomId)) {
+    if (!capsule) return;
+    let connections;
+    try { connections = this.#rooms.connectionsFor(roomId); }
+    catch { return; }
+    for (const connection of connections) {
+      connection.peer.sendJson(envelope('room_recovery_capsule', { roomId, recoveryCapsule: capsule }));
+    }
+  }
+
+  #snapshotPayload(roomId, state) {
+    const payload = { room: state };
+    const recoveryCapsule = this.#recoveryCapsule(roomId);
+    if (recoveryCapsule) payload.recoveryCapsule = recoveryCapsule;
+    return payload;
+  }
+
   #sendOperationError(connection, request, error) {
-    const known = error instanceof RoomRuleViolation;
+    const known = error instanceof RoomRuleViolation || error instanceof ChatValidationError || error instanceof PlaybackValidationError;
     connection.peer.sendJson(envelope('error', {
       code: known ? error.code : 'INTERNAL_ERROR',
       message: known ? error.message : 'Internal server error',

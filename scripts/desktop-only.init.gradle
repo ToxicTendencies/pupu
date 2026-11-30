@@ -1,0 +1,9 @@
+beforeSettings {
+    def rootDir = new File(rootDir?.parentFile?.parentFile ?: settingsDir.absolutePath)
+}
+settingsEvaluated { settings ->
+    settings.rootProject.children.clear()
+    ["core", "client-common", "desktop"].each { name ->
+        settings.include(name)
+    }
+}

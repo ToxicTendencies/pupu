@@ -3,16 +3,26 @@ package app.pupu.watch.client
 import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.RoomId
+import app.pupu.watch.core.chat.ChatMessage
+import app.pupu.watch.core.chat.ChatWireCodec
 import app.pupu.watch.core.identity.GuestProfile
 import app.pupu.watch.core.identity.IdentityService
 import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.invite.RoomLocator
 import app.pupu.watch.core.network.*
 import app.pupu.watch.core.network.lan.*
+import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.LocalMediaServer
+import app.pupu.watch.core.playback.MediaSource
+import app.pupu.watch.core.playback.localFileToken
+import app.pupu.watch.core.playback.PlaybackRuleViolation
+import app.pupu.watch.core.playback.PlaybackState
+import app.pupu.watch.core.playback.PlaybackWireCodec
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.rights.PermissionPolicy
 import app.pupu.watch.core.room.*
 import app.pupu.watch.core.storage.FileIdentityStore
+import app.pupu.watch.core.storage.FileRecoveryCapsuleStore
 import java.io.File
 import java.net.InetAddress
 import java.util.UUID
@@ -43,6 +53,11 @@ data class ClientUiState(
     val localRooms: List<DiscoveredLanRoom> = emptyList(),
     val pendingRequests: List<PendingJoinRequestUi> = emptyList(),
     val awaitingApproval: Boolean = false,
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val playback: PlaybackState? = null,
+    val screenShareActive: Boolean = false,
+    val remoteControllerId: String? = null,
+    val remoteControlsLocal: Boolean = false,
     val error: String? = null,
 )
 
@@ -53,10 +68,13 @@ class RoomClientController(
     private val identityService: IdentityService = IdentityService(),
 ) : AutoCloseable {
     private val identityStore = FileIdentityStore(File(dataDirectory, "identity.properties"))
+    private val recoveryCapsuleStore = FileRecoveryCapsuleStore(File(dataDirectory, "room-recovery"))
     private val preferencesStore = FileClientPreferencesStore(File(dataDirectory, "preferences.properties"))
+    private val playerPreferencesStore = FilePlayerPreferencesStore(File(dataDirectory, "player.properties"))
     @Volatile var identity: LocalIdentity = identityStore.load() ?: identityService.createInstallation(GuestProfile("Гость")).also(identityStore::save)
         private set
     @Volatile private var newRoomTemplate: NewRoomTemplate = preferencesStore.load()
+    @Volatile private var playerPreferences: PlayerPreferences = playerPreferencesStore.load()
     private val listeners = CopyOnWriteArrayList<ClientStateListener>()
     private val stateRef = AtomicReference(ClientUiState(profile = identity.profile, newRoomTemplate = newRoomTemplate))
     private val worker = Executors.newCachedThreadPool { r -> Thread(r, "pupu-client-worker").also { it.isDaemon = true } }
@@ -72,6 +90,11 @@ class RoomClientController(
     @Volatile private var lanClientParticipantId: ParticipantId? = null
     @Volatile private var lanAdmissionSecrets: RoomAdmissionSecrets = RoomAdmissionSecrets()
     @Volatile private var lastPendingRefreshRevision: Long = -1L
+
+    // Owner-side sharing of a local file (§121): one HTTP server per app, one live share at a time.
+    private val localMediaLock = Any()
+    @Volatile private var localMedia: LocalMediaServer? = null
+    @Volatile private var sharedFileToken: String? = null
 
     fun state(): ClientUiState = stateRef.get()
 
@@ -101,6 +124,15 @@ class RoomClientController(
         publish { it.copy(newRoomTemplate = normalized, statusText = "Шаблон новых комнат сохранён", error = null) }
     }
 
+    /** Viewer-local player settings (volume, subtitles, their appearance). Never published. */
+    fun playerPreferences(): PlayerPreferences = playerPreferences
+
+    fun updatePlayerPreferences(transform: (PlayerPreferences) -> PlayerPreferences) {
+        val next = transform(playerPreferences).let { it.copy(volume = it.normalizedVolume()) }
+        playerPreferences = next
+        runCatching { playerPreferencesStore.save(next) }
+    }
+
     fun startLanDiscovery() {
         if (browser != null) return
         browser = LanRoomBrowser { discovered ->
@@ -117,7 +149,7 @@ class RoomClientController(
             leaveCurrentInternal()
             val roomId = RoomLocator.newRoomId()
             val participantId = "p_${UUID.randomUUID()}"
-            val session = newInternetSession(roomId, participantId)
+            val session = newInternetSession(roomId, participantId, rejoinPassword = password)
             internet = session
             val outcome = session.beginEntry(
                 InternetRoomEntry.CREATE,
@@ -152,11 +184,12 @@ class RoomClientController(
             leaveCurrentInternal()
             val parsed = RoomLocator.parse(codeOrLink)
             val participantId = "p_${UUID.randomUUID()}"
-            val session = newInternetSession(parsed.roomId, participantId)
+            val invite = inviteTokenOverride ?: parsed.inviteToken
+            val session = newInternetSession(parsed.roomId, participantId, rejoinPassword = password, rejoinInviteToken = invite)
             internet = session
             when (val outcome = session.beginEntry(
                 InternetRoomEntry.JOIN,
-                joinOptions = InternetRoomJoinOptions(password, inviteTokenOverride ?: parsed.inviteToken),
+                joinOptions = InternetRoomJoinOptions(password, invite),
             )) {
                 is InternetRoomEntryOutcome.Joined -> {
                     publish { it.copy(
@@ -184,7 +217,7 @@ class RoomClientController(
                                 publish { it.copy(room = joined.room, awaitingApproval = false, statusText = "Подключено") }
                                 refreshPendingIfAdmin(joined.room)
                             }
-                            .onFailure { error -> publishError(error.message ?: "Вход отклонён") }
+                            .onFailure { error -> publishError(userFacingError(error)) }
                     }
                 }
             }
@@ -216,6 +249,10 @@ class RoomClientController(
                     publish { current -> current.copy(pendingRequests = current.pendingRequests + request.toUi()) }
                 },
                 stateListener = LanRoomStateListener(::publishRoom),
+                // The host device has no client socket to itself: route every chat
+                // broadcast through the normal LAN message path so the local UI sees
+                // messages from other participants (dedup by id covers local echoes).
+                chatListener = LanRoomChatListener(::handleLanMessage),
             )
             host.start()
             val advertiser = LanRoomAdvertiser({ host.advertisement() }).also { it.start() }
@@ -312,6 +349,270 @@ class RoomClientController(
     fun setAccessMode(value: RoomAccessMode) = sendRoomCommand(mapOf("type" to "set_access_mode", "accessMode" to value.name))
     fun setManualApproval(required: Boolean) = sendRoomCommand(mapOf("type" to "set_manual_approval", "required" to required))
 
+    fun sendChatText(text: String) {
+        val normalized = text.trim()
+        if (normalized.isEmpty()) return
+        runAsync("Отправляем…", keepRoom = true) {
+            val room = requireNotNull(state().room) { "Нет активной комнаты" }
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.sendChatText(normalized) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> {
+                    val host = lanHost ?: error("Нет LAN-хоста")
+                    val message = host.sendChatTextLocal(normalized)
+                    publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, message)) }
+                }
+                ActiveTransport.LAN_CLIENT -> lanSession?.sendChatText(normalized) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun sendChatImage(imageUrl: String, width: Int? = null, height: Int? = null) {
+        if (imageUrl.isBlank()) return
+        runAsync("Отправляем изображение…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.sendChatImage(imageUrl, width, height) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> {
+                    val host = lanHost ?: error("Нет LAN-хоста")
+                    val message = host.sendChatImageLocal(imageUrl, width, height)
+                    publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, message)) }
+                }
+                ActiveTransport.LAN_CLIENT -> lanSession?.sendChatImage(imageUrl, width, height) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun requestChatHistory() {
+        runAsync("Загружаем историю…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.requestChatHistory() ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publish { it.copy(chatMessages = lanHost?.chatHistory() ?: it.chatMessages) }
+                ActiveTransport.LAN_CLIENT -> lanSession?.requestChatHistory() ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    /**
+     * «Обновить подключение»: доказывает, что комната действительно держится на сервере, и заново
+     * читает всё, что видит интерфейс, — снимок комнаты, историю чата, воспроизведение и заявки на
+     * вход. Молча умерший сокет переподключается автоматически. Из комнаты выходить не нужно:
+     * именно это раньше заставляло пересоздавать комнату после сна устройства.
+     */
+    fun refreshConnection() {
+        runAsync("Обновляем подключение…", keepRoom = true) {
+            val transport = state().activeTransport
+            val refreshed = when (transport) {
+                ActiveTransport.INTERNET -> internet?.refresh() ?: false
+                ActiveTransport.LAN_HOST -> {
+                    lanHost?.snapshot()?.let { room -> publish { it.copy(room = room) } }
+                    lanHost?.chatHistory()?.let { history -> publish { it.copy(chatMessages = history) } }
+                    publishPlayback(lanHost?.playbackState())
+                    true
+                }
+                ActiveTransport.LAN_CLIENT -> lanSession?.refresh() ?: false
+                ActiveTransport.NONE -> false
+            }
+            when {
+                transport == ActiveTransport.NONE -> publish { it.copy(statusText = "Нет активной комнаты") }
+                refreshed -> {
+                    val room = state().room
+                    if (room != null) {
+                        // Admins also re-pull the join requests; guests would get ADMIN_REQUIRED.
+                        refreshPendingIfAdmin(room)
+                        publish { it.copy(statusText = "Соединение проверено · состояние обновлено", error = null) }
+                    } else {
+                        publish { it.copy(statusText = "Соединение проверено", error = null) }
+                    }
+                }
+                // The transport is being rebuilt; its state listener reports the progress.
+                else -> publish { it.copy(statusText = "Переподключение…") }
+            }
+        }
+    }
+
+    fun startPlayback(url: String, title: String? = null, localFile: LocalFileShare? = null) {
+        runAsync("Запускаем источник…", keepRoom = true) { startPlaybackNow(url, title, localFile) }
+    }
+
+    /**
+     * Publishes [source] from **this device** as the room's playback source (master-spec §121).
+     * The room only receives a descriptor and an address pointing back at this machine — the bytes
+     * are never relayed through the backend, viewers read them straight from the owner.
+     */
+    fun startLocalFilePlayback(source: MediaSource, name: String, mime: String = source.contentType) {
+        runAsync("Запускаем файл…", keepRoom = true) {
+            if (state().activeTransport == ActiveTransport.NONE) error("Нет активной комнаты")
+            revokeLocalFileShare()
+            val url = localMediaServer().share(source)
+            val token = localFileToken(url) ?: run {
+                revokeLocalFileShare()
+                error("Не удалось опубликовать файл")
+            }
+            sharedFileToken = token
+            startPlaybackNow(                url = url,
+                title = name,
+                localFile = LocalFileShare(fileId = token, name = name, sizeBytes = source.length, mime = mime),
+            )
+        }
+    }
+
+    private fun startPlaybackNow(url: String, title: String?, localFile: LocalFileShare?) {
+        when (state().activeTransport) {
+            ActiveTransport.INTERNET -> internet?.startPlayback(url, title, localFile) ?: error("Нет интернет-комнаты")
+            ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.startPlaybackLocal(url, title, localFile))
+            ActiveTransport.LAN_CLIENT -> lanSession?.startPlayback(url, title, localFile) ?: error("Нет LAN-соединения")
+            ActiveTransport.NONE -> error("Нет активной комнаты")
+        }
+    }
+
+    private fun localMediaServer(): LocalMediaServer = synchronized(localMediaLock) {
+        localMedia ?: LocalMediaServer().start().also { localMedia = it }
+    }
+
+    /** Stops serving this device's file (§57): viewers lose the bytes as soon as we stop. */
+    private fun revokeLocalFileShare() {
+        val server: LocalMediaServer?
+        val token: String?
+        synchronized(localMediaLock) {
+            server = localMedia
+            token = sharedFileToken
+            sharedFileToken = null
+        }
+        if (server != null && token != null) runCatching { server.revoke(token) }
+    }
+
+    private fun shutdownLocalMedia() {
+        synchronized(localMediaLock) {
+            sharedFileToken = null
+            localMedia?.let { runCatching { it.close() } }
+            localMedia = null
+        }
+    }
+
+    fun stopPlayback() {
+        runAsync("Останавливаем…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.stopPlayback() ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.stopPlaybackLocal())
+                ActiveTransport.LAN_CLIENT -> lanSession?.stopPlayback() ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+            revokeLocalFileShare()
+        }
+    }
+
+    fun playbackCommand(action: String, positionMs: Long? = null, rate: Double? = null) {
+        runAsync("Отправляем команду…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.playbackCommand(action, positionMs, rate) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.playbackCommandLocal(action, positionMs, rate))
+                ActiveTransport.LAN_CLIENT -> lanSession?.playbackCommand(action, positionMs, rate) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun claimPlayback() {
+        runAsync("Берём управление…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.claimPlayback() ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.claimPlaybackLocal())
+                ActiveTransport.LAN_CLIENT -> lanSession?.claimPlayback() ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun transferPlayback(target: InstallationId) {
+        runAsync("Передаём управление…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.transferPlayback(target) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.transferPlaybackLocal(target))
+                ActiveTransport.LAN_CLIENT -> lanSession?.transferPlayback(target) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun addToPlaybackQueue(url: String, title: String? = null) {
+        runAsync("Добавляем в очередь…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.addToPlaybackQueue(url, title) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.addToPlaybackQueueLocal(url, title))
+                ActiveTransport.LAN_CLIENT -> lanSession?.addToPlaybackQueue(url, title) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun removeFromPlaybackQueue(queueItemId: String) {
+        runAsync("Убираем из очереди…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.removeFromPlaybackQueue(queueItemId) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.removeFromPlaybackQueueLocal(queueItemId))
+                ActiveTransport.LAN_CLIENT -> lanSession?.removeFromPlaybackQueue(queueItemId) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun moveInPlaybackQueue(queueItemId: String, toIndex: Int) {
+        runAsync("Переставляем очередь…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.moveInPlaybackQueue(queueItemId, toIndex) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.moveInPlaybackQueueLocal(queueItemId, toIndex))
+                ActiveTransport.LAN_CLIENT -> lanSession?.moveInPlaybackQueue(queueItemId, toIndex) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun playbackQueueNext() {
+        runAsync("Следующий в очереди…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.playbackQueueNext() ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.playbackQueueNextLocal())
+                ActiveTransport.LAN_CLIENT -> lanSession?.playbackQueueNext() ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun suggestPlayback(url: String, title: String? = null) {
+        runAsync("Предлагаем…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.suggestPlayback(url, title) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.suggestPlaybackLocal(url, title))
+                ActiveTransport.LAN_CLIENT -> lanSession?.suggestPlayback(url, title) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun playbackSuggestionAction(suggestionId: String, action: String) {
+        runAsync("Обрабатываем предложение…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.playbackSuggestionAction(suggestionId, action) ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.playbackSuggestionActionLocal(suggestionId, action))
+                ActiveTransport.LAN_CLIENT -> lanSession?.playbackSuggestionAction(suggestionId, action) ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
+    fun requestPlaybackState() {
+        runAsync("Запрашиваем состояние…", keepRoom = true) {
+            when (state().activeTransport) {
+                ActiveTransport.INTERNET -> internet?.requestPlaybackState() ?: error("Нет интернет-комнаты")
+                ActiveTransport.LAN_HOST -> publishPlayback(lanHost?.playbackState())
+                ActiveTransport.LAN_CLIENT -> lanSession?.requestPlaybackState() ?: error("Нет LAN-соединения")
+                ActiveTransport.NONE -> error("Нет активной комнаты")
+            }
+        }
+    }
+
     fun setRoomPassword(password: String?) {
         runAsync("Сохраняем пароль…", keepRoom = true) {
             when (state().activeTransport) {
@@ -328,6 +629,48 @@ class RoomClientController(
             }
             refreshActiveRoom()
         }
+    }
+
+    fun shareScreen(installationId: InstallationId, screenShareId: String, sourceType: String, sourceId: String?) {
+        sendRoomCommand(mapOf(
+            "type" to "share_screen",
+            "installationId" to installationId.value,
+            "screenShareId" to screenShareId,
+            "sourceType" to sourceType,
+            "sourceId" to sourceId,
+        ))
+    }
+
+    fun stopShareScreen(installationId: InstallationId) {
+        sendRoomCommand(mapOf("type" to "stop_share_screen", "installationId" to installationId.value))
+    }
+
+    fun sendCursorPosition(x: Double, y: Double) {
+        sendRoomCommand(mapOf(
+            "type" to "cursor_position",
+            "installationId" to identity.installationId.value,
+            "x" to x,
+            "y" to y,
+        ))
+    }
+
+    fun sendMouseClick(x: Double, y: Double, button: String, clickCount: Int) {
+        sendRoomCommand(mapOf(
+            "type" to "mouse_click",
+            "installationId" to identity.installationId.value,
+            "x" to x,
+            "y" to y,
+            "button" to button,
+            "clickCount" to clickCount,
+        ))
+    }
+
+    fun sendKeyboardInput(keys: List<String>) {
+        sendRoomCommand(mapOf(
+            "type" to "keyboard_input",
+            "installationId" to identity.installationId.value,
+            "keys" to keys,
+        ))
     }
 
     fun createInvite(): String = when (state().activeTransport) {
@@ -377,25 +720,54 @@ class RoomClientController(
         }
     }
 
-    private fun newInternetSession(roomId: RoomId, participantId: String): InternetRoomSession = InternetRoomSession(
+    private fun newInternetSession(
+        roomId: RoomId,
+        participantId: String,
+        rejoinPassword: String? = null,
+        rejoinInviteToken: String? = null,
+    ): InternetRoomSession {
+        // The session is not reachable from its own constructor, so the status text reads the
+        // failure reason through this holder once the session exists.
+        val holder = arrayOfNulls<InternetRoomSession>(1)
+        return InternetRoomSession(
         endpoints = endpoints,
         identity = identity,
+        recoveryStore = recoveryCapsuleStore,
         roomId = roomId,
         participantId = participantId,
         nickname = identity.profile.nickname,
+        rejoinPassword = rejoinPassword,
+        rejoinInviteToken = rejoinInviteToken,
         listener = RoomWireListener(::handleInternetMessage),
         stateListener = ConnectionStateListener { connection ->
+            val reason = holder[0]?.lastFailureReason?.takeIf { it.isNotBlank() }
             val text = when (connection) {
                 ConnectionState.CONNECTING -> "Подключаемся…"
                 ConnectionState.STARTING_BACKEND -> "Запускаем сервер комнаты…"
-                ConnectionState.CONNECTED -> state().statusText
+                ConnectionState.CONNECTED -> {
+                    val current = state()
+                    // Automatic recovery must not leave «Переподключение…» on screen forever, and
+                    // an error captured while the reconnect loop was negotiating must not survive
+                    // the recovery that made it irrelevant.
+                    if (current.statusText in STALE_CONNECTION_TEXT ||
+                        current.statusText.startsWith("Не удалось подключиться") ||
+                        current.error != null
+                    ) "Готово" else current.statusText
+                }
                 ConnectionState.RECONNECTING -> "Переподключение…"
-                ConnectionState.FAILED -> "Не удалось подключиться"
+                ConnectionState.FAILED -> if (reason == null) "Не удалось подключиться" else "Не удалось подключиться: $reason"
                 ConnectionState.DISCONNECTED -> "Отключено"
             }
-            publish { it.copy(connectionState = connection, statusText = text) }
+            publish { current ->
+                current.copy(
+                    connectionState = connection,
+                    statusText = text,
+                    error = if (connection == ConnectionState.CONNECTED) null else current.error,
+                )
+            }
         },
-    )
+        ).also { holder[0] = it }
+    }
 
     private fun handleInternetMessage(message: WireMessage) {
         when (message.type) {
@@ -404,10 +776,36 @@ class RoomClientController(
             "room_join_request" -> message.payload["request"].asObject("request").toPendingUi()?.let { request ->
                 publish { state -> if (state.pendingRequests.any { it.requestId == request.requestId }) state else state.copy(pendingRequests = state.pendingRequests + request) }
             }
+            "chat_history" -> runCatching { ChatWireCodec.decodeHistoryPayload(message.payload) }.onSuccess { history ->
+                publish { it.copy(chatMessages = history) }
+            }
+            "chat_message" -> runCatching { ChatWireCodec.decodeMessagePayload(message.payload) }.onSuccess { chatMessage ->
+                publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, chatMessage)) }
+            }
+            "playback_state" -> runCatching { PlaybackWireCodec.decode(message.payload) }.onSuccess { playback ->
+                publish { clearTransientStatus(it.copy(playback = playback)) }
+            }
+            "screen_share_started" -> {
+                val screenShareId = message.payload["screenShareId"] as? String
+                val controllerId = message.payload["controllerId"] as? String
+                publish { it.copy(screenShareActive = true, remoteControllerId = controllerId) }
+            }
+            "screen_share_stopped" -> publish { it.copy(screenShareActive = false, remoteControllerId = null) }
+            "remote_control_local" -> publish { it.copy(remoteControlsLocal = true) }
+            "remote_control_local_stopped" -> publish { it.copy(remoteControlsLocal = false) }
+            "cursor_position", "mouse_click", "keyboard_input" -> Unit
             "room_removed" -> publishError("Вы были удалены из комнаты")
             "error" -> {
-                val detail = message.payload["message"] as? String
-                if (!detail.isNullOrBlank()) publishError(detail)
+                // While the reconnect loop is negotiating the session on a fresh socket the
+                // backend's answers (INSTALLATION_ALREADY_JOINED, NOT_RECONNECTING, …) are
+                // internal retry signals the session classifies itself. Publishing them replaced
+                // «Переподключение…» with a raw English string (device test 2026-11-30).
+                if (state().connectionState != ConnectionState.RECONNECTING) {
+                    publishError(userFacingError(
+                        message.payload["code"] as? String,
+                        message.payload["message"] as? String,
+                    ))
+                }
             }
         }
     }
@@ -422,6 +820,24 @@ class RoomClientController(
             "room_join_request" -> message["payload"].asObject("payload")["request"].asObject("request").toPendingUi()?.let { request ->
                 publish { state -> if (state.pendingRequests.any { it.requestId == request.requestId }) state else state.copy(pendingRequests = state.pendingRequests + request) }
             }
+            "chat_history" -> runCatching { ChatWireCodec.decodeHistoryPayload(message["payload"].asObject("payload")) }.onSuccess { history ->
+                publish { it.copy(chatMessages = history) }
+            }
+            "chat_message" -> runCatching { ChatWireCodec.decodeMessagePayload(message["payload"].asObject("payload")) }.onSuccess { chatMessage ->
+                publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, chatMessage)) }
+            }
+            "playback_state" -> runCatching { PlaybackWireCodec.decode(message["payload"].asObject("payload")) }.onSuccess { playback ->
+                publish { clearTransientStatus(it.copy(playback = playback)) }
+            }
+            "screen_share_started" -> {
+                val screenShareId = message["payload"].asObject("payload")["screenShareId"] as? String
+                val controllerId = message["payload"].asObject("payload")["controllerId"] as? String
+                publish { it.copy(screenShareActive = true, remoteControllerId = controllerId) }
+            }
+            "screen_share_stopped" -> publish { it.copy(screenShareActive = false, remoteControllerId = null) }
+            "remote_control_local" -> publish { it.copy(remoteControlsLocal = true) }
+            "remote_control_local_stopped" -> publish { it.copy(remoteControlsLocal = false) }
+            "cursor_position", "mouse_click", "keyboard_input" -> Unit
             "room_removed" -> publishError("Вы были удалены из комнаты")
         }
     }
@@ -440,7 +856,7 @@ class RoomClientController(
                         return@runCatching
                     }
                 }
-            }.onFailure { publishError(it.message ?: "Не удалось войти") }
+            }.onFailure { publishError(userFacingError(it)) }
         }
     }
 
@@ -496,6 +912,22 @@ class RoomClientController(
         refreshPendingIfAdmin(room)
     }
 
+    private fun publishPlayback(playback: PlaybackState?) {
+        if (playback != null) publish { clearTransientStatus(it.copy(playback = playback)) }
+    }
+
+    /**
+     * Playback commands are fire-and-forget on the wire; the authoritative playback_state
+     * arrives asynchronously. Once it does, drop the transient "Запускаем источник…"/
+     * "Отправляем команду…" status so the UI does not look stuck.
+     */
+    private fun clearTransientStatus(state: ClientUiState): ClientUiState {
+        val transient = state.statusText == "Запускаем источник…" ||
+            state.statusText == "Отправляем команду…" ||
+            state.statusText == "Останавливаем…"
+        return if (transient) state.copy(statusText = "Готово") else state
+    }
+
     private fun refreshPendingIfAdmin(room: RoomState) {
         val isAdmin = room.primaryOwnerInstallationId == identity.installationId || room.temporaryOwnerInstallationId == identity.installationId
         if (!isAdmin) {
@@ -534,6 +966,7 @@ class RoomClientController(
     }
 
     private fun leaveCurrentInternal() {
+        shutdownLocalMedia()
         runCatching { internet?.leave() }
         runCatching { lanSession?.leave() }
         runCatching { lanClient?.close() }
@@ -555,14 +988,22 @@ class RoomClientController(
         lastPendingRefreshRevision = -1L
         lanAdvertiser = null
         lanHost = null
+        publish { it.copy(chatMessages = emptyList(), pendingRequests = emptyList()) }
     }
 
     private fun runAsync(status: String, keepRoom: Boolean = false, action: () -> Unit) {
         publish { current -> current.copy(statusText = status, error = null, room = if (keepRoom) current.room else current.room) }
-        worker.execute { runCatching(action).onFailure { publishError(it.message ?: it::class.simpleName ?: "Ошибка") } }
+        worker.execute { runCatching(action).onFailure { publishError(userFacingError(it)) } }
     }
 
     private fun publishError(message: String) = publish { it.copy(error = message, statusText = message, awaitingApproval = false) }
+
+    /**
+     * Rule violations carry their wire `code`, which is what maps to a human message — falling
+     * back to the raw (English) exception text would leak server strings back into the status line.
+     */
+    private fun userFacingError(failure: Throwable): String =
+        userFacingError((failure as? PlaybackRuleViolation)?.code, failure.message)
 
     private fun publish(transform: (ClientUiState) -> ClientUiState) {
         val next = stateRef.updateAndGet(transform)
@@ -571,6 +1012,7 @@ class RoomClientController(
 
     override fun close() {
         leaveCurrentInternal()
+        shutdownLocalMedia()
         browser?.close()
         browser = null
         worker.shutdownNow()
@@ -579,6 +1021,124 @@ class RoomClientController(
 }
 
 private fun AdmissionCandidate.toUi() = PendingJoinRequestUi(requestId, participantId.value, installationId.value, nickname, requestedAtMs)
+
+/** Transient connection statuses that must not survive an automatic reconnect. */
+private val STALE_CONNECTION_TEXT = setOf(
+    "Подключаемся…",
+    "Запускаем сервер комнаты…",
+    "Переподключение…",
+    "Отключено",
+    "Обновляем подключение…",
+    "Не удалось подключиться",
+)
+
+private val SERVER_ERROR_CODE = Regex("^[A-Z][A-Z0-9_]*$")
+
+/**
+ * Backend errors travel the wire as English `code`/`message` pairs (and Kotlin core throws the
+ * same English strings). The status line is user-facing, so known codes get a human Russian
+ * message, a Russian detail passes through untouched, and anything else degrades to a neutral
+ * sentence that still names the code for support instead of leaking an English server string.
+ */
+private fun userFacingError(code: String?, detail: String?): String {
+    if (code != null) SERVER_ERROR_TEXTS[code]?.let { return it }
+    if (!detail.isNullOrBlank() && detail.any { it in '\u0400'..'\u04FF' }) return detail
+    return if (code.isNullOrBlank()) "Не удалось выполнить действие" else "Не удалось выполнить действие ($code)"
+}
+
+/** Same as [userFacingError], for a raw `"CODE: message"` exception text. */
+private fun userFacingError(raw: String?): String {
+    if (raw.isNullOrBlank()) return "Не удалось выполнить действие"
+    val separator = raw.indexOf(':')
+    val code = if (separator > 0) raw.substring(0, separator).trim().takeIf { SERVER_ERROR_CODE.matches(it) } else null
+    return userFacingError(code, if (code == null) raw else raw.substring(separator + 1).trim())
+}
+
+private val SERVER_ERROR_TEXTS = mapOf(
+    // Room lifecycle and admission.
+    "ROOM_NOT_FOUND" to "Комната не найдена",
+    "ROOM_EXPIRED" to "Комната устарела — её нужно создать заново",
+    "ROOM_DESTROYED" to "Комната закрыта",
+    "ROOM_EXISTS" to "Комната уже существует",
+    "BANNED" to "Вы заблокированы в этой комнате",
+    "PASSWORD_REQUIRED" to "Комната под паролем — введите пароль",
+    "BAD_PASSWORD" to "Неверный пароль",
+    "BAD_PASSWORD_VALUE" to "Некорректный пароль",
+    "ROOM_CLOSED" to "Закрытая комната — нужен код приглашения",
+    "INVALID_INVITE" to "Недействительное приглашение",
+    "NOT_IN_ROOM" to "Вы не в этой комнате",
+    "NOT_RECONNECTING" to "Соединение уже восстановлено",
+    "PARTICIPANT_NOT_FOUND" to "Участник не найден",
+    "PARTICIPANT_ID_USED" to "Идентификатор участника уже занят",
+    "IDENTITY_MISMATCH" to "Участник принадлежит другому устройству",
+    "INSTALLATION_ALREADY_JOINED" to "Комната уже открыта с этого устройства",
+    "ADMISSION_ALREADY_PENDING" to "Запрос на вход уже отправлен",
+    "ADMISSION_NOT_FOUND" to "Запрос на вход не найден",
+    "APPLICANT_DISCONNECTED" to "Заявитель отключился",
+    "ADMIN_REQUIRED" to "Нужны права администратора",
+    "ROOM_SETTINGS_PERMISSION_REQUIRED" to "Нет прав менять настройки комнаты",
+    "PRIMARY_OWNER_REQUIRED" to "Только владелец комнаты может это сделать",
+    "CANNOT_BAN_PRIMARY_OWNER" to "Нельзя заблокировать основного владельца",
+    "BAD_PERMISSION" to "Неизвестное право",
+    "BAD_ROOM_NAME" to "Некорректное название комнаты",
+    "BAD_ROOM_SETTING" to "Некорректная настройка комнаты",
+    "BAD_COMMAND" to "Некорректная команда",
+    "BAD_REQUEST" to "Некорректный запрос",
+    "UNSUPPORTED_ROOM_COMMAND" to "Команда не поддерживается этой версией",
+    "UNSUPPORTED_MESSAGE" to "Сообщение не поддерживается этой версией",
+    "REVISION_CONFLICT" to "Комната изменилась — нажмите «Обновить»",
+    "RECOVERY_CAPSULE_EXPIRED" to "Данные восстановления устарели — войдите в комнату заново",
+    "RECOVERY_ROOM_MISMATCH" to "Данные восстановления относятся к другой комнате",
+    "INVALID_RECOVERY_CAPSULE" to "Данные восстановления невалидны — войдите в комнату заново",
+    // Chat.
+    "CHAT_REQUIRED" to "В этой комнате чат отключён",
+    "SEND_IMAGES_REQUIRED" to "Отправка изображений отключена",
+    "CHAT_TEXT_INVALID" to "Сообщение должно быть 1–2000 символов",
+    "CHAT_IMAGE_INVALID" to "Нужна ссылка на изображение: http(s) или data:image",
+    "CHAT_IMAGE_TOO_LARGE" to "Изображение больше 180 КБ",
+    // Playback.
+    "SOURCE_REQUIRED" to "Нет активного источника",
+    "SOURCE_OWNER_REQUIRED" to "Управлять источником может только его владелец",
+    "SOURCE_BUSY" to "Источник уже ведёт другой участник",
+    "PLAYBACK_QUEUE_FULL" to "Очередь заполнена",
+    "PLAYBACK_QUEUE_EMPTY" to "Очередь пуста",
+    "QUEUE_ITEM_REQUIRED" to "Элемент очереди не найден",
+    "PLAYBACK_SUGGESTIONS_FULL" to "Слишком много предложений",
+    "SUGGESTION_REQUIRED" to "Предложение не найдено",
+    "SUGGESTION_ACTION_INVALID" to "Неизвестное действие над предложением",
+    "PLAYBACK_URL_INVALID" to "Некорректная ссылка на видео",
+    "PLAYBACK_TITLE_INVALID" to "Слишком длинное название видео",
+    "PLAYBACK_RATE_INVALID" to "Скорость вне допустимого диапазона",
+    "PLAYBACK_POSITION_INVALID" to "Некорректная позиция воспроизведения",
+    "PLAYBACK_ACTION_INVALID" to "Некорректная команда плеера",
+    // Permission gates are named `<PERMISSION>_REQUIRED`.
+    "SERVICE_VIDEO_REQUIRED" to "Нет прав запускать видео",
+    "ADD_TO_QUEUE_REQUIRED" to "Нет прав добавлять в очередь",
+    "SUGGEST_CONTENT_REQUIRED" to "Нет прав предлагать видео",
+    "CHANGE_ROOM_SETTINGS_REQUIRED" to "Нет прав менять настройки комнаты",
+    "SCREEN_SHARE_REQUIRED" to "Нет прав показывать экран",
+    "SHARE_APPLICATION_REQUIRED" to "Нет прав показывать приложение",
+    "SHARE_REGION_REQUIRED" to "Нет прав показывать область экрана",
+    "REACTIONS_REQUIRED" to "Реакции отключены",
+    "SOUNDBOARD_REQUIRED" to "Звуковой набор отключён",
+    "MICROPHONE_REQUIRED" to "Нет прав включать микрофон",
+    // Transport / identity handshake.
+    "AUTH_FAILED" to "Не удалось подтвердить устройство",
+    "AUTH_PROOF_REQUIRED" to "Не удалось подтвердить устройство",
+    "AUTH_CHALLENGE_EXPIRED" to "Подтверждение устройства устарело — повторите вход",
+    "BAD_IDENTITY" to "Не удалось подтвердить устройство",
+    "BAD_IDENTITY_KEY" to "Не удалось подтвердить устройство",
+    "IDENTITY_ID_MISMATCH" to "Не удалось подтвердить устройство",
+    "HELLO_REQUIRED" to "Ошибка протокола с сервером",
+    "PROTOCOL_ERROR" to "Ошибка протокола с сервером",
+    "BAD_JSON" to "Ошибка протокола с сервером",
+)
+
+private fun appendChatMessage(current: List<ChatMessage>, message: ChatMessage): List<ChatMessage> {
+    if (current.any { it.id == message.id }) return current
+    val merged = (current + message).sortedBy { it.atMs }
+    return if (merged.size > 200) merged.takeLast(200) else merged
+}
 
 private fun Map<String, Any?>.toPendingUi(): PendingJoinRequestUi? = runCatching {
     PendingJoinRequestUi(

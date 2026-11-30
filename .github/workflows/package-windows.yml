@@ -1,0 +1,39 @@
+name: Package Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend_url:
+        description: 'Production backend WebSocket URL (wss://.../ws)'
+        required: true
+        type: string
+      version:
+        description: 'Package version (for example 0.1.0)'
+        required: true
+        default: '0.1.0'
+        type: string
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup --yes --no-progress
+      - name: Build installer and portable package
+        shell: powershell
+        run: ./scripts/package-windows.ps1 -BackendUrl '${{ inputs.backend_url }}' -Version '${{ inputs.version }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pupu-watch-windows-${{ inputs.version }}
+          path: |
+            dist/windows/*-Setup.exe
+            dist/windows/*-Portable.zip

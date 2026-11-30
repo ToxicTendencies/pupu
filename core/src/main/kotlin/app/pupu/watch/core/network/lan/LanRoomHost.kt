@@ -4,14 +4,25 @@ import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.RoomId
 import app.pupu.watch.core.SessionId
+import app.pupu.watch.core.chat.ChatRuleViolation
+import app.pupu.watch.core.chat.ChatRules
+import app.pupu.watch.core.chat.ChatStore
+import app.pupu.watch.core.chat.ChatWireCodec
 import app.pupu.watch.core.identity.IdentityService
 import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.network.RoomCommandWireCodec
 import app.pupu.watch.core.network.RoomWireCodec
 import app.pupu.watch.core.network.asObject
+import app.pupu.watch.core.network.long
 import app.pupu.watch.core.network.optionalLong
 import app.pupu.watch.core.network.optionalString
 import app.pupu.watch.core.network.string
+import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRuleViolation
+import app.pupu.watch.core.playback.PlaybackRoom
+import app.pupu.watch.core.playback.PlaybackState
+import app.pupu.watch.core.playback.PlaybackWireCodec
+import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.room.*
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -40,6 +51,15 @@ fun interface LanRoomStateListener {
 }
 
 /**
+ * Receives every chat broadcast as the exact wire envelope that remote clients get.
+ * The hosting device has no client connection to itself, so without this hook its own
+ * UI would never see chat messages coming from other participants.
+ */
+fun interface LanRoomChatListener {
+    fun onChat(envelope: Map<String, Any?>)
+}
+
+/**
  * Authoritative host for one LAN room. It requires no central server.
  * All remote commands are evaluated using the installation identity authenticated by LanSecureChannel.
  */
@@ -52,6 +72,7 @@ class LanRoomHost(
     private val options: LanRoomHostOptions = LanRoomHostOptions(),
     private val admissionListener: LanAdmissionRequestListener = LanAdmissionRequestListener {},
     private val stateListener: LanRoomStateListener = LanRoomStateListener {},
+    private val chatListener: LanRoomChatListener = LanRoomChatListener {},
 ) : AutoCloseable {
     private val running = AtomicBoolean(false)
     private val server = if (options.bindAddress == null) ServerSocket(options.port) else ServerSocket(options.port, 50, options.bindAddress)
@@ -61,6 +82,8 @@ class LanRoomHost(
     private val lock = Any()
     private val clients = ConcurrentHashMap<ParticipantId, ClientContext>()
     private val pendingAdmissions = ConcurrentHashMap<String, PendingAdmission>()
+    private val chatStore = ChatStore()
+    private val playbackRoom = PlaybackRoom()
     private var state: RoomState = initialState
     private var admissionSecrets: RoomAdmissionSecrets = initialAdmissionSecrets
 
@@ -191,10 +214,28 @@ class LanRoomHost(
                 "room_leave" -> leave(context, message, requestId)
                 "room_command" -> command(context, message, requestId)
                 "room_snapshot_request" -> snapshot(context, requestId)
+                "chat_send" -> chatSend(context, message, requestId)
+                "chat_history_request" -> chatHistoryRequest(context, message, requestId)
+                "playback_start" -> playbackStart(context, message, requestId)
+                "playback_stop" -> playbackStop(context, message, requestId)
+                "playback_command" -> playbackCommand(context, message, requestId)
+                "playback_claim" -> playbackClaim(context, message, requestId)
+                "playback_transfer" -> playbackTransfer(context, message, requestId)
+                "playback_queue_add" -> playbackQueueAdd(context, message, requestId)
+                "playback_queue_remove" -> playbackQueueRemove(context, message, requestId)
+                "playback_queue_move" -> playbackQueueMove(context, message, requestId)
+                "playback_queue_next" -> playbackQueueNext(context, message, requestId)
+                "playback_suggest" -> playbackSuggest(context, message, requestId)
+                "playback_suggestion_action" -> playbackSuggestionAction(context, message, requestId)
+                "playback_request" -> playbackRequest(context, message, requestId)
                 else -> context.channel.send(error("UNSUPPORTED_MESSAGE", "Unsupported LAN message type: $type", requestId))
             }
         } catch (e: RoomRuleViolation) {
             context.channel.send(error("ROOM_RULE", e.message ?: "Room rule violation", requestId))
+        } catch (e: ChatRuleViolation) {
+            context.channel.send(error(e.code, e.message ?: "Chat rule violation", requestId))
+        } catch (e: PlaybackRuleViolation) {
+            context.channel.send(error(e.code, e.message ?: "Playback rule violation", requestId))
         } catch (e: Throwable) {
             context.channel.send(error("BAD_REQUEST", e.message ?: "Invalid request", requestId))
         }
@@ -259,7 +300,11 @@ class LanRoomHost(
             requestId ?: UUID.randomUUID().toString(),
         ))
         sendHostMaterial(context)
+        sendChatHistory(context)
+        sendPlaybackState(context)
+        playbackRoom.ownerReturned(candidate.installationId)
         broadcastSnapshot()
+        appendAndBroadcastSystemMessage("${candidate.nickname} вошёл(ла) в комнату")
     }
 
     private fun admissionDecision(context: ClientContext, message: Map<String, Any?>, requestId: String) {
@@ -344,6 +389,9 @@ class LanRoomHost(
         context.participantId = participantId
         context.channel.send(envelope("room_resumed", mapOf("roomId" to roomId.value, "revision" to snapshot().revision), requestId))
         sendHostMaterial(context)
+        sendChatHistory(context)
+        sendPlaybackState(context)
+        playbackRoom.ownerReturned(context.channel.peer.installationId)
         broadcastSnapshot()
     }
 
@@ -351,12 +399,17 @@ class LanRoomHost(
         val payload = message["payload"].asObject("payload")
         ensureRoom(payload)
         val participantId = requireContextParticipant(context, payload)
+        val nickname = snapshot().participants[participantId]?.nickname
+        val installationId = context.channel.peer.installationId
         mutate(RoomCommand.Leave(participantId, System.currentTimeMillis()))
         clients.remove(participantId, context)
         context.removed = true
         context.participantId = null
         context.channel.send(envelope("room_left", mapOf("roomId" to roomId.value, "revision" to snapshot().revision), requestId))
+        playbackRoom.ownerLeft(snapshot(), installationId)
+        broadcastPlaybackState()
         broadcastSnapshot()
+        nickname?.let { appendAndBroadcastSystemMessage("$it покинул(а) комнату") }
     }
 
     private fun command(context: ClientContext, message: Map<String, Any?>, requestId: String) {
@@ -372,6 +425,8 @@ class LanRoomHost(
         val rawCommand = payload["command"].asObject("command")
         if (rawCommand["type"] == "set_password_required") throw RoomRuleViolation("Use room_password_set")
         val targetParticipantId = (rawCommand["targetParticipantId"] as? String)?.let(::ParticipantId)
+        val targetNickname = targetParticipantId?.let { snapshot().participants[it]?.nickname }
+        val targetInstallationId = targetParticipantId?.let { snapshot().participants[it]?.installationId }
         val command = RoomCommandWireCodec.decode(rawCommand, context.channel.peer.installationId, System.currentTimeMillis())
         mutate(command)
         context.channel.send(envelope("room_command_ack", mapOf("roomId" to roomId.value, "revision" to snapshot().revision), requestId))
@@ -385,11 +440,297 @@ class LanRoomHost(
             }
         }
         broadcastSnapshot()
+        if (targetInstallationId != null) {
+            playbackRoom.ownerLeft(snapshot(), targetInstallationId)
+            broadcastPlaybackState()
+        }
+        if ((command is RoomCommand.Kick || command is RoomCommand.Ban) && targetNickname != null) {
+            val verb = if (command is RoomCommand.Ban) "заблокирован(а)" else "исключён(а)"
+            appendAndBroadcastSystemMessage("$targetNickname $verb")
+        }
     }
 
     private fun snapshot(context: ClientContext, requestId: String) {
         check(context.participantId != null) { "Connection is not in room" }
         context.channel.send(envelope("room_snapshot", RoomWireCodec.encodeSnapshot(snapshot()), requestId))
+    }
+
+    private fun chatSend(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val participantId = context.participantId ?: throw RoomRuleViolation("Connection is not in room")
+        val room = snapshot()
+        val kind = payload["kind"] as? String ?: "text"
+        val permission = if (kind == "image") Permission.SEND_IMAGES else Permission.CHAT
+        ChatRules.requirePermission(room, context.channel.peer.installationId, permission)
+        val nickname = room.participants[participantId]?.nickname ?: "Участник"
+        val chatMessage = if (kind == "image") {
+            ChatRules.createImage(
+                roomId.value, context.channel.peer.installationId, nickname,
+                payload.optionalString("imageUrl"),
+                payload.optionalLong("width")?.toInt(),
+                payload.optionalLong("height")?.toInt(),
+            )
+        } else {
+            ChatRules.createText(roomId.value, context.channel.peer.installationId, nickname, payload.optionalString("text"))
+        }
+        chatStore.append(roomId.value, chatMessage)
+        broadcastChatMessage(chatMessage)
+    }
+
+    private fun chatHistoryRequest(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        check(context.participantId != null) { "Connection is not in room" }
+        sendChatHistory(context)
+    }
+
+    /** Appends a chat message authored by the device hosting this LAN transport. */
+    fun sendChatTextLocal(text: String): app.pupu.watch.core.chat.ChatMessage =
+        sendChatLocal { ChatRules.createText(roomId.value, hostIdentity.installationId, snapshot().participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост", text) }
+
+    fun sendChatImageLocal(imageUrl: String, width: Int? = null, height: Int? = null): app.pupu.watch.core.chat.ChatMessage =
+        sendChatLocal { ChatRules.createImage(roomId.value, hostIdentity.installationId, snapshot().participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост", imageUrl, width, height) }
+
+    fun chatHistory(): List<app.pupu.watch.core.chat.ChatMessage> = chatStore.history(roomId.value)
+
+    private fun sendChatLocal(factory: () -> app.pupu.watch.core.chat.ChatMessage): app.pupu.watch.core.chat.ChatMessage {
+        val message = factory()
+        chatStore.append(roomId.value, message)
+        broadcastChatMessage(message)
+        return message
+    }
+
+    private fun sendChatHistory(context: ClientContext) {
+        context.channel.send(envelope("chat_history", mapOf(
+            "roomId" to roomId.value,
+            "messages" to chatStore.history(roomId.value).map(ChatWireCodec::encode),
+        )))
+    }
+
+    private fun broadcastChatMessage(chatMessage: app.pupu.watch.core.chat.ChatMessage) {
+        val encoded = envelope("chat_message", mapOf("roomId" to roomId.value, "message" to ChatWireCodec.encode(chatMessage)))
+        for (context in clients.values) runCatching { context.channel.send(encoded) }
+        runCatching { chatListener.onChat(encoded) }
+    }
+
+    private fun appendAndBroadcastSystemMessage(text: String) {
+        runCatching {
+            val message = ChatRules.createSystem(roomId.value, text)
+            chatStore.append(roomId.value, message)
+            broadcastChatMessage(message)
+        }
+    }
+
+    private fun playbackContext(context: ClientContext): Pair<app.pupu.watch.core.room.RoomState, String> {
+        val participantId = context.participantId ?: throw RoomRuleViolation("Connection is not in room")
+        val room = snapshot()
+        val nickname = room.participants[participantId]?.nickname ?: "Участник"
+        return room to nickname
+    }
+
+    private fun playbackStart(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (room, nickname) = playbackContext(context)
+        playbackRoom.start(
+            room,
+            context.channel.peer.installationId,
+            nickname,
+            payload.optionalString("url"),
+            payload.optionalString("title"),
+            localFile = PlaybackWireCodec.decodeLocalFile(payload["localFile"]),
+        )
+        broadcastPlaybackState()
+    }
+
+    private fun playbackStop(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (room, _) = playbackContext(context)
+        playbackRoom.stop(room, context.channel.peer.installationId)
+        broadcastPlaybackState()
+    }
+
+    private fun playbackCommand(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (room, _) = playbackContext(context)
+        playbackRoom.command(
+            room = room,
+            installationId = context.channel.peer.installationId,
+            action = payload.optionalString("action"),
+            positionMs = payload.optionalLong("positionMs"),
+            rate = (payload["rate"] as? Number)?.toDouble(),
+        )
+        broadcastPlaybackState()
+    }
+
+    private fun playbackClaim(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (_, nickname) = playbackContext(context)
+        playbackRoom.claim(context.channel.peer.installationId, nickname)
+        broadcastPlaybackState()
+    }
+
+    private fun playbackTransfer(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (room, _) = playbackContext(context)
+        val target = InstallationId(payload.string("targetInstallationId"))
+        val targetNickname = room.participants.values.firstOrNull { it.installationId == target }?.nickname
+            ?: throw RoomRuleViolation("Target participant not found")
+        playbackRoom.transfer(context.channel.peer.installationId, target, targetNickname)
+        broadcastPlaybackState()
+    }
+
+    private fun playbackQueueAdd(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (room, _) = playbackContext(context)
+        playbackRoom.queueAdd(room, context.channel.peer.installationId, payload.optionalString("url"), payload.optionalString("title"))
+        broadcastPlaybackState()
+    }
+
+    private fun playbackQueueRemove(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        playbackContext(context)
+        playbackRoom.queueRemove(context.channel.peer.installationId, payload.optionalString("queueItemId"))
+        broadcastPlaybackState()
+    }
+
+    private fun playbackQueueMove(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        playbackContext(context)
+        playbackRoom.queueMove(context.channel.peer.installationId, payload.optionalString("queueItemId"), payload.optionalLong("toIndex")?.toInt())
+        broadcastPlaybackState()
+    }
+
+    private fun playbackQueueNext(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (_, nickname) = playbackContext(context)
+        playbackRoom.queueNext(context.channel.peer.installationId, nickname)
+        broadcastPlaybackState()
+    }
+
+    private fun playbackSuggest(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (room, nickname) = playbackContext(context)
+        playbackRoom.suggest(room, context.channel.peer.installationId, nickname, payload.optionalString("url"), payload.optionalString("title"))
+        broadcastPlaybackState()
+    }
+
+    private fun playbackSuggestionAction(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val (_, nickname) = playbackContext(context)
+        playbackRoom.suggestionAction(
+            installationId = context.channel.peer.installationId,
+            nickname = nickname,
+            suggestionId = payload.optionalString("suggestionId"),
+            action = payload.optionalString("action"),
+        )
+        broadcastPlaybackState()
+    }
+
+    private fun playbackRequest(context: ClientContext, message: Map<String, Any?>, requestId: String) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        check(context.participantId != null) { "Connection is not in room" }
+        sendPlaybackState(context)
+    }
+
+    private fun sendPlaybackState(context: ClientContext) {
+        runCatching { context.channel.send(envelope("playback_state", PlaybackWireCodec.encodeStatePayload(roomId.value, playbackRoom.snapshot()))) }
+    }
+
+    private fun broadcastPlaybackState() {
+        val encoded = envelope("playback_state", PlaybackWireCodec.encodeStatePayload(roomId.value, playbackRoom.snapshot()))
+        for (context in clients.values) runCatching { context.channel.send(encoded) }
+        runCatching { stateListener.onState(snapshot()) }
+    }
+
+    fun playbackState(): PlaybackState = playbackRoom.snapshot()
+
+    fun startPlaybackLocal(url: String, title: String? = null, localFile: LocalFileShare? = null): PlaybackState {
+        val room = snapshot()
+        val nickname = room.participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
+        val state = playbackRoom.start(room, hostIdentity.installationId, nickname, url, title, localFile = localFile)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun stopPlaybackLocal(): PlaybackState {
+        val state = playbackRoom.stop(snapshot(), hostIdentity.installationId)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun playbackCommandLocal(action: String, positionMs: Long? = null, rate: Double? = null): PlaybackState {
+        val state = playbackRoom.command(snapshot(), hostIdentity.installationId, action, positionMs, rate)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun claimPlaybackLocal(): PlaybackState {
+        val nickname = snapshot().participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
+        val state = playbackRoom.claim(hostIdentity.installationId, nickname)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun transferPlaybackLocal(target: InstallationId): PlaybackState {
+        val room = snapshot()
+        val targetNickname = room.participants.values.firstOrNull { it.installationId == target }?.nickname
+            ?: throw RoomRuleViolation("Target participant not found")
+        val state = playbackRoom.transfer(hostIdentity.installationId, target, targetNickname)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun addToPlaybackQueueLocal(url: String, title: String? = null): PlaybackState {
+        val state = playbackRoom.queueAdd(snapshot(), hostIdentity.installationId, url, title)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun removeFromPlaybackQueueLocal(queueItemId: String): PlaybackState {
+        val state = playbackRoom.queueRemove(hostIdentity.installationId, queueItemId)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun moveInPlaybackQueueLocal(queueItemId: String, toIndex: Int): PlaybackState {
+        val state = playbackRoom.queueMove(hostIdentity.installationId, queueItemId, toIndex)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun playbackQueueNextLocal(): PlaybackState {
+        val nickname = snapshot().participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
+        val state = playbackRoom.queueNext(hostIdentity.installationId, nickname)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun suggestPlaybackLocal(url: String, title: String? = null): PlaybackState {
+        val room = snapshot()
+        val nickname = room.participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
+        val state = playbackRoom.suggest(room, hostIdentity.installationId, nickname, url, title)
+        broadcastPlaybackState()
+        return state
+    }
+
+    fun playbackSuggestionActionLocal(suggestionId: String, action: String): PlaybackState {
+        val nickname = snapshot().participants.values.firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
+        val state = playbackRoom.suggestionAction(hostIdentity.installationId, nickname, suggestionId, action)
+        broadcastPlaybackState()
+        return state
     }
 
     private fun ensureRoom(payload: Map<String, Any?>) {
@@ -432,6 +773,8 @@ class LanRoomHost(
             }
             broadcastSnapshot()
             scheduleReconnectExpiry(participantId, lostSession)
+            playbackRoom.ownerLeft(snapshot(), context.channel.peer.installationId)
+            broadcastPlaybackState()
         }
     }
 

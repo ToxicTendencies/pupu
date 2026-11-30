@@ -2,7 +2,12 @@ import { createRoomState, handleRoomCommand, RoomRuleViolation } from './room-en
 import { createInviteToken, createPasswordVerifier, evaluateAdmission, hashInviteToken } from './admission.mjs';
 import crypto from 'node:crypto';
 
-const RECONNECT_TIMEOUT_MS = 35_000;
+// The backend keeps a disconnected participant inside the room for this long before it counts as
+// a real leave. It used to be 35 s, which was tuned to the client's old 30 s recovery window and
+// meant that any device sleep longer than half a minute threw the user out of the room (and, for
+// the last participant, started the empty-room grace countdown). It now matches the room grace
+// period so a phone that sleeps and wakes simply resumes its membership.
+const RECONNECT_TIMEOUT_MS = 10 * 60 * 1000;
 const ROOM_GRACE_PERIOD_MS = 10 * 60 * 1000;
 
 export class RoomRegistry {
@@ -10,14 +15,74 @@ export class RoomRegistry {
   #reconnectTimers = new Map();
   #destroyTimers = new Map();
 
-  constructor({ now = () => Date.now(), onMutation = () => {} } = {}) {
+  constructor({ now = () => Date.now(), onMutation = () => {}, recoveryCodec = null } = {}) {
     this.now = now;
     this.onMutation = onMutation;
+    this.recoveryCodec = recoveryCodec;
   }
 
   get(roomId) { return this.#rooms.get(roomId)?.state ?? null; }
   has(roomId) { return this.#rooms.has(roomId); }
   roomCount() { return this.#rooms.size; }
+
+  recoveryCapsuleFor(roomId) {
+    if (!this.recoveryCodec) return null;
+    const room = this.#requireRoom(roomId);
+    return this.recoveryCodec.seal({
+      state: structuredClone(room.state),
+      admission: {
+        passwordVerifier: room.admission.passwordVerifier ? structuredClone(room.admission.passwordVerifier) : null,
+        inviteTokenHashes: [...room.admission.inviteTokenHashes],
+      },
+    });
+  }
+
+  recoverFromCapsule({ roomId, capsule }) {
+    if (this.#rooms.has(roomId)) return this.#rooms.get(roomId).state;
+    if (!this.recoveryCodec || typeof capsule !== 'string' || capsule.length === 0) {
+      throw new RoomRuleViolation('ROOM_NOT_FOUND', 'Room not found');
+    }
+    const { record, issuedAtMs } = this.recoveryCodec.open(capsule, roomId);
+    let state = structuredClone(record.state);
+    if (state.lifecycle === 'DESTROYED') throw new RoomRuleViolation('ROOM_EXPIRED', 'Room grace period has expired');
+
+    // A fresh backend process has no live sockets from the old process. Any participant that
+    // was CONNECTED in the signed snapshot must therefore be treated as reconnecting.
+    const participants = Object.fromEntries(Object.entries(state.participants ?? {}).map(([id, participant]) => [
+      id, { ...participant, presence: participant.presence === 'CONNECTED' ? 'RECONNECTING' : participant.presence },
+    ]));
+    state = { ...state, participants, temporaryOwnerInstallationId: null };
+
+    // If the capsule represents an empty room, preserve its exact grace-period timestamp.
+    // For a process crash while participants existed, keep ACTIVE and let resume restore sockets.
+    if (state.lifecycle === 'EMPTY_GRACE_PERIOD' && state.emptySinceMs != null) {
+      if (this.now() - state.emptySinceMs >= ROOM_GRACE_PERIOD_MS) {
+        throw new RoomRuleViolation('ROOM_EXPIRED', 'Room grace period has expired');
+      }
+    } else if (Object.keys(participants).length === 0) {
+      // Defensive fallback for an older/partial capsule. Its signed issue time is the earliest
+      // trustworthy point from which we can count the empty-room grace period.
+      state = { ...state, lifecycle: 'EMPTY_GRACE_PERIOD', emptySinceMs: issuedAtMs };
+    }
+
+    this.#rooms.set(roomId, {
+      state,
+      connections: new Map(),
+      admission: {
+        passwordVerifier: record.admission.passwordVerifier ? structuredClone(record.admission.passwordVerifier) : null,
+        inviteTokenHashes: new Set(record.admission.inviteTokenHashes),
+        pending: new Map(),
+      },
+    });
+
+    if (state.lifecycle === 'EMPTY_GRACE_PERIOD') this.#scheduleDestroy(roomId, state.emptySinceMs);
+    else {
+      for (const participant of Object.values(participants)) {
+        if (participant.presence === 'RECONNECTING') this.#scheduleReconnectExpiry(roomId, participant.id);
+      }
+    }
+    return state;
+  }
 
   create({ roomId, owner, connection, settings, password = null, permissions = null }) {
     if (this.#rooms.has(roomId)) throw new RoomRuleViolation('ROOM_EXISTS', 'Room already exists');
@@ -34,8 +99,24 @@ export class RoomRegistry {
     return state;
   }
 
-  join({ roomId, participantId, nickname, password = null, inviteToken = null, connection }) {
+  join({ roomId, participantId, nickname, password = null, inviteToken = null, recoveryCapsule = null, connection }) {
+    if (!this.#rooms.has(roomId) && recoveryCapsule) this.recoverFromCapsule({ roomId, capsule: recoveryCapsule });
     const room = this.#requireRoom(roomId);
+    const own = Object.values(room.state.participants).find((p) => p.installationId === connection.installationId);
+    if (own && own.presence === 'RECONNECTING') {
+      // The same installation is re-entering while its previous membership is still inside the
+      // reconnect window (device slept, app restarted, network blipped). Take the slot over
+      // instead of refusing: otherwise a longer window would lock the user out of their own room.
+      const takeover = handleRoomCommand(room.state, {
+        type: 'reconnect', participantId: own.id, newSessionId: connection.sessionId, atMs: this.now(),
+      });
+      room.state = takeover.state;
+      room.connections.set(own.id, connection);
+      this.#bindConnection(connection, roomId, own.id);
+      this.#clearReconnectTimer(roomId, own.id);
+      this.#notify(roomId, takeover.events, room.state);
+      return { status: 'JOINED', state: room.state, participantId: own.id };
+    }
     if (Object.values(room.state.participants).some((p) => p.installationId === connection.installationId)) {
       throw new RoomRuleViolation('INSTALLATION_ALREADY_JOINED', 'Installation already has a participant in this room');
     }
@@ -108,7 +189,8 @@ export class RoomRegistry {
     return result;
   }
 
-  resume({ roomId, participantId, connection }) {
+  resume({ roomId, participantId, recoveryCapsule = null, connection }) {
+    if (!this.#rooms.has(roomId) && recoveryCapsule) this.recoverFromCapsule({ roomId, capsule: recoveryCapsule });
     const room = this.#requireRoom(roomId);
     const participant = room.state.participants[participantId];
     if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');

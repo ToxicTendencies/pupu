@@ -7,6 +7,7 @@ import app.pupu.watch.core.SourceId
 import app.pupu.watch.core.SessionId
 import app.pupu.watch.core.rights.PermissionPolicy
 import app.pupu.watch.core.source.ContentSource
+import app.pupu.watch.core.source.SourceType
 
 enum class RoomLifecycle { CREATING, ACTIVE, EMPTY_GRACE_PERIOD, DESTROYED }
 enum class Presence { CONNECTED, RECONNECTING }
@@ -34,6 +35,9 @@ data class RoomState(
     val emptySinceMs: Long? = null,
     val createdAtMs: Long,
     val revision: Long = 0,
+    val activeScreenShareInstallationId: InstallationId? = null,
+    val activeScreenShareSourceId: SourceId? = null,
+    val remoteControlParticipantId: ParticipantId? = null,
 ) {
     fun roleOf(installationId: InstallationId): RoomRole = when (installationId) {
         primaryOwnerInstallationId -> RoomRole.PRIMARY_OWNER
