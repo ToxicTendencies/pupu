@@ -80,7 +80,7 @@
 
 ## Точки касания для п.5 (интеграция)
 
-Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`), **п.5 шаг 1** (`window.PupuP2P` в странице-плеере + префикс `P:`). Остаётся собрать это в работающий канал.
+Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`), **п.5 шаги 1–3** (`window.PupuP2P` в странице + префикс `P:`, маршрутизация в `RoomClientController`, мосты `JcefVideoEngine`/`PlayerBridge`). Остаётся петля зрителя (шаг 4), тесты §143 и п.7.
 
 **Решение по маршрутизации (принято при шаге 1, реализовано на шаге 2)**: страница **не знает про транспорт**. Все page→host сообщения приходят одним типом `P:` (`cefQuery` на desktop, `AndroidBridge.onP2pJson` на Android), и **`RoomClientController.onP2pPageMessage` разбирает их сам** — движок остаётся тонкой трубой:
 
@@ -111,6 +111,20 @@
 **Тесты §143 (п.6)**: маленький/большой файл, перемотка вперёд/назад, пауза, плохой интернет, переподключение, нехватка кэша, уход владельца — из них уже закрыты «нехватка кэша» (`MediaCache` + `RemoteMediaVerification`) и «уход владельца» (`LocalFileLanIntegration` §57); остальным нужен работающий канал.
 
 **П.7**: снять предупреждение «файл пока открывает только владелец» из `PlaybackPanel.pickLocalFile` и `MainActivity.pickLocalFile` — оно остаётся только там, где ICE не прошёл (состояние «сеть не позволяет прямое соединение»).
+
+## Шаг 4 — петля зрителя (последний кусок п.5)
+
+Чтобы канал заработал, нужно соединить три уже готовые части. Правило **только для интернет-комнаты** — в LAN всё по-прежнему идёт прямым HTTP от владельца (проверено `LocalFileLanIntegration`), туннель не нужен.
+
+1. **Какой URL играть** — новая функция в `RoomClientController`, например `playableUrl(source)`:
+   - `source.localFile == null` → `source.url` как есть;
+   - **мы владелец** → `http://127.0.0.1:<port>/pupu-file/<sharedFileToken>` (свой же файл, но по loopback — не зависит от того, пускает ли ОС на собственный LAN-адрес);
+   - **мы зритель** → `http://127.0.0.1:<port>/pupu-file/<viewerToken>` — токен второго шаринга на **том же** `LocalMediaServer` (он один на приложение), позади которого лежит `RemoteMediaSource`.
+   Оба плеера (`PlaybackPanel.renderSource`, `MainActivity.renderPlayback`) вызывают её вместо прямого `source.url`, **только когда `activeTransport == INTERNET`**.
+2. **Поднять зрительскую сторону** при `playback_state` с `localFile` в интернет-комнате: `MediaCache(<dataDirectory>/media-cache/<roomId>, 512/256 МБ)` → `RemoteMediaSource(sizeBytes, mime, cache, requestRange = { off, len -> страница.want(off, len) })` → `attachP2pViewer(...)` → `share()` на loopback → запомнить токен. Повторный `playback_state` — не пересоздавать, а переиспользовать (иначе каждое обновление позиции роняет канал).
+3. **Запустить инициатора**: расширить `P2pPageSink` ещё двумя методами — `connect(toInstallationId, fileId)` и `close()` — и дернуть `connect(source.ownerInstallationId, fileId)` + `controller.sendP2pWant(fileId)` ровно один раз на источник (гард по `fileId`, иначе каждый state-push переустанавливает peer).
+4. **Жизненный цикл**: `attachP2pViewer(null)` + `sink.close()` при смене источника, выходе из комнаты (уже частично сделано в `shutdownLocalMedia`), `stopPlayback()`; кэш чистится вместе с ними (§56).
+5. **Проверка**: смоук в интернет-комнате двух клиентов — зритель играет файл, которого нет на его диске; `RemoteMediaVerification` и `P2pPageRoutingVerification` уже покрывают обе половины по отдельности, нужен сквозной.
 
 ## Открытые вопросы
 
