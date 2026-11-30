@@ -107,13 +107,15 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   function send(kind, payload) {
     var j = JSON.stringify(payload);
-    if (kind === 'S') {
-      if (window.AndroidBridge && AndroidBridge.onStateJson) { try { AndroidBridge.onStateJson(j); } catch (e) {} }
-      if (window.cefQuery) { try { cefQuery({ request: 'S:' + j, persistent: false, onSuccess: function () {}, onFailure: function () {} }); } catch (e) {} }
-    } else {
-      if (window.AndroidBridge && AndroidBridge.onEvent) { try { AndroidBridge.onEvent(j); } catch (e) {} }
-      if (window.cefQuery) { try { cefQuery({ request: 'E:' + j, persistent: false, onSuccess: function () {}, onFailure: function () {} }); } catch (e) {} }
+    var prefix = kind === 'S' ? 'S:' : (kind === 'P' ? 'P:' : 'E:');
+    if (window.AndroidBridge) {
+      try {
+        if (kind === 'P' && AndroidBridge.onP2pJson) AndroidBridge.onP2pJson(j);
+        else if (kind === 'S' && AndroidBridge.onStateJson) AndroidBridge.onStateJson(j);
+        else if (kind !== 'P' && AndroidBridge.onEvent) AndroidBridge.onEvent(j);
+      } catch (e) {}
     }
+    if (window.cefQuery) { try { cefQuery({ request: prefix + j, persistent: false, onSuccess: function () {}, onFailure: function () {} }); } catch (e) {} }
   }
 
   function report() {
@@ -1175,6 +1177,153 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     try { frameWatch(); } catch (e) {}
     try { report(); reportStatus(); } catch (e) {}
   }
+
+  // --- Direct channel to another participant (protocol 1.7, flag p2p-v1) ---------------
+  // The room socket only relays SDP/ICE between the two peers; the bytes of a shared local
+  // file travel on this DataChannel. Every page-to-host message goes out as a 'P:' event:
+  // room-bound ones (offer/answer/candidate) are forwarded by the host into the room, local
+  // ones (need/deliver/open/closed/failed) are handled by the host in place.
+  var P2P = { pc: null, dc: null, role: null, peer: null, fileId: null };
+
+  function p2pB64(u8) {
+    var s = '', step = 0x8000;
+    for (var i = 0; i < u8.length; i += step) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+    }
+    return btoa(s);
+  }
+
+  function p2pBytes(b64) {
+    var bin = atob(b64), u8 = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  function p2pEmit(type, payload) {
+    payload.t = type;
+    send('P', payload);
+  }
+
+  function p2pPc() {
+    if (P2P.pc) return P2P.pc;
+    var pc = new RTCPeerConnection({ iceServers: [] });
+    pc.onicecandidate = function (e) {
+      if (!e.candidate) return;
+      p2pEmit('candidate', {
+        toInstallationId: P2P.peer,
+        candidate: { candidate: e.candidate.candidate, sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex }
+      });
+    };
+    P2P.pc = pc;
+    return pc;
+  }
+
+  function p2pBind(dc) {
+    P2P.dc = dc;
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = function () { p2pEmit('open', { fileId: P2P.fileId }); };
+    dc.onclose = function () { p2pEmit('closed', { fileId: P2P.fileId }); };
+    dc.onmessage = function (ev) {
+      try {
+        if (typeof ev.data === 'string') {
+          var m = JSON.parse(ev.data);
+          // Owner side: the viewer asks for a window; the host reads it from the file.
+          if (m && m.t === 'want') p2pEmit('need', { off: m.off, len: m.len });
+          return;
+        }
+        var u8 = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
+        if (!u8 || u8.length < 4) return;
+        var off = ((u8[0] << 24) | (u8[1] << 16) | (u8[2] << 8) | u8[3]) >>> 0;
+        // Viewer side: a framed window from the owner, handed to RemoteMediaSource.
+        p2pEmit('deliver', { off: off, b64: p2pB64(u8.subarray(4)) });
+      } catch (e) {}
+    };
+  }
+
+  window.PupuP2P = {
+    supported: function () { return typeof RTCPeerConnection !== 'undefined'; },
+
+    // Viewer: open the channel and put the offer on the wire.
+    connect: function (toInstallationId, fileId) {
+      if (!window.PupuP2P.supported()) { p2pEmit('failed', { reason: 'WebRTC недоступен' }); return false; }
+      try {
+        P2P.role = 'viewer';
+        P2P.peer = toInstallationId;
+        P2P.fileId = fileId;
+        var pc = p2pPc();
+        pc.ondatachannel = function (e) { p2pBind(e.channel); };
+        p2pBind(pc.createDataChannel('pupu', { ordered: true }));
+        pc.createOffer().then(function (offer) {
+          return pc.setLocalDescription(offer).then(function () {
+            p2pEmit('offer', { toInstallationId: toInstallationId, sdp: offer.sdp, fileId: fileId });
+          });
+        }).catch(function (e) { p2pEmit('failed', { reason: String((e && e.message) || e) }); });
+        return true;
+      } catch (e) {
+        p2pEmit('failed', { reason: String((e && e.message) || e) });
+        return false;
+      }
+    },
+
+    // Everything relayed by the room arrives here.
+    signal: function (type, payload) {
+      if (!window.PupuP2P.supported()) return;
+      try {
+        var pc = p2pPc();
+        if (type === 'offer') {
+          P2P.role = 'owner';
+          P2P.peer = payload.fromInstallationId;
+          P2P.fileId = payload.fileId || P2P.fileId;
+          pc.ondatachannel = function (e) { p2pBind(e.channel); };
+          pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp }).then(function () { return pc.createAnswer(); })
+            .then(function (ans) {
+              return pc.setLocalDescription(ans).then(function () {
+                p2pEmit('answer', { toInstallationId: P2P.peer, sdp: ans.sdp });
+              });
+            })
+            .catch(function (e) { p2pEmit('failed', { reason: String((e && e.message) || e) }); });
+        } else if (type === 'answer') {
+          pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp }).catch(function () {});
+        } else if (type === 'candidate' && payload.candidate) {
+          pc.addIceCandidate(payload.candidate).catch(function () {});
+        }
+      } catch (e) {}
+    },
+
+    // Host -> page (viewer): ask the owner for a window.
+    want: function (off, len) {
+      try {
+        if (P2P.dc && P2P.dc.readyState === 'open') P2P.dc.send(JSON.stringify({ t: 'want', off: off, len: len }));
+      } catch (e) {}
+    },
+
+    // Host -> page (owner): bytes just read from the local file, framed with their offset.
+    put: function (off, b64) {
+      try {
+        if (!P2P.dc || P2P.dc.readyState !== 'open') return;
+        var body = p2pBytes(b64);
+        var msg = new Uint8Array(4 + body.length);
+        msg[0] = (off >>> 24) & 255;
+        msg[1] = (off >>> 16) & 255;
+        msg[2] = (off >>> 8) & 255;
+        msg[3] = off & 255;
+        msg.set(body, 4);
+        P2P.dc.send(msg.buffer);
+      } catch (e) {}
+    },
+
+    close: function () {
+      try { if (P2P.dc) P2P.dc.close(); } catch (e) {}
+      try { if (P2P.pc) P2P.pc.close(); } catch (e) {}
+      P2P.pc = null;
+      P2P.dc = null;
+      P2P.role = null;
+      P2P.peer = null;
+      P2P.fileId = null;
+    },
+
+    state: function () { return JSON.stringify({ role: P2P.role, open: !!(P2P.dc && P2P.dc.readyState === 'open'), fileId: P2P.fileId }); }
+  };
 
   window.PupuPlayer = {
     load: function (spec) { try { load(spec); } catch (e) { S.loading = false; S.error = 'Ошибка плеера: ' + e.message; reportStatus(); } },

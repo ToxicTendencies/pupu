@@ -294,6 +294,21 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("&levels=1"))
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("q: S.q, levels: S.levels"))
 
+    // Direct channel (protocol 1.7 / p2p-v1): the room socket relays only SDP/ICE, the bytes of
+    // a shared local file go over a DataChannel with a 4-byte big-endian offset prefix.
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("window.PupuP2P"))
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("new RTCPeerConnection"))
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("createDataChannel('pupu'"))
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("pc.createOffer"))
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("pc.createAnswer"))
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("binaryType = 'arraybuffer'"))
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("(off >>> 24) & 255")) { "offset framing must survive" }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('deliver'")) { "viewer must hand windows to the host" }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('need'")) { "owner must ask the host for file bytes" }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("kind === 'P' ? 'P:'")) { "P2P messages need their own channel prefix" }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("onP2pJson")) { "Android bridge must expose the P2P channel" }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("supported: function")) { "WebRTC availability must be queryable" }
+
     // Provider payloads are JSON; escapes (\u0026 inside query strings) must survive parsing.
     val streamRoot = app.pupu.watch.core.playback.MiniJson.parse(
         """{"video_balancer":{"default":"https://bl.rutube.ru/route/x.m3u8?sign=a\u0026expire=9"}}""",

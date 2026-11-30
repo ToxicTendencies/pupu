@@ -739,3 +739,18 @@
 - **попутно поймана ошибка в тестовой обвязке**: `client.waitFor('playback_state')` отдаёт **любое** накопленное состояние (создание комнаты, вход, broadcast), из-за чего ассерт смотрел на устаревший снимок — добавлен предикатный `waitForState(client, predicate)` по образцу `playback.test.mjs`; симптом: `queue: []` там, где ждали `1`;
 - **Kotlin-сторона**: в `LocalFileLanIntegration` добавлены проверки обоих отказов (`PLAYBACK_LOCAL_FILE_REQUIRED`, `PLAYBACK_LOCAL_FILE_QUEUE`) — до этого теста с `PlaybackRuleViolation` там не было;
 - **проверки**: `node --check`, backend `local-file` 3/3, `scripts/verify-all-local.sh` — **EXIT=0** (все JVM-верификации + backend).
+
+## 2026-11-30 — §121 разрез 3, п.5 (шаг 1): `window.PupuP2P` в странице-плеере
+
+- **канал host↔страница расширен**: `send(kind, payload)` теперь умеет третий префикс `P:` (рядом с `S:` состояния и `E:` событий); на Android — новый `AndroidBridge.onP2pJson`, на desktop — тот же `cefQuery` с `P:`. Существующие вызовы `S:`/`E:` не изменились;
+- **новый модуль `window.PupuP2P`** в `core/playback/PupuPlayerPage.kt` (общей для обеих платформ):
+  - `supported()` — доступность `RTCPeerConnection` (спайк подтвердил: JCEF 146 и Android WebView 145);
+  - `connect(toInstallationId, fileId)` — **зритель**: `RTCPeerConnection` без внешнего STUN, `createDataChannel('pupu', {ordered:true})`, оффер наружу;
+  - `signal(type, payload)` — всё, что ретранслирует комната: `offer` (владелец отвечает: `setRemoteDescription` → `createAnswer` → `answer`), `answer`, `candidate` (`onicecandidate` шлёт кандидаты в обе стороны);
+  - `want(off, len)` — Java→страница, зритель просит окно у владельца;
+  - `put(off, b64)` — Java→страница, владелец отдаёт прочитанные байты: **кадр = 4 байта BE offset + payload**;
+  - `close()`, `state()`;
+- **два направления данных в одном `onmessage`**: строка → JSON-команда (`want` → наружу `need`, владелец просит Java прочитать файл), `ArrayBuffer` → разбор кадра → наружу `deliver(off, b64)` (зритель отдаёт в `RemoteMediaSource.deliver`). `binaryType='arraybuffer'` выставлен явно;
+- **все page→host сообщения идут одним типом `P:`**, а маршрутизацию (offer/answer/candidate → `controller.sendP2p*`, `deliver` → кэш, `need` → чтение файла) делает хост по полю `t` — странице не нужно знать про транспорт;
+- **проверки**: `CoreVerification` += 12 проверок содержимого страницы (модуль, `RTCPeerConnection`, `createDataChannel('pupu'`, оффер/ответ, `binaryType`, кадрирование `(off >>> 24) & 255`, `deliver`/`need`, префикс `P:`, `onP2pJson`, `supported`); JS-блок страницы вырезан из `.kt` и прогнан через `node --check` → **0**;
+- что дальше: мосты `JcefVideoEngine` (desktop) и `PlayerBridge` (Android), сторона владельца (чтение файла → `put`), петля зрителя (`RemoteMediaSource` → свой `LocalMediaServer` → плеер) и снятие предупреждения.
