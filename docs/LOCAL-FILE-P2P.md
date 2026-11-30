@@ -78,6 +78,29 @@
 - **Windows**: временно выставлялся `settings.remote_debugging_port = 9334` в `JcefVideoEngine` (строка после прогона удалена), `node build/webrtc-probe.mjs http://127.0.0.1:9334`; если страницы ещё нет, пробник сам создаёт её через `Target.createTarget`;
 - попутно пойманы две собственные ошибки пробника, а не движка: `await` внутри не-async колбэка `new Promise(executor)` и обработчик `ondatachannel`, повешенный на отправляющую сторону.
 
+## Точки касания для п.5 (интеграция)
+
+Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`). Остаётся собрать это в работающий канал.
+
+**Страница-плеер `core/playback/PupuPlayerPage.kt`** (общая для обеих платформ):
+
+- новое `window.PupuP2P` рядом с `window.PupuPlayer` (портоблок ~1179): `accept(spec)` / `createOffer()` / `answer(sdp)` / `addCandidate(c)` / `close()`; колбэк наружу — тот же механизм `send('S', …)`, что уже толкает состояние плеера;
+- **роль**: инициатор — зритель (создаёт `RTCPeerConnection`, `createDataChannel('pupu')`, оффер); владелец только отвечает (`setRemoteDescription` → answer). Кандидаты — через `onicecandidate` в обе стороны;
+- **протокол в канале**: управляющие кадры JSON (`{t:'want',off,len,tok}` / `{t:'head',len,ct}`), данные — бинарным сообщением `4 байта BE offset + payload` (≤16 КБ). Ordered/reliable — медиа терпит задержку, важна целостность;
+- зритель шлёт в Java (`cefQuery` / `@JavascriptInterface`) `deliver(offset, base64)` → `RemoteMediaSource.deliver`; владелец получает `want` и просит Java прочитать файл через `MediaSource.openStream(offset)`.
+
+**Desktop `desktop/JcefVideoEngine.kt`**: обработчик нового типа сообщения от страницы (по образцу обработки `S:`/`E:`), вызовы `controller.sendP2p*`, подписка на `controller.p2pSignalHandler` → `PupuP2P.accept/answer/addCandidate`.
+
+**Android `MainActivity.kt`**: то же в `PlayerBridge` (обратный `evaluateJavascript`), подписка на `p2pSignalHandler`.
+
+**`RoomClientController`**: `sendP2pWant(fileId)` вызывается при выборе файла в **интернет**-комнате (сейчас там стоит предупреждение — снимается в п.7); приход `p2p_want` у владельца → поднять `RTCPeerConnection` и ответить.
+
+**Сторона владельца (общая)**: держать `LocalMediaSource`-хендл (уже открыт через `share()`), на `want` читать окно и отдавать в канал; на уходе из комнаты/`stopPlayback()` — `close()` канала и `revokeLocalFileShare()` (уже сделано).
+
+**Тесты §143 (п.6)**: маленький/большой файл, перемотка вперёд/назад, пауза, плохой интернет, переподключение, нехватка кэша, уход владельца — из них уже закрыты «нехватка кэша» (`MediaCache` + `RemoteMediaVerification`) и «уход владельца» (`LocalFileLanIntegration` §57); остальным нужен работающий канал.
+
+**П.7**: снять предупреждение «файл пока открывает только владелец» из `PlaybackPanel.pickLocalFile` и `MainActivity.pickLocalFile` — оно остаётся только там, где ICE не прошёл (состояние «сеть не позволяет прямое соединение»).
+
 ## Открытые вопросы
 
 - **WebView WebRTC** — проверить спайком до всего остального (см. п.1).
