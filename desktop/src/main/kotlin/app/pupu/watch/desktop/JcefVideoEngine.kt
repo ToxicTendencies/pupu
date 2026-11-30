@@ -203,10 +203,10 @@ internal class JcefVideoEngine(
         }, "pupu-source-subs").apply { isDaemon = true }.start()
     }
 
-    fun applyState(playing: Boolean, positionMs: Long, rate: Double) {
+    fun applyState(playing: Boolean, positionMs: Long, rate: Double, seek: Boolean = true) {
         executor.execute {
             if (disposed || browser == null) return@execute
-            runCatching { eval("PupuPlayer.commands($playing,${positionMs / 1000.0},$rate)") }
+            runCatching { eval("PupuPlayer.commands($playing,${positionMs / 1000.0},$rate,$seek)") }
         }
     }
 

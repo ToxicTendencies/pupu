@@ -222,6 +222,10 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         preferredSize = Dimension(110, 28)
         toolTipText = "Громкость источника — только для вас"
         addChangeListener {
+            // Apply the slider position itself. playerPrefs is only persisted once the drag ends,
+            // so reading it here kept re-applying the previous value on every tick and the sound
+            // only jumped when the mouse was released.
+            playerPrefs = playerPrefs.copy(volume = value)
             applySound()
             if (!valueIsAdjusting) updatePlayerPrefs { it.copy(volume = value) }
         }
@@ -1003,7 +1007,10 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             }
         } else if (webOwnsVideo()) {
             val playing = controller.state().playback?.source?.playing
-            if (playing != null) browserEngine.applyState(playing, currentLocalPositionMs(), rate)
+            // Rate only: sending a position as well made the page seek whenever the local
+            // extrapolation drifted more than 1.5 s from its own clock, so changing speed
+            // visibly jumped the video.
+            if (playing != null) browserEngine.applyState(playing, currentLocalPositionMs(), rate, seek = false)
         }
         val roomRate = controller.state().playback?.source?.rate
         if (roomRate != null && abs(roomRate - rate) > 0.01) {

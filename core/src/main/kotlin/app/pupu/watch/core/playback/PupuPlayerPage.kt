@@ -1027,15 +1027,16 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   /* ---------------- commands from the room state ---------------- */
 
-  function commands(playing, posSec, rate) {
+  function commands(playing, posSec, rate, seek) {
     if (!S.ready) {
       pending = { playing: !!playing, posSec: Number(posSec) || 0, rate: Number(rate) || 1 };
       return;
     }
     var target = clampPos(Number(posSec) || 0);
     // Position reconciliation is suppressed briefly after a local user seek: an authoritative
-    // state that was already in flight carries the pre-seek position and used to rewind.
-    var allowSeek = Date.now() >= localSeekQuietUntil;
+    // state that was already in flight carries the pre-seek position and used to rewind. The
+    // caller can also opt out entirely (seek === false) — a speed change must never seek.
+    var allowSeek = seek !== false && Date.now() >= localSeekQuietUntil;
     if (adapter === 'youtube' && yt && yt.getPlayerState) {
       try {
         var st = yt.getPlayerState();
@@ -1328,7 +1329,7 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
   window.PupuPlayer = {
     load: function (spec) { try { load(spec); } catch (e) { S.loading = false; S.error = 'Ошибка плеера: ' + e.message; reportStatus(); } },
     clear: function () { try { clear(); } catch (e) {} },
-    commands: function (playing, posSec, rate) { try { commands(playing, posSec, rate); } catch (e) {} },
+    commands: function (playing, posSec, rate, seek) { try { commands(playing, posSec, rate, seek); } catch (e) {} },
     seek: function (posSec) { try { seek(posSec); } catch (e) {} },
     volume: function (value01, muted) { try { setVolume(value01, muted); } catch (e) {} },
     captions: function (on) { try { setCaptions(on); } catch (e) {} },

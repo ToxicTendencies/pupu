@@ -503,11 +503,20 @@ class MainActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
-                    updatePlayerPrefs { it.copy(volume = progress, muted = false) }
+                    // Apply live, persist on release: rewriting player.properties on every tick of
+                    // the drag is what made the slider feel sticky.
+                    liveVolume = progress
                     applySound()
                 }
+
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    val value = seekBar?.progress ?: return
+                    updatePlayerPrefs { it.copy(volume = value, muted = false) }
+                    liveVolume = null
+                    applySound()
+                }
             })
         }
         playerRow1.addView(playbackVolume)
@@ -1366,19 +1375,34 @@ class MainActivity : Activity() {
      * Viewer-local volume on Android is this device's music stream (§38 «громкость источника
      * регулируется зрителем отдельно»): it never reaches the room state.
      */
+    /** Volume while the slider is being dragged; null once it is released and persisted. */
+    @Volatile private var liveVolume: Int? = null
+    private var lastAppliedLevel: Int? = null
+    private var lastAppliedMuted: Boolean? = null
+
     private fun applySound() {
         val prefs = controller.playerPreferences()
+        val volume = liveVolume ?: prefs.normalizedVolume()
+        val muted = if (liveVolume != null) false else prefs.muted
         val stream = AudioManager.STREAM_MUSIC
         val max = audioManager.getStreamMaxVolume(stream)
-        val level = ((prefs.normalizedVolume() * max) / 100f).toInt().coerceIn(0, max)
-        audioManager.setStreamVolume(stream, level, 0)
-        audioManager.adjustStreamVolume(
-            stream,
-            if (prefs.muted) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE,
-            0,
-        )
-        playbackMute.text = if (prefs.muted) "🔇" else "🔊"
-        playbackVolume.progress = prefs.normalizedVolume()
+        val level = ((volume * max) / 100f).toInt().coerceIn(0, max)
+        // STREAM_MUSIC only has ~15 steps and every call is a binder round trip: skip the ones
+        // that would not change anything, which is most ticks of a 0..100 drag.
+        if (level != lastAppliedLevel) {
+            audioManager.setStreamVolume(stream, level, 0)
+            lastAppliedLevel = level
+        }
+        if (muted != lastAppliedMuted) {
+            audioManager.adjustStreamVolume(
+                stream,
+                if (muted) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE,
+                0,
+            )
+            lastAppliedMuted = muted
+        }
+        playbackMute.text = if (muted) "🔇" else "🔊"
+        playbackVolume.progress = volume
     }
 
     private fun toggleFullscreen() {
@@ -2173,7 +2197,7 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCAL_FILE = 1005
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
-        private const val BUILD_STAMP = "22.10.12"
+        private const val BUILD_STAMP = "22.10.13"
 
         /**
          * After a local user action (pause/play/seek) the next authoritative playback_state may
