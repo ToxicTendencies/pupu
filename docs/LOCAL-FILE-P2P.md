@@ -82,7 +82,7 @@
 
 Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`), **п.5 шаг 1** (`window.PupuP2P` в странице-плеере + префикс `P:`). Остаётся собрать это в работающий канал.
 
-**Решение по маршрутизации (принято при шаге 1)**: страница **не знает про транспорт**. Все page→host сообщения приходят одним типом `P:` (`cefQuery` на desktop, `AndroidBridge.onP2pJson` на Android), и **`RoomClientController` разбирает их сам** — движок остаётся тонкой трубой:
+**Решение по маршрутизации (принято при шаге 1, реализовано на шаге 2)**: страница **не знает про транспорт**. Все page→host сообщения приходят одним типом `P:` (`cefQuery` на desktop, `AndroidBridge.onP2pJson` на Android), и **`RoomClientController.onP2pPageMessage` разбирает их сам** — движок остаётся тонкой трубой:
 
 - `offer`/`answer`/`candidate` → уже готовые `controller.sendP2p*`;
 - `deliver(off, b64)` → `RemoteMediaSource.deliver` у активного зрителя;

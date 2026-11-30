@@ -754,3 +754,18 @@
 - **все page→host сообщения идут одним типом `P:`**, а маршрутизацию (offer/answer/candidate → `controller.sendP2p*`, `deliver` → кэш, `need` → чтение файла) делает хост по полю `t` — странице не нужно знать про транспорт;
 - **проверки**: `CoreVerification` += 12 проверок содержимого страницы (модуль, `RTCPeerConnection`, `createDataChannel('pupu'`, оффер/ответ, `binaryType`, кадрирование `(off >>> 24) & 255`, `deliver`/`need`, префикс `P:`, `onP2pJson`, `supported`); JS-блок страницы вырезан из `.kt` и прогнан через `node --check` → **0**;
 - что дальше: мосты `JcefVideoEngine` (desktop) и `PlayerBridge` (Android), сторона владельца (чтение файла → `put`), петля зрителя (`RemoteMediaSource` → свой `LocalMediaServer` → плеер) и снятие предупреждения.
+
+## 2026-11-30 — §121 разрез 3, п.5 (шаг 2): маршрутизация `P:` в `RoomClientController`
+
+- **решение, принятое в шаге 1, реализовано**: страница не знает про транспорт, всё разрешает controller;
+- **новый интерфейс `P2pPageSink`** (`signal(type, payloadJson)`, `put(off, b64)`) — тонкая труба host→page, которую ставит движок (`evaluateJavascript` на обеих платформах);
+- **`onP2pPageMessage(json)`** разбирает `P:`-кадр через `Json.parseObject` и маршрутизирует:
+  - `offer`/`answer`/`candidate` → уже готовые `sendP2p*` (в `RECONNECTING`/LAN — честная «Прямой канал доступен только в интернет-комнате»);
+  - `deliver(off, b64)` → `RemoteMediaSource.deliver` у активного зрителя (декод base64, мусорный base64 молча отбрасывается);
+  - `need(off, len)` → чтение окна из `MediaSource` владельца **в worker** и `put(off, base64)` обратно; окно ограничено `MAX_P2P_WINDOW_BYTES = 64 КБ` — предел комфортного сообщения SCTP в Chromium, зритель сам дозапросит остальное (`missingRange` вернёт следующий кусок);
+  - `open`/`closed`/`failed` и всё неизвестное → игнорируются, мост никогда не получает исключение;
+- **состояние канала в controller**: `p2pPageSink`, `p2pViewer` (через `attachP2pViewer`), `p2pOwner` (ставится в `startLocalFilePlayback` — это тот самый объект, что уже лежит в `LocalMediaServer`), оба сбрасываются в `shutdownLocalMedia()` при выходе из комнаты (§56/§57);
+- **`p2pSignalHandler` теперь назначен по умолчанию** и просто пробрасывает ретранслированные кадры в `P2pPageSink.signal` — движок не подписывается вручную;
+- **новый `P2pPageRoutingVerification`** (зарегистрирован в 3 местах): доставленное окно читается из кэша зрителя; `need` возвращает **те самые байты файла** по смещению; чтение за концом файла не отвечает и не бросает; `offer` без интернет-сессии даёт честную ошибку про интернет-комнату; ретранслированный кандидат доходит до sink; мусорный JSON/неизвестный `t`/битый base64 не производят трафика; после `attach(null)` запросы не обслуживаются;
+- **попутно поймано**: при вставке константы правка склеила строку `STALE_CONNECTION_TEXT = setOf(` с первой строкой множества — восстановлено;
+- **проверки**: `:core/:client-common` compile = 0, `CLIENT_P2P_PAGE_ROUTING_OK`, `scripts/verify-all-local.sh` — зелёный.

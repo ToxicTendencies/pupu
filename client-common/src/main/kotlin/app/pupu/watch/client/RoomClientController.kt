@@ -11,9 +11,11 @@ import app.pupu.watch.core.identity.LocalIdentity
 import app.pupu.watch.core.invite.RoomLocator
 import app.pupu.watch.core.network.*
 import app.pupu.watch.core.network.lan.*
+import app.pupu.watch.core.network.json.Json
 import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.playback.LocalMediaServer
 import app.pupu.watch.core.playback.MediaSource
+import app.pupu.watch.core.playback.RemoteMediaSource
 import app.pupu.watch.core.playback.localFileToken
 import app.pupu.watch.core.playback.PlaybackRuleViolation
 import app.pupu.watch.core.playback.PlaybackState
@@ -25,6 +27,7 @@ import app.pupu.watch.core.storage.FileIdentityStore
 import app.pupu.watch.core.storage.FileRecoveryCapsuleStore
 import java.io.File
 import java.net.InetAddress
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -38,6 +41,18 @@ enum class ActiveTransport { NONE, INTERNET, LAN_HOST, LAN_CLIENT }
 /** Inbound P2P signalling (protocol 1.7) relayed by the server from another room participant. */
 fun interface P2pSignalHandler {
     fun onSignal(type: String, fromInstallationId: String, payload: Map<String, Any?>)
+}
+
+/**
+ * Host → page pipe for the direct channel. The player page never learns about transports: it
+ * reports what happened as one `P:` message and receives JSON/strings back through here.
+ */
+interface P2pPageSink {
+    /** A room-relayed frame (`offer`/`answer`/`candidate`) for the page to apply. */
+    fun signal(type: String, payloadJson: String)
+
+    /** Bytes just read out of this device's shared file, base64-encoded. */
+    fun put(off: Long, b64: String)
 }
 
 data class PendingJoinRequestUi(
@@ -102,7 +117,18 @@ class RoomClientController(
     @Volatile private var sharedFileToken: String? = null
 
     /** Set by the player engine that owns the WebRTC peer; null while no direct channel is open. */
-    @Volatile var p2pSignalHandler: P2pSignalHandler? = null
+    @Volatile var p2pSignalHandler: P2pSignalHandler? = P2pSignalHandler { type, _, payload ->
+        forwardP2pToPage(type, payload)
+    }
+
+    /** Host → page pipe (see [P2pPageSink]); the engine installs it once the page is up. */
+    @Volatile var p2pPageSink: P2pPageSink? = null
+
+    /** Viewer side: windows from the owner land here and become the loopback server's content. */
+    @Volatile private var p2pViewer: RemoteMediaSource? = null
+
+    /** Owner side: the very object shared through [LocalMediaServer], read on demand. */
+    @Volatile private var p2pOwner: MediaSource? = null
 
     fun state(): ClientUiState = stateRef.get()
 
@@ -459,6 +485,8 @@ class RoomClientController(
                 error("Не удалось опубликовать файл")
             }
             sharedFileToken = token
+            // The direct channel serves windows out of this very object on demand (§121).
+            p2pOwner = source
             startPlaybackNow(                url = url,
                 title = name,
                 localFile = LocalFileShare(fileId = token, name = name, sizeBytes = source.length, mime = mime),
@@ -492,6 +520,8 @@ class RoomClientController(
     }
 
     private fun shutdownLocalMedia() {
+        p2pOwner = null
+        p2pViewer = null
         synchronized(localMediaLock) {
             sharedFileToken = null
             localMedia?.let { runCatching { it.close() } }
@@ -543,6 +573,88 @@ class RoomClientController(
 
     fun sendP2pClosed(toInstallationId: String, reason: String? = null) =
         sendP2p(quiet = true) { it.p2pClosed(toInstallationId, reason) }
+
+    /**
+     * One `P:` message from the player page. The page reports only what happened — room
+     * signalling, bytes for the viewer's cache, a read request from the owner — and this decides
+     * where it actually goes.
+     */
+    fun onP2pPageMessage(json: String) {
+        val message = runCatching { Json.parseObject(json) }.getOrNull() ?: return
+        when (message["t"] as? String) {
+            "offer" -> {
+                val to = message["toInstallationId"] as? String ?: return
+                val sdp = message["sdp"] as? String ?: return
+                sendP2pOffer(to, sdp)
+            }
+            "answer" -> {
+                val to = message["toInstallationId"] as? String ?: return
+                val sdp = message["sdp"] as? String ?: return
+                sendP2pAnswer(to, sdp)
+            }
+            "candidate" -> {
+                val to = message["toInstallationId"] as? String ?: return
+                @Suppress("UNCHECKED_CAST")
+                val candidate = message["candidate"] as? Map<String, Any?> ?: return
+                sendP2pCandidate(to, candidate)
+            }
+            // Viewer: a framed window straight from the owner, into the local cache.
+            "deliver" -> {
+                val off = (message["off"] as? Number)?.toLong() ?: return
+                val b64 = message["b64"] as? String ?: return
+                val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return
+                p2pViewer?.deliver(off, bytes)
+            }
+            // Owner: the viewer asked for a window of this device's own file.
+            "need" -> {
+                val off = (message["off"] as? Number)?.toLong() ?: return
+                val len = (message["len"] as? Number)?.toInt() ?: return
+                serveOwnerWindow(off, len)
+            }
+            // Page-side lifecycle is informational; a failure is already visible to the viewer.
+            else -> Unit
+        }
+    }
+
+    /** Room-relayed signalling is pushed into the page as-is; the page only applies it. */
+    private fun forwardP2pToPage(type: String, payload: Map<String, Any?>) {
+        val sink = p2pPageSink ?: return
+        val json = runCatching { Json.stringify(payload) }.getOrNull() ?: return
+        sink.signal(type, json)
+    }
+
+    /** Installs the viewer's on-demand source (null when this device stops being a viewer). */
+    fun attachP2pViewer(source: RemoteMediaSource?) {
+        p2pViewer = source
+    }
+
+    /** The file this device is sharing; its windows are served on [P2pPageSink.put]. */
+    fun attachP2pOwner(source: MediaSource?) {
+        p2pOwner = source
+    }
+
+    private fun serveOwnerWindow(off: Long, len: Int) {
+        val source = p2pOwner ?: return
+        val sink = p2pPageSink ?: return
+        if (off < 0 || len <= 0) return
+        // One SCTP message stays comfortably inside what Chromium accepts on a DataChannel.
+        val want = minOf(len.toLong(), MAX_P2P_WINDOW_BYTES).toInt()
+        worker.execute {
+            runCatching {
+                val bytes = source.openStream(off).use { stream ->
+                    val buffer = ByteArray(want)
+                    var read = 0
+                    while (read < want) {
+                        val n = stream.read(buffer, read, want - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    buffer.copyOf(read)
+                }
+                if (bytes.isNotEmpty()) sink.put(off, Base64.getEncoder().encodeToString(bytes))
+            }
+        }
+    }
 
     fun playbackCommand(action: String, positionMs: Long? = null, rate: Double? = null) {
         runAsync("Отправляем команду…", keepRoom = true) {
@@ -1068,6 +1180,9 @@ class RoomClientController(
 private fun AdmissionCandidate.toUi() = PendingJoinRequestUi(requestId, participantId.value, installationId.value, nickname, requestedAtMs)
 
 /** Transient connection statuses that must not survive an automatic reconnect. */
+/** One DataChannel message never carries more than this (Chromium's comfortable SCTP size). */
+private const val MAX_P2P_WINDOW_BYTES = 64L * 1024
+
 private val STALE_CONNECTION_TEXT = setOf(
     "Подключаемся…",
     "Запускаем сервер комнаты…",

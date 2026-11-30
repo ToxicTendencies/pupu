@@ -14,6 +14,7 @@ kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LocalFileLanIntegration
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.RemoteMediaVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientControllerIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientPreferencesVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.P2pPageRoutingVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientAdmissionIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanHostMigrationIntegrationKt
