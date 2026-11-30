@@ -230,6 +230,24 @@ object PlaybackRules {
         return normalized
     }
 
+    /**
+     * A `/pupu-file/` URL only exists because some participant is serving their own file (§121).
+     * Publishing it without its descriptor would hide the real owner from §57, which closes the
+     * source exactly when that owner leaves the room.
+     */
+    fun requireLocalFileDescriptor(url: String, localFile: LocalFileShare?) {
+        if (isLocalFileUrl(url) && localFile == null) {
+            throw PlaybackRuleViolation("PLAYBACK_LOCAL_FILE_REQUIRED", "Local file URL must carry its descriptor")
+        }
+    }
+
+    /** Queue items and suggestions cannot carry a descriptor, so they cannot carry such a URL. */
+    fun rejectLocalFileUrl(url: String) {
+        if (isLocalFileUrl(url)) {
+            throw PlaybackRuleViolation("PLAYBACK_LOCAL_FILE_QUEUE", "A shared local file cannot be queued or suggested")
+        }
+    }
+
     fun validateLocalFile(share: LocalFileShare?): LocalFileShare? {
         if (share == null) return null
         val fileId = share.fileId.trim()
@@ -304,6 +322,7 @@ class PlaybackRoom(private val now: () -> Long = System::currentTimeMillis) {
     ): PlaybackState {
         PlaybackRules.requirePermission(room, installationId, Permission.SERVICE_VIDEO)
         val normalizedUrl = PlaybackRules.validateUrl(url)
+        PlaybackRules.requireLocalFileDescriptor(normalizedUrl, localFile)
         source = PlaybackSource(
             id = SourceId(UUID.randomUUID().toString()),
             url = normalizedUrl,
@@ -431,7 +450,7 @@ class PlaybackRoom(private val now: () -> Long = System::currentTimeMillis) {
         }
         queue += PlaybackQueueItem(
             id = UUID.randomUUID().toString(),
-            url = PlaybackRules.validateUrl(url),
+            url = PlaybackRules.validateUrl(url).also { PlaybackRules.rejectLocalFileUrl(it) },
             title = PlaybackRules.validateTitle(title),
             addedByInstallationId = installationId,
             addedAtMs = atMs,
@@ -503,7 +522,7 @@ class PlaybackRoom(private val now: () -> Long = System::currentTimeMillis) {
         }
         suggestions += PlaybackSuggestion(
             id = UUID.randomUUID().toString(),
-            url = PlaybackRules.validateUrl(url),
+            url = PlaybackRules.validateUrl(url).also { PlaybackRules.rejectLocalFileUrl(it) },
             title = PlaybackRules.validateTitle(title),
             authorInstallationId = installationId,
             authorNickname = nickname,

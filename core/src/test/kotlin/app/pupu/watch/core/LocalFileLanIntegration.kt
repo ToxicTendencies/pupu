@@ -10,6 +10,7 @@ import app.pupu.watch.core.network.string
 import app.pupu.watch.core.playback.FileMediaSource
 import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.playback.LocalMediaServer
+import app.pupu.watch.core.playback.PlaybackRuleViolation
 import app.pupu.watch.core.playback.PlaybackState
 import app.pupu.watch.core.playback.PlaybackWireCodec
 import app.pupu.watch.core.playback.isLocalFileUrl
@@ -117,6 +118,18 @@ fun main() {
                 guest.awaitMessage("room_snapshot")
                 guest.playbackStart(roomId, url, file.name, share)
                 check(guest.awaitPlayback { it.source?.localFile != null } != null)
+
+                // §57 guard: publishing such a URL without its descriptor would hide the real
+                // owner, and queue_next rebuilds the source without a descriptor — both refused.
+                val bare = runCatching { host.startPlaybackLocal(url, file.name) }.exceptionOrNull()
+                check(bare is PlaybackRuleViolation && bare.code == "PLAYBACK_LOCAL_FILE_REQUIRED") {
+                    "local-file URL without a descriptor must be refused, was $bare"
+                }
+                val queued = runCatching { host.addToPlaybackQueueLocal(url, file.name) }.exceptionOrNull()
+                check(queued is PlaybackRuleViolation && queued.code == "PLAYBACK_LOCAL_FILE_QUEUE") {
+                    "local-file URL must not enter the queue, was $queued"
+                }
+
                 guest.close()
                 waitUntil { host.playbackState().source == null }
                 check(host.playbackState().source == null) {

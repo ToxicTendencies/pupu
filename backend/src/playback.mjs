@@ -37,6 +37,35 @@ export function validatePlaybackTitle(title) {
   return normalized;
 }
 
+/** True for a URL served straight from another participant's device (master-spec §121). */
+export function isLocalFileUrl(url) {
+  return typeof url === 'string' && /\/\/[^/]+\/pupu-file\//.test(url);
+}
+
+/**
+ * A local-file URL only exists because some participant is serving their own file. Publishing it
+ * without its descriptor would hide the real owner from §57, which closes the source exactly when
+ * that owner leaves the room.
+ */
+export function requireLocalFileDescriptor(url, localFile) {
+  if (isLocalFileUrl(url) && localFile == null) {
+    throw new PlaybackValidationError('PLAYBACK_LOCAL_FILE_REQUIRED', 'Local file URL must carry its descriptor');
+  }
+  return url;
+}
+
+/** Queue items and suggestions cannot carry a descriptor, so they cannot carry such a URL. */
+export function rejectLocalFileUrl(url) {
+  if (isLocalFileUrl(url)) {
+    throw new PlaybackValidationError('PLAYBACK_LOCAL_FILE_QUEUE', 'A shared local file cannot be queued or suggested');
+  }
+  return url;
+}
+
+function validatePlayableUrl(url) {
+  return rejectLocalFileUrl(validatePlaybackUrl(url));
+}
+
 export function validateLocalFile(share) {
   if (share == null) return null;
   if (typeof share !== 'object') {
@@ -116,9 +145,11 @@ export class PlaybackRoom {
 
   start(state, installationId, nickname, url, title, atMs = this.#now(), localFile = null) {
     requirePlaybackPermission(state, installationId, 'SERVICE_VIDEO');
+    // A local-file URL is legal here, but only together with its descriptor (§57).
+    const normalizedUrl = requireLocalFileDescriptor(validatePlaybackUrl(url), localFile);
     this.#source = {
       id: crypto.randomUUID(),
-      url: validatePlaybackUrl(url),
+      url: normalizedUrl,
       title: validatePlaybackTitle(title),
       ownerInstallationId: installationId,
       ownerNickname: nickname,
@@ -220,7 +251,7 @@ export class PlaybackRoom {
     }
     this.#queue.push({
       id: crypto.randomUUID(),
-      url: validatePlaybackUrl(url),
+      url: validatePlayableUrl(url),
       title: validatePlaybackTitle(title),
       addedByInstallationId: installationId,
       addedAtMs: atMs,
@@ -278,7 +309,7 @@ export class PlaybackRoom {
     }
     this.#suggestions.push({
       id: crypto.randomUUID(),
-      url: validatePlaybackUrl(url),
+      url: validatePlayableUrl(url),
       title: validatePlaybackTitle(title),
       authorInstallationId: installationId,
       authorNickname: nickname,
