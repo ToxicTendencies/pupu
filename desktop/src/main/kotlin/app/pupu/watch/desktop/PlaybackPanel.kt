@@ -948,19 +948,6 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             JOptionPane.showMessageDialog(this, "Файл не найден или недоступен", "Локальный файл", JOptionPane.WARNING_MESSAGE)
             return
         }
-        if (transport == ActiveTransport.INTERNET) {
-            // Honest state until the P2P channel lands (§121, разрез 3): remote viewers cannot
-            // reach this machine's address, so only the owner can actually play the file.
-            val proceed = JOptionPane.showConfirmDialog(
-                this,
-                "В интернет-комнате файл пока открывает только его владелец:\n" +
-                    "прямой канал между устройствами ещё в работе.\n\nВсё равно открыть?",
-                "Локальный файл",
-                JOptionPane.OK_CANCEL_OPTION,
-                JOptionPane.WARNING_MESSAGE,
-            )
-            if (proceed != JOptionPane.OK_OPTION) return
-        }
         val source = FileMediaSource(file)
         controller.startLocalFilePlayback(source, file.name, source.contentType)
     }

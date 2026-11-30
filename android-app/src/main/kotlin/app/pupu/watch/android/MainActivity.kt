@@ -1729,13 +1729,6 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Сначала войдите в комнату", Toast.LENGTH_SHORT).show()
             return
         }
-        if (controller.state().activeTransport == ActiveTransport.INTERNET) {
-            Toast.makeText(
-                this,
-                "В интернет-комнате файл пока открывает только владелец — прямой канал в работе",
-                Toast.LENGTH_LONG,
-            ).show()
-        }
         val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "video/*"
@@ -2180,7 +2173,7 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCAL_FILE = 1005
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
-        private const val BUILD_STAMP = "22.10.10"
+        private const val BUILD_STAMP = "22.10.11"
 
         /**
          * After a local user action (pause/play/seek) the next authoritative playback_state may
