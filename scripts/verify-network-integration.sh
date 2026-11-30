@@ -41,6 +41,7 @@ if [[ -n "${KOTLIN_TEST_JAR:-}" ]]; then
   kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.ChatInternetIntegrationKt "ws://127.0.0.1:$PORT/ws"
   kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.PlaybackInternetIntegrationKt "ws://127.0.0.1:$PORT/ws"
   kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.P2pSignalIntegrationKt "ws://127.0.0.1:$PORT/ws"
+  kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientInternetLocalFileIntegrationKt "ws://127.0.0.1:$PORT/ws"
   kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientInternetPlatformMatrixIntegrationKt "ws://127.0.0.1:$PORT/ws"
 else
   OUT="${TMPDIR:-/tmp}/pupu-network-integration.jar"

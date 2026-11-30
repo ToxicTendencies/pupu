@@ -788,3 +788,10 @@
 - **новая часть `P2pPageRoutingVerification`**: `playableUrlFor` (обычный URL → как есть; LAN → URL владельца; интернет+локальный файл → loopback), сквозная петля «чтение через viewer → `connect` ровно один раз с правильными `fileId`/owner → `want` → `deliver` → читатель получил **байты файла**», и уход из комнаты закрывает канал и обнуляет viewer;
 - **попутно поймано**: `nativeLoadedUrl` имеет тип `String?` — прямая передача в `directUrl(String)` не скомпилировалась, выровнено через локальный `playUrl`;
 - **проверки**: 4 модуля compile = 0, `CLIENT_P2P_PAGE_ROUTING_OK`, `scripts/verify-all-local.sh` — зелёный.
+
+## 2026-11-30 — §121 разрез 3, п.6: сквозной тест интернет-комнаты и дыра в порядке событий
+
+- **новый `ClientInternetLocalFileIntegration`** (зарегистрирован в `scripts/verify-network-integration.sh` и `desktop-build/build.gradle.kts`) — два реальных `RoomClientController` против поднятого backend: владелец шарит файл **со своего диска** → гость получает дескриптор → **обе стороны играют со своего loopback-сервера** (`http://127.0.0.1:…/pupu-file/…`, а не с LAN-адреса владельца) → **loopback-URL владельца реально отдаёт файл байт-в-байт** (HTTP GET + сверка) → чтение через viewer открывает peer **ровно один раз** с правильными `ownerInstallationId/fileId` и уходит в сеть `p2p_want` → выход из комнаты снимает viewer;
+- **найдена и закрыта дыра в порядке событий**: `playback_state` приходит **внутри** `beginEntry`, то есть раньше, чем у клиента выставляется `activeTransport = INTERNET`. Если файл уже играет к моменту входа, `onPlaybackState` видел `NONE` и **не строил viewer-сторону вообще** — зритель оставался бы с недостижимым LAN-URL. Фикс: после успешного join (и после одобрения admission) повторно вызывается `state().playback?.let(::onPlaybackState)`;
+- тест переставлен так, чтобы **владелец публиковал файл до входа гостя** — ровно тот порядок, который раньше ломался; иначе тест доказывал бы только счастливый путь;
+- **проверки**: `scripts/verify-all-local.sh` **EXIT=0** — все JVM-верификации, backend **36/36**, `INTERNET_P2P_SIGNAL_INTEGRATION_OK` и новый `CLIENT_INTERNET_LOCAL_FILE_OK`, network/recovery зелёные.

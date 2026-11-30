@@ -247,6 +247,10 @@ class RoomClientController(
                         error = null,
                     ) }
                     refreshPendingIfAdmin(outcome.room)
+                    // The join-time playback_state lands while the transport is still NONE, so a
+                    // local file already playing in the room would be skipped. Re-run the viewer
+                    // decision now that this is known to be an internet room.
+                    state().playback?.let(::onPlaybackState)
                 }
                 is InternetRoomEntryOutcome.PendingApproval -> {
                     publish { it.copy(
@@ -262,6 +266,7 @@ class RoomClientController(
                             .onSuccess { joined ->
                                 publish { it.copy(room = joined.room, awaitingApproval = false, statusText = "Подключено") }
                                 refreshPendingIfAdmin(joined.room)
+                                state().playback?.let(::onPlaybackState)
                             }
                             .onFailure { error -> publishError(userFacingError(error)) }
                     }
