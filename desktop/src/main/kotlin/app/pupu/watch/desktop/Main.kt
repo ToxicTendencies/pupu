@@ -105,7 +105,7 @@ private data class DesktopPaths(val dataDirectory: File, val portable: Boolean) 
 private class PupuWindow(
     private val controller: RoomClientController,
     private val paths: DesktopPaths,
-) : JFrame("Pupu Watch — Stage 1 · b22.10.11"), CinemaHost {
+) : JFrame("Pupu Watch — Stage 1 · b22.10.12"), CinemaHost {
     private val content = JPanel(CardLayout())
     private var normalExtendedState = 0
     private var cinemaActive = false

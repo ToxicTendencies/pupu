@@ -28,10 +28,17 @@ class MediaCache(
     private val lock = Any()
     private var stamp = 0L
 
+    /**
+     * Running total kept in memory: without it every single write would have to list and stat the
+     * whole chunk directory, and a full 512 MB cache is ~2000 files — that turns each frame into
+     * thousands of syscalls.
+     */
+    private var totalBytes = 0L
+
     val directory: File get() = root
 
     /** Total bytes currently on disk. */
-    fun sizeBytes(): Long = synchronized(lock) { files().sumOf { it.length() } }
+    fun sizeBytes(): Long = synchronized(lock) { totalBytes }
 
     /** All bytes of `[offset, offset+length)` are cached, or null. */
     fun read(offset: Long, length: Long): ByteArray? = synchronized(lock) {
@@ -85,6 +92,7 @@ class MediaCache(
                 val existing = if (file.isFile) file.readBytes() else ByteArray(0)
                 val merged = existing.copyOf(maxOf(existing.size, into + take))
                 System.arraycopy(data, source, merged, into, take)
+                totalBytes += merged.size - existing.size
                 file.writeBytes(merged)
                 // Strictly increasing stamps: without them several chunks written in the same
                 // millisecond would tie, and LRU could evict the window we are reading right now.
@@ -101,6 +109,7 @@ class MediaCache(
     fun clear() {
         synchronized(lock) {
             files().forEach { runCatching { it.delete() } }
+            totalBytes = 0
         }
     }
 
@@ -112,13 +121,13 @@ class MediaCache(
 
     private fun chunkFile(index: Long): File = File(root, "$index.part")
 
+    /** Only walks the directory once the in-memory total says the cache is over its budget. */
     private fun trimLocked() {
-        var total = files().sumOf { it.length() }
-        if (total <= maxBytes) return
+        if (totalBytes <= maxBytes) return
         for (file in files().sortedBy { it.lastModified() }) {
-            if (total <= maxBytes) break
+            if (totalBytes <= maxBytes) break
             val size = file.length()
-            if (runCatching { file.delete() }.getOrDefault(false)) total -= size
+            if (runCatching { file.delete() }.getOrDefault(false)) totalBytes -= size
         }
     }
 
@@ -144,9 +153,13 @@ class RemoteMediaSource(
     private val arrivalLock = ReentrantLock()
     private val arrival = arrivalLock.newCondition()
 
+    /** Lets the reader tell "an answer arrived" from "the owner is silent". */
+    private val deliveredCount = java.util.concurrent.atomic.AtomicLong()
+
     /** Called by the transport when a requested window arrives from the owner. */
     fun deliver(offset: Long, data: ByteArray) {
         cache.write(offset, data)
+        deliveredCount.incrementAndGet()
         arrivalLock.lock()
         try {
             arrival.signalAll()
@@ -180,6 +193,7 @@ class RemoteMediaSource(
     private fun requireWindow(offset: Long, want: Int): ByteArray {
         val deadline = System.currentTimeMillis() + fetchTimeoutMs
         var requestedAt = 0L
+        var seenDeliveries = deliveredCount.get()
         while (true) {
             // Deadline first: the "missing range" hint can disagree with a short chunk file, and
             // that path must still terminate instead of spinning until the owner answers.
@@ -190,9 +204,15 @@ class RemoteMediaSource(
             // A null hint with a failed read means a short/torn chunk: re-request the window,
             // the owner's answer rewrites it whole.
             val missing = cache.missingRange(offset, want.toLong()) ?: (offset to want.toLong())
-            if (System.currentTimeMillis() - requestedAt >= 100) {
-                requestedAt = System.currentTimeMillis()
+            // Ask again straight away while answers keep arriving. A fixed interval would cap the
+            // stream at one window per tick — 64 KB per 100 ms is a slideshow, not video.
+            val progressed = deliveredCount.get() != seenDeliveries
+            val now = System.currentTimeMillis()
+            if (progressed || now - requestedAt >= MIN_REQUEST_INTERVAL_MS) {
+                val before = deliveredCount.get()
+                requestedAt = now
                 runCatching { requestRange(missing.first, missing.second) }
+                seenDeliveries = before
             }
             arrivalLock.lock()
             try {
@@ -207,6 +227,9 @@ class RemoteMediaSource(
 
     companion object {
         const val FETCH_TIMEOUT_MS = 15_000L
-        private const val COPY_BUFFER_BYTES = 64L * 1024
+        private const val COPY_BUFFER_BYTES = 128L * 1024
+
+        /** Floor between two requests when the owner is silent, so a dead channel cannot spin. */
+        private const val MIN_REQUEST_INTERVAL_MS = 50L
     }
 }

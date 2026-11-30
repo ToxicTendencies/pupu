@@ -2173,7 +2173,7 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCAL_FILE = 1005
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
-        private const val BUILD_STAMP = "22.10.11"
+        private const val BUILD_STAMP = "22.10.12"
 
         /**
          * After a local user action (pause/play/seek) the next authoritative playback_state may

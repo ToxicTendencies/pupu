@@ -1304,8 +1304,8 @@ class RoomClientController(
 private fun AdmissionCandidate.toUi() = PendingJoinRequestUi(requestId, participantId.value, installationId.value, nickname, requestedAtMs)
 
 /** Transient connection statuses that must not survive an automatic reconnect. */
-/** One DataChannel message never carries more than this (Chromium's comfortable SCTP size). */
-private const val MAX_P2P_WINDOW_BYTES = 64L * 1024
+/** One DataChannel message never carries more than this (Chromium's cap is 256 KB). */
+private const val MAX_P2P_WINDOW_BYTES = 128L * 1024
 
 /** Spec §56: viewer media cache lives under the app data directory and dies with the room. */
 private const val MEDIA_CACHE_DIR = "media-cache"

@@ -172,6 +172,9 @@ class LocalMediaServer(
     private fun serve(connection: Socket) {
         try {
             connection.use { socket ->
+                // Streaming video: Nagle would otherwise hold small header writes back waiting for
+                // an ACK, which shows up as the first frames stuttering.
+                socket.tcpNoDelay = true
                 socket.soTimeout = HEADER_READ_TIMEOUT_MS
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()
