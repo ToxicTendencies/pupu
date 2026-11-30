@@ -22,6 +22,7 @@ java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanAdmissionIntegrationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.ChatLanIntegrationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.PlaybackLanIntegrationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.LocalFileLanIntegrationKt
+java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.RemoteMediaVerificationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientControllerIntegrationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientPreferencesVerificationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVerificationKt
