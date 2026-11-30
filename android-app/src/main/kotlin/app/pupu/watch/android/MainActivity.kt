@@ -1185,6 +1185,19 @@ class MainActivity : Activity() {
                 }
             }
             addJavascriptInterface(PlayerBridge(), "AndroidBridge")
+            // The page is a dumb pipe: the controller owns the direct channel and only needs
+            // somewhere to push frames back into the page.
+            controller.p2pPageSink = object : P2pPageSink {
+                override fun signal(type: String, payloadJson: String) {
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.signal(" + JSONObject.quote(type) + "," + payloadJson + ")",
+                    )
+                }
+
+                override fun put(off: Long, b64: String) {
+                    this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.put(" + off + "," + JSONObject.quote(b64) + ")")
+                }
+            }
             // Insert below the last child (the subtitle TextView): FrameLayout draws later
             // children on top, and a WebView added last used to cover the subtitle overlay.
             playbackVideoContainer?.let { container ->
@@ -1194,6 +1207,12 @@ class MainActivity : Activity() {
         playbackWebView = web
         web.loadDataWithBaseURL(PupuPlayerPage.BASE_URL, PupuPlayerPage.HTML, "text/html", "utf-8", null)
         return web
+    }
+
+    /** Host → page (direct channel): evaluate an expression against the player WebView. */
+    private fun evalP2p(expr: String) {
+        val web = playbackWebView ?: return
+        runOnUiThread { runCatching { web.evaluateJavascript(expr, null) } }
     }
 
     private fun hlsScriptResponse(): WebResourceResponse? {
@@ -1539,6 +1558,12 @@ class MainActivity : Activity() {
                 webDurationMs = (obj.optDouble("dur", 0.0) * 1000).toLong()
                 updatePlaybackQuality(obj.optJSONArray("levels"), obj.optInt("q", -1))
             }
+        }
+
+        @JavascriptInterface
+        fun onP2pJson(json: String) {
+            // No UI thread: the controller routes it (cache write, room sender) on its own.
+            controller.onP2pPageMessage(json)
         }
 
         @JavascriptInterface
@@ -2080,6 +2105,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // The WebView is going away with this activity; the controller must not push into it.
+        controller.p2pPageSink = null
         controller.removeListener(stateListener)
         playbackUiHandler.removeCallbacks(playbackPositionTick)
         // The player is process-scoped (§95): a destroyed activity must not stop the playback

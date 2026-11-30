@@ -55,7 +55,11 @@ internal data class WebVideoState(
  * CEF message router (window.cefQuery), so video switching never blocks on page readiness and a
  * stale load can no longer overwrite the newly started one.
  */
-internal class JcefVideoEngine(private val onStatus: (String) -> Unit) {
+internal class JcefVideoEngine(
+    private val onStatus: (String) -> Unit,
+    /** One `P:` payload from the player page; the controller decides what it means. */
+    private val onP2p: (String) -> Unit = {},
+) {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "pupu-jcef-video").apply { isDaemon = true }
     }
@@ -350,6 +354,12 @@ internal class JcefVideoEngine(private val onStatus: (String) -> Unit) {
                         callback?.success("")
                         return true
                     }
+                    q.startsWith("P:") -> {
+                        // Direct-channel traffic: the page only reports, the controller routes.
+                        onP2p(q.removePrefix("P:"))
+                        callback?.success("")
+                        return true
+                    }
                 }
                 return false
             }
@@ -551,6 +561,20 @@ internal class JcefVideoEngine(private val onStatus: (String) -> Unit) {
             return
         }
         evalNow(expr)
+    }
+
+    /** Host → page (direct channel): apply a frame the room relayed to us. */
+    fun p2pSignal(type: String, payloadJson: String) {
+        eval("window.PupuP2P && window.PupuP2P.signal(" + jsonString(type) + "," + payloadJson + ")")
+    }
+
+    /** Host → page: a window of this device's own file, ready to be framed and sent. */
+    fun p2pPut(off: Long, b64: String) {
+        eval("window.PupuP2P && window.PupuP2P.put(" + off + "," + jsonString(b64) + ")")
+    }
+
+    fun p2pClose() {
+        eval("window.PupuP2P && window.PupuP2P.close()")
     }
 
     private fun evalNow(expr: String) {

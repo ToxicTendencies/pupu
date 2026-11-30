@@ -4,6 +4,7 @@ import app.pupu.watch.client.ActiveTransport
 import app.pupu.watch.client.ClientUiState
 import app.pupu.watch.client.PlayerPreferences
 import app.pupu.watch.client.RoomClientController
+import app.pupu.watch.client.P2pPageSink
 import app.pupu.watch.client.youtube.YouTubeStreamResolver
 import app.pupu.watch.client.youtube.YouTubeSubtitleTrack
 import app.pupu.watch.core.playback.FileMediaSource
@@ -111,8 +112,18 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         font = font.deriveFont(Font.PLAIN, 13f)
         foreground = Ui.onVideo
     }
-    private val browserEngine = JcefVideoEngine { status ->
-        SwingUtilities.invokeLater { browserStatusLabel.text = status }
+    private val browserEngine = JcefVideoEngine(
+        onStatus = { status -> SwingUtilities.invokeLater { browserStatusLabel.text = status } },
+        onP2p = { json -> controller.onP2pPageMessage(json) },
+    )
+
+    init {
+        // The page stays a dumb pipe: the controller owns the channel, the engine only carries
+        // the JSON in both directions.
+        controller.p2pPageSink = object : P2pPageSink {
+            override fun signal(type: String, payloadJson: String) = browserEngine.p2pSignal(type, payloadJson)
+            override fun put(off: Long, b64: String) = browserEngine.p2pPut(off, b64)
+        }
     }
     private val videoCards = CardLayout()
     private val videoContainer = JPanel(videoCards).apply {
@@ -543,6 +554,8 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         if (shutdownDone) return
         shutdownDone = true
         positionTimer.stop()
+        runCatching { browserEngine.p2pClose() }
+        runCatching { controller.p2pPageSink = null }
         runCatching { browserEngine.shutdown() }
         runCatching { youtubeResolverExecutor.shutdownNow() }
         val player = mediaPlayer
