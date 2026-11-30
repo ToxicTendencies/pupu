@@ -577,6 +577,16 @@ internal class JcefVideoEngine(
         eval("window.PupuP2P && window.PupuP2P.close()")
     }
 
+    /** Host → page (viewer): ask the owner for a window of the file being watched. */
+    fun p2pWant(off: Long, len: Int) {
+        eval("window.PupuP2P && window.PupuP2P.want(" + off + "," + len + ")")
+    }
+
+    /** Host → page (viewer): open the peer towards the owner of the shared file. */
+    fun p2pConnect(toInstallationId: String, fileId: String) {
+        eval("window.PupuP2P && window.PupuP2P.connect(" + jsonString(toInstallationId) + "," + jsonString(fileId) + ")")
+    }
+
     private fun evalNow(expr: String) {
         val b = browser ?: return
         val url = pageUrl ?: "about:blank"

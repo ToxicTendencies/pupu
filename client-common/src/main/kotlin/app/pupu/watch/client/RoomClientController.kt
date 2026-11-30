@@ -13,8 +13,11 @@ import app.pupu.watch.core.network.*
 import app.pupu.watch.core.network.lan.*
 import app.pupu.watch.core.network.json.Json
 import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.LOCAL_FILE_PATH_PREFIX
 import app.pupu.watch.core.playback.LocalMediaServer
+import app.pupu.watch.core.playback.MediaCache
 import app.pupu.watch.core.playback.MediaSource
+import app.pupu.watch.core.playback.PlaybackSource
 import app.pupu.watch.core.playback.RemoteMediaSource
 import app.pupu.watch.core.playback.localFileToken
 import app.pupu.watch.core.playback.PlaybackRuleViolation
@@ -53,6 +56,15 @@ interface P2pPageSink {
 
     /** Bytes just read out of this device's shared file, base64-encoded. */
     fun put(off: Long, b64: String)
+
+    /** Ask the owner (through the page) for a window of the file being watched. */
+    fun want(off: Long, len: Int)
+
+    /** Start the peer as the viewer: create the offer towards the file's owner. */
+    fun connect(toInstallationId: String, fileId: String)
+
+    /** Drop the peer; the page keeps running, only the channel goes away. */
+    fun closeChannel()
 }
 
 data class PendingJoinRequestUi(
@@ -83,7 +95,7 @@ data class ClientUiState(
 
 /** Platform-neutral stage-1 application controller used by Windows and later Android UI. */
 class RoomClientController(
-    dataDirectory: File,
+    private val dataDirectory: File,
     private val endpoints: BackendEndpoints,
     private val identityService: IdentityService = IdentityService(),
 ) : AutoCloseable {
@@ -125,7 +137,7 @@ class RoomClientController(
     @Volatile var p2pPageSink: P2pPageSink? = null
 
     /** Viewer side: windows from the owner land here and become the loopback server's content. */
-    @Volatile private var p2pViewer: RemoteMediaSource? = null
+    @Volatile internal var p2pViewer: RemoteMediaSource? = null
 
     /** Owner side: the very object shared through [LocalMediaServer], read on demand. */
     @Volatile private var p2pOwner: MediaSource? = null
@@ -521,7 +533,9 @@ class RoomClientController(
 
     private fun shutdownLocalMedia() {
         p2pOwner = null
-        p2pViewer = null
+        teardownP2pViewer()
+        runCatching { p2pViewerCache?.clear() }
+        p2pViewerCache = null
         synchronized(localMediaLock) {
             sharedFileToken = null
             localMedia?.let { runCatching { it.close() } }
@@ -632,6 +646,102 @@ class RoomClientController(
     fun attachP2pOwner(source: MediaSource?) {
         p2pOwner = source
     }
+
+    // ---- viewer loop (internet rooms) ------------------------------------------------
+
+    @Volatile private var p2pViewerCache: MediaCache? = null
+    @Volatile private var p2pViewerFileId: String? = null
+    @Volatile private var p2pViewerOwner: String? = null
+    @Volatile private var p2pViewerToken: String? = null
+    @Volatile private var p2pConnectRequestedFor: String? = null
+
+    /**
+     * The URL this device should actually play. A local file is always played from this
+     * machine's own loopback server: the owner reads its own file, the viewer reads the
+     * `RemoteMediaSource` fed by the direct channel. LAN rooms keep the owner's direct URL —
+     * there the peers already reach each other and no tunnel is needed.
+     */
+    fun playableUrl(source: PlaybackSource): String = playableUrlFor(source, state().activeTransport)
+
+    internal fun playableUrlFor(source: PlaybackSource, transport: ActiveTransport): String {
+        if (source.localFile == null) return source.url
+        if (transport != ActiveTransport.INTERNET) return source.url
+        val server = localMedia ?: return source.url
+        val token = if (source.ownerInstallationId == identity.installationId) {
+            sharedFileToken
+        } else {
+            p2pViewerToken
+        } ?: return source.url
+        return "http://127.0.0.1:${server.port}$LOCAL_FILE_PATH_PREFIX$token"
+    }
+
+    /** Called for every internet `playback_state`; owns the viewer side of the channel. */
+    private fun onPlaybackState(playback: PlaybackState) {
+        val source = playback.source
+        val share = source?.localFile
+        val weAreViewer = state().activeTransport == ActiveTransport.INTERNET &&
+            share != null &&
+            source.ownerInstallationId != identity.installationId
+        if (!weAreViewer) {
+            if (p2pViewer != null) teardownP2pViewer()
+            return
+        }
+        if (p2pViewer != null && p2pViewerFileId == share.fileId) return
+        startP2pViewer(share, source.ownerInstallationId.value)
+    }
+
+    internal fun startP2pViewer(share: LocalFileShare, ownerInstallationId: String) {
+        teardownP2pViewer()
+        val cache = MediaCache(File(dataDirectory, MEDIA_CACHE_DIR), mediaCacheMaxBytes())
+        val remote = RemoteMediaSource(
+            length = share.sizeBytes,
+            contentType = share.mime,
+            cache = cache,
+            requestRange = { off, len -> requestP2pWindow(off, len) },
+        )
+        // One server per app already exists for our own share; the viewer just adds a token.
+        val token = localFileToken(localMediaServer().share(remote)) ?: return
+        p2pViewer = remote
+        p2pViewerCache = cache
+        p2pViewerFileId = share.fileId
+        p2pViewerOwner = ownerInstallationId
+        p2pViewerToken = token
+        p2pConnectRequestedFor = null
+    }
+
+    private fun teardownP2pViewer() {
+        p2pViewer = null
+        p2pViewerFileId = null
+        p2pViewerOwner = null
+        p2pConnectRequestedFor = null
+        val token = p2pViewerToken
+        p2pViewerToken = null
+        val server = localMedia
+        if (server != null && token != null) runCatching { server.revoke(token) }
+        runCatching { p2pPageSink?.closeChannel() }
+    }
+
+    /**
+     * One window request from the viewer's cache. The peer is opened lazily here rather than
+     * when the state arrives: the page exists exactly when something is playing, and the first
+     * requests simply retry until the channel is open.
+     */
+    private fun requestP2pWindow(off: Long, len: Long) {
+        val fileId = p2pViewerFileId ?: return
+        val owner = p2pViewerOwner ?: return
+        val sink = p2pPageSink ?: return
+        if (p2pConnectRequestedFor != fileId) {
+            p2pConnectRequestedFor = fileId
+            sink.connect(owner, fileId)
+            runCatching { sendP2pWant(fileId) }
+        }
+        sink.want(off, len.coerceAtMost(MAX_P2P_WINDOW_BYTES).toInt())
+    }
+
+    /** Spec §56: 512 MB on a desktop, 256 MB on Android (reported as Linux by the runtime). */
+    private fun mediaCacheMaxBytes(): Long =
+        if (System.getProperty("os.name").orEmpty().startsWith("Linux")) 256L * 1024 * 1024
+        else 512L * 1024 * 1024
 
     private fun serveOwnerWindow(off: Long, len: Int) {
         val source = p2pOwner ?: return
@@ -936,6 +1046,7 @@ class RoomClientController(
                 publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, chatMessage)) }
             }
             "playback_state" -> runCatching { PlaybackWireCodec.decode(message.payload) }.onSuccess { playback ->
+                onPlaybackState(playback)
                 publish { clearTransientStatus(it.copy(playback = playback)) }
             }
             "screen_share_started" -> {
@@ -1182,6 +1293,9 @@ private fun AdmissionCandidate.toUi() = PendingJoinRequestUi(requestId, particip
 /** Transient connection statuses that must not survive an automatic reconnect. */
 /** One DataChannel message never carries more than this (Chromium's comfortable SCTP size). */
 private const val MAX_P2P_WINDOW_BYTES = 64L * 1024
+
+/** Spec §56: viewer media cache lives under the app data directory and dies with the room. */
+private const val MEDIA_CACHE_DIR = "media-cache"
 
 private val STALE_CONNECTION_TEXT = setOf(
     "Подключаемся…",

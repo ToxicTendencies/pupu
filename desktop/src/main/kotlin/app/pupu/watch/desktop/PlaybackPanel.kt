@@ -123,6 +123,11 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         controller.p2pPageSink = object : P2pPageSink {
             override fun signal(type: String, payloadJson: String) = browserEngine.p2pSignal(type, payloadJson)
             override fun put(off: Long, b64: String) = browserEngine.p2pPut(off, b64)
+            override fun want(off: Long, len: Int) = browserEngine.p2pWant(off, len)
+            override fun connect(toInstallationId: String, fileId: String) =
+                browserEngine.p2pConnect(toInstallationId, fileId)
+
+            override fun closeChannel() = browserEngine.p2pClose()
         }
     }
     private val videoCards = CardLayout()
@@ -888,8 +893,12 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         } else {
             "Ведёт: ${source.ownerNickname}$stateText$providerText · ${source.title ?: source.url}"
         }
-        if (source.url != loadedUrl) {
-            loadMedia(source.url, provider, source.playing, source.positionMs, source.rate)
+        // A local file always plays from this machine's own loopback server: the owner reads its
+        // own file, the viewer reads the cache fed by the direct channel. LAN rooms keep the
+        // published URL — there the peers already reach each other.
+        val playUrl = controller.playableUrl(source)
+        if (playUrl != loadedUrl) {
+            loadMedia(playUrl, provider, source.playing, source.positionMs, source.rate)
         } else {
             syncMedia(source)
         }

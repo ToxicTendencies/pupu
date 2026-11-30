@@ -817,8 +817,12 @@ class MainActivity : Activity() {
             PlaybackProvider.VK -> " · vk"
         }
         playbackSourceLabel.text = "Ведёт: ${source.ownerNickname}$orphanSuffix$providerSuffix · ${source.title ?: source.url}"
-        if (source.url != playbackLoadedUrl) {
-            playbackLoadedUrl = source.url
+        // A local file plays from this device's own loopback server: the owner reads its own
+        // file, the viewer reads the cache fed by the direct channel (internet rooms only; LAN
+        // keeps the published URL because the peers already reach each other).
+        val playUrl = controller.playableUrl(source)
+        if (playUrl != playbackLoadedUrl) {
+            playbackLoadedUrl = playUrl
             // §95: keep playback (and the room connection) alive under any app screen state.
             requestPlaybackNotificationPermission()
             PlaybackService.ensureStarted(this)
@@ -847,13 +851,14 @@ class MainActivity : Activity() {
     /** Native playback of a DIRECT (plain http media) source through ExoPlayer. */
     private fun loadDirectNative(source: PlaybackSource) {
         nativeModeActive = true
-        nativeLoadedUrl = source.url
+        val playUrl = controller.playableUrl(source)
+        nativeLoadedUrl = playUrl
         nativeYoutubeSubtitles = emptyList()
         nativeYoutubeHls = null
         nativeYoutubeHlsTried = false
         clearSourceSubtitleTracks()
         playerView.visibility = View.VISIBLE
-        val mediaUrl = PlaybackProviders.directUrl(source.url) ?: source.url
+        val mediaUrl = PlaybackProviders.directUrl(playUrl) ?: playUrl
         setNativeMedia(mediaUrl, source.title, extrapolatedPlaybackPositionMs(source), source.playing, source.rate)
     }
 
@@ -945,7 +950,7 @@ class MainActivity : Activity() {
      */
     private fun handleNativePlaybackError() {
         val source = controller.state().playback?.source ?: return
-        if (!nativeModeActive || nativeLoadedUrl != source.url) return
+        if (!nativeModeActive || nativeLoadedUrl != controller.playableUrl(source)) return
         val fallbackToWeb = PlaybackProviders.detect(source.url) == PlaybackProvider.YOUTUBE
         nativeModeActive = false
         nativeLoadedUrl = null
@@ -1196,6 +1201,21 @@ class MainActivity : Activity() {
 
                 override fun put(off: Long, b64: String) {
                     this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.put(" + off + "," + JSONObject.quote(b64) + ")")
+                }
+
+                override fun want(off: Long, len: Int) {
+                    this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.want(" + off + "," + len + ")")
+                }
+
+                override fun connect(toInstallationId: String, fileId: String) {
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.connect(" +
+                            JSONObject.quote(toInstallationId) + "," + JSONObject.quote(fileId) + ")",
+                    )
+                }
+
+                override fun closeChannel() {
+                    this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.close()")
                 }
             }
             // Insert below the last child (the subtitle TextView): FrameLayout draws later

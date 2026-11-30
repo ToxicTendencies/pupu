@@ -1,22 +1,31 @@
 package app.pupu.watch.client
 
+import app.pupu.watch.core.InstallationId
+import app.pupu.watch.core.SourceId
 import app.pupu.watch.core.network.BackendEndpoints
 import app.pupu.watch.core.playback.FileMediaSource
+import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.playback.MediaCache
+import app.pupu.watch.core.playback.PlaybackSource
 import app.pupu.watch.core.playback.RemoteMediaSource
+import app.pupu.watch.core.source.SourceState
 import java.io.File
 import java.nio.file.Files
 import java.util.Base64
 
 /**
- * Routing of the page's `P:` messages: the player page knows nothing about transports, so every
- * decision — where a window goes, which sender a frame reaches — is made here.
+ * Routing of the page's `P:` messages and the viewer loop around them: the player page knows
+ * nothing about transports, so every decision — where a window goes, which sender a frame
+ * reaches, which URL the player opens — is made here.
  */
 fun main() {
     val dir = Files.createTempDirectory("pupu-p2p-page").toFile()
     val controller = RoomClientController(dir, BackendEndpoints("ws://127.0.0.1:1/ws"))
     val signals = mutableListOf<String>()
     val puts = mutableListOf<Pair<Long, ByteArray>>()
+    val wants = mutableListOf<Pair<Long, Int>>()
+    val connects = mutableListOf<String>()
+    var closed = 0
     val sink = object : P2pPageSink {
         override fun signal(type: String, payloadJson: String) {
             signals += type
@@ -24,6 +33,18 @@ fun main() {
 
         override fun put(off: Long, b64: String) {
             puts += off to Base64.getDecoder().decode(b64)
+        }
+
+        override fun want(off: Long, len: Int) {
+            wants += off to len
+        }
+
+        override fun connect(toInstallationId: String, fileId: String) {
+            connects += "$toInstallationId/$fileId"
+        }
+
+        override fun closeChannel() {
+            closed++
         }
     }
     controller.p2pPageSink = sink
@@ -82,6 +103,74 @@ fun main() {
         controller.onP2pPageMessage("""{"t":"need","off":0,"len":16}""")
         Thread.sleep(200)
         check(puts.size == 1) { "an owner-less device must not answer window requests" }
+
+        // 8. The URL the player opens: a published URL for everything but an internet room's
+        //    local file, loopback for the viewer of one.
+        val share = LocalFileShare(fileId = "file-9", name = "video.mp4", sizeBytes = 4096, mime = "video/mp4")
+        val remoteSource = PlaybackSource(
+            id = SourceId("src-9"),
+            url = "http://192.168.1.5:49152/pupu-file/published",
+            title = "video.mp4",
+            ownerInstallationId = InstallationId("i_owner"),
+            ownerNickname = "Owner",
+            state = SourceState.ACTIVE,
+            playing = true,
+            positionMs = 0L,
+            anchorAtMs = 0L,
+            rate = 1.0,
+            startedAtMs = 0L,
+            localFile = share,
+        )
+        val ordinary = remoteSource.copy(localFile = null)
+        check(controller.playableUrlFor(ordinary, ActiveTransport.INTERNET) == ordinary.url) {
+            "a plain URL must be played as published"
+        }
+        check(controller.playableUrlFor(remoteSource, ActiveTransport.LAN_HOST) == remoteSource.url) {
+            "LAN rooms keep the owner's direct URL"
+        }
+        controller.startP2pViewer(share, "i_owner")
+        val loopback = controller.playableUrlFor(remoteSource, ActiveTransport.INTERNET)
+        check(loopback.startsWith("http://127.0.0.1:") && loopback.contains("/pupu-file/")) {
+            "an internet room's local file must play from this device's loopback server, was $loopback"
+        }
+
+        // 9. Reading through the viewer opens the peer exactly once and then only asks for
+        //    windows; the bytes come back through the page's deliver message.
+        val viewer = requireNotNull(controller.p2pViewer) { "the viewer source must be installed" }
+        val fileBytes = ByteArray(4096) { (it % 251).toByte() }
+        val readBack = arrayOfNulls<ByteArray>(1)
+        val reader = Thread {
+            readBack[0] = viewer.openStream(0).use { stream ->
+                val buffer = ByteArray(fileBytes.size)
+                var total = 0
+                while (total < buffer.size) {
+                    val n = stream.read(buffer, total, buffer.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                buffer.copyOf(total)
+            }
+        }.apply { isDaemon = true; start() }
+
+        waitUntil { wants.isNotEmpty() }
+        val firstWant = wants.first()
+        check(firstWant.first == 0L) { "the first window must start at 0, was $firstWant" }
+        controller.onP2pPageMessage(
+            """{"t":"deliver","off":0,"b64":"${Base64.getEncoder().encodeToString(fileBytes)}"}""",
+        )
+        reader.join(10_000)
+        check(!reader.isAlive) { "the read must finish once the window arrives" }
+        check(readBack[0]?.contentEquals(fileBytes) == true) { "the reader must get the owner's bytes" }
+
+        waitUntil { connects.size >= 1 }
+        check(connects.first() == "i_owner/file-9") { "the peer must open towards the file owner, was $connects" }
+        Thread.sleep(200)
+        check(connects.size == 1) { "the peer must be opened once per source, was $connects" }
+
+        // 10. Leaving the room closes the channel and drops the viewer source.
+        controller.close()
+        check(closed >= 1) { "leaving must close the page channel" }
+        check(controller.p2pViewer == null) { "leaving must drop the viewer source" }
     } finally {
         runCatching { controller.close() }
         runCatching { dir.deleteRecursively() }
