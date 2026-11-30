@@ -80,7 +80,7 @@
 
 ## Точки касания для п.5 (интеграция)
 
-Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`), **п.5 целиком — шаги 1–4** (страница `window.PupuP2P`, маршрутизация в `RoomClientController`, мосты `JcefVideoEngine`/`PlayerBridge`, петля зрителя), **п.6 — сквозной тест** (`ClientInternetLocalFileIntegration` против реального backend). Остаётся **живой смоук на двух клиентах** и п.7 (снять предупреждение).
+Сделано: п.1 (спайк), п.2 (протокол 1.7 + relay), п.3 (клиентские `p2p_*` + `P2pSignalHandler`), п.4 (`RemoteMediaSource` + `MediaCache`), **п.5 целиком — шаги 1–4** (страница `window.PupuP2P`, маршрутизация в `RoomClientController`, мосты `JcefVideoEngine`/`PlayerBridge`, петля зрителя), **п.6 — сквозной тест** (`ClientInternetLocalFileIntegration` против реального backend), **§143 — «плохой интернет» и «переподключение»** добавлены в `RemoteMediaVerification` (плюс уже закрытые «нехватка кэша», «уход владельца», «маленький/большой файл», «перемотка»). Остаётся **живой смоук на двух клиентах** и п.7 (снять предупреждение).
 
 **Решение по маршрутизации (принято при шаге 1, реализовано на шаге 2)**: страница **не знает про транспорт**. Все page→host сообщения приходят одним типом `P:` (`cefQuery` на desktop, `AndroidBridge.onP2pJson` на Android), и **`RoomClientController.onP2pPageMessage` разбирает их сам** — движок остаётся тонкой трубой:
 

@@ -4,6 +4,7 @@ import app.pupu.watch.core.playback.MediaCache
 import app.pupu.watch.core.playback.RemoteMediaSource
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * §121/§56/§143 for the viewer side of a shared local file: the bytes come from the owner on
@@ -111,7 +112,76 @@ fun main() {
     val failure = runCatching { dead.openStream(0).use { it.readBytes() } }.exceptionOrNull()
     check(failure is IOException) { "a silent owner must surface an IOException, was $failure" }
 
-    // 7. Leaving the room clears everything (§56).
+    // 7. §143 «плохой интернет»: the first answer arrives truncated. The reader must notice the
+    //    window is still short, ask again and only then finish.
+    val flakyDir = File(System.getProperty("java.io.tmpdir"), "pupu-remote-flaky-${System.nanoTime()}")
+    flakyDir.deleteOnExit()
+    val flakyCache = MediaCache(flakyDir, maxBytes = 1024L * 1024, chunkBytes = 64L * 1024)
+    var truncated = true
+    lateinit var flaky: RemoteMediaSource
+    flaky = RemoteMediaSource(
+        length = remote.size.toLong(),
+        contentType = "video/mp4",
+        cache = flakyCache,
+        requestRange = { offset, length ->
+            val from = offset.toInt()
+            val to = if (truncated) {
+                truncated = false
+                minOf(from + 8 * 1024, remote.size)
+            } else {
+                minOf(from + length.toInt(), remote.size)
+            }
+            flaky.deliver(offset, remote.copyOfRange(from, to))
+        },
+        fetchTimeoutMs = 5_000,
+    )
+    val afterTruncation = flaky.openStream(0).use { it.readBytes() }
+    check(afterTruncation.contentEquals(remote)) { "a truncated first answer must be recovered from" }
+    check(!truncated) { "the reader must have asked a second time" }
+
+    // 8. §143 «переподключение»: the channel dies mid-read and comes back later. Nothing is
+    //    delivered while it is down, so the reader has to survive on its own retry loop.
+    val outageDir = File(System.getProperty("java.io.tmpdir"), "pupu-remote-outage-${System.nanoTime()}")
+    outageDir.deleteOnExit()
+    val outageCache = MediaCache(outageDir, maxBytes = 1024L * 1024, chunkBytes = 64L * 1024)
+    val down = AtomicBoolean(true)
+    lateinit var reconnecting: RemoteMediaSource
+    reconnecting = RemoteMediaSource(
+        length = remote.size.toLong(),
+        contentType = "video/mp4",
+        cache = outageCache,
+        requestRange = { offset, length ->
+            if (!down.get()) {
+                val from = offset.toInt()
+                val to = minOf(from + length.toInt(), remote.size)
+                reconnecting.deliver(offset, remote.copyOfRange(from, to))
+            }
+        },
+        fetchTimeoutMs = 10_000,
+    )
+    val recovered = arrayOfNulls<ByteArray>(1)
+    val duringOutage = Thread {
+        recovered[0] = runCatching {
+            reconnecting.openStream(0).use { stream ->
+                val buffer = ByteArray(remote.size)
+                var total = 0
+                while (total < buffer.size) {
+                    val n = stream.read(buffer, total, buffer.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                buffer.copyOf(total)
+            }
+        }.getOrNull()
+    }.apply { isDaemon = true; start() }
+    Thread.sleep(400)
+    check(recovered[0] == null) { "nothing may arrive while the channel is down" }
+    down.set(false)
+    duringOutage.join(20_000)
+    check(!duringOutage.isAlive) { "the read must finish after the channel comes back" }
+    check(recovered[0]?.contentEquals(remote) == true) { "the reader must recover the whole file" }
+
+    // 9. Leaving the room clears everything (§56).
     cache.clear()
     check(cache.sizeBytes() == 0L) { "clear() must drop the whole cache" }
 
