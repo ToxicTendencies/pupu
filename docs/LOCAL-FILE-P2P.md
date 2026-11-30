@@ -52,13 +52,31 @@
 
 ## Порядок работ
 
-1. **Спайк (снять риск первым делом)**: подтвердить `RTCPeerConnection` + `createDataChannel` в JCEF (Chromium 146) и в Android System WebView (Chromium 145). Это главный неизвестный: WebView не всегда включал WebRTC, и если он выключен — дизайн меняется на нативные библиотеки (`dev.onvoid.webrtc:webrtc-java` 0.10.0 с `windows-x86_64`, `io.github.webrtc-sdk:android` 125.6422.07 — обе доступны в Maven Central, проверено). Прогон: временный пробник в каждой платформе, два peer в одном контексте, loopback ICE без внешнего STUN, замер пропускной способности; после подтверждения пробники удаляются (устоявшийся проектный стиль).
+1. ~~**Спайк (снять риск первым делом)**~~ — **ВЫПОЛНЕН 2026-11-30, результат ниже**: `RTCPeerConnection` + `createDataChannel` работают и в JCEF, и в Android System WebView → **нативные библиотеки не нужны**, остаёмся на странице/WebView.
 2. Протокол `1.7` / флаг `p2p-v1`: Kotlin `Protocol.kt` + `protocol.mjs` + features в `hello_ack` + `PROTOCOL.md` (по образцу `local-file-v1`).
 3. Backend: relay `p2p_*` в `hub.mjs` (только forwarding между участниками комнаты) + тест в стиле `backend/test/playback.test.mjs`.
 4. Core: `P2pChannel`-абстракция + `RemoteMediaSource` + кэш §56 (`core/playback/` рядом с `LocalMedia.kt`).
 5. Desktop и Android: создание/приём peer, STUN (`stun.l.google.com:19302` — address discovery, медиатрафик через него не идёт), интеграция с `startLocalFilePlayback`.
 6. Тесты §143: маленький/большой файл, перемотка вперёд/назад, пауза, плохой интернет, переподключение, нехватка кэша, уход владельца.
 7. Убрать честное предупреждение «файл пока открывает только владелец» из обоих UI (оно останется только на сетях, где ICE не прошёл).
+
+## Результат спайка (2026-11-30)
+
+Один и тот же пробник — два `RTCPeerConnection` в одном контексте, loopback ICE без внешнего STUN, `createDataChannel` → 64 КБ в одну сторону и ответ в другую — прогнан в настоящих движках обеих платформ:
+
+| Платформа | Движок | Результат |
+|---|---|---|
+| Android | System WebView **Chromium 145** (`145.0.7632.218`) | `hasRTCPeerConnection:true`, `channelOpen:true`, `bOpen:true`, `aBytes:11`, `result:"ok"` |
+| Windows | JCEF **Chromium 146** (`146.0.7680.179`) | `hasRTCPeerConnection:true`, `channelOpen:true`, `bOpen:true`, `aBytes:11`, `result:"ok"` |
+
+Вывод: **WebRTC DataChannel доступен на обеих платформах без дополнительных зависимостей** — запасной вариант с `webrtc-java`/`webrtc-sdk` отпадает, разрез 3 остаётся на странице/WebView.
+
+Как прогнано (чтобы повторить):
+
+- пробник — `build/webrtc-probe.mjs` (вне git, каталог `build/` игнорируется); аргумент — base URL DevTools, по умолчанию `http://127.0.0.1:9333`;
+- **Android**: в debug-сборку добавлен `WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)` (оставлен в проекте — он и дальше нужен для диагностики на устройствах), затем `adb forward tcp:9333 localabstract:webview_devtools_remote_<pid>` и `node build/webrtc-probe.mjs`;
+- **Windows**: временно выставлялся `settings.remote_debugging_port = 9334` в `JcefVideoEngine` (строка после прогона удалена), `node build/webrtc-probe.mjs http://127.0.0.1:9334`; если страницы ещё нет, пробник сам создаёт её через `Target.createTarget`;
+- попутно пойманы две собственные ошибки пробника, а не движка: `await` внутри не-async колбэка `new Promise(executor)` и обработчик `ondatachannel`, повешенный на отправляющую сторону.
 
 ## Открытые вопросы
 

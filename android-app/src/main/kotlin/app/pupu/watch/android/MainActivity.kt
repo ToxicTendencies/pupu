@@ -209,6 +209,9 @@ class MainActivity : Activity() {
     private val stateListener = ClientStateListener { state -> runOnUiThread { render(state) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Debug builds only: lets the WebRTC capability probe attach DevTools to the player
+        // WebView from adb and read `RTCPeerConnection` support straight out of the real engine.
+        if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         super.onCreate(savedInstanceState)
         controller = (lastNonConfigurationInstance as? RoomClientController)
             ?: RoomClientController(filesDir, BackendEndpoints(BuildConfig.PUPU_BACKEND_URL))
