@@ -676,3 +676,9 @@
 - **проверки**: `:core/:client-common/:desktop/:android-app` compile = 0, `scripts/verify-all-local.sh` **EXIT=0** (все JVM-верификации + `LAN_LOCAL_FILE_INTEGRATION_OK` + backend **28/28** + network/recovery);
 - штампы → **b22.10.10** (окно ПК, заголовок APK);
 - что остаётся: P2P-канал для интернет-комнат, кэш зрителя §56, тесты §143, device-проверка выбора файла на реальных устройствах.
+
+## 2026-11-30 — коммит накопленной работы и дизайн разреза 3 (P2P)
+
+- **первый коммит после Stage 1**: `2b8160b` «Add chat, playback, web sources, resilient reconnect and local files» — в него вошло всё, что копилось с этапа 2 (чат, воспроизведение, веб-источники, фиксы device-жабоб, переподключение, разрезы 1–2 §121), 115 файлов, рабочее дерево чистое; отдельно поправлены два момента упаковки: exec-бит всех `scripts/*.sh` восстановлен в индексе (`100755`), а `core.filemode=false` выставлен для Windows — иначе git на NTFS считал бы их постоянно изменёнными; в `.gitignore` добавлены `hs_err_pid*.log` и `**/.layero/` (там может лежать токен деплоя);
+- **записан дизайн разреза 3** в новый `docs/LOCAL-FILE-P2P.md`: сигналинг `p2p_want/offer/answer/candidate/closed` по существующему room WebSocket (сервер — только relay SDP/ICE), протокол Range поверх DataChannel, повторное использование `LocalMediaServer` на `127.0.0.1` у зрителя + новый `RemoteMediaSource` (поэтому DIRECT-пути плееров не меняются вообще), кэш §56, порядок работ из 7 шагов и открытые вопросы (STUN, симметричный NAT без TURN, число одновременных зрителей);
+- **главный риск зафиксирован первым пунктом плана**: подтвердить `RTCPeerConnection`+DataChannel в JCEF (Chromium 146) и Android WebView (Chromium 145) — если WebView без WebRTC, переход на `dev.onvoid.webrtc:webrtc-java` 0.10.0 / `io.github.webrtc-sdk:android` 125.6422.07 (обе доступны в Maven Central, проверено).
