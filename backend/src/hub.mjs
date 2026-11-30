@@ -128,6 +128,12 @@ export class ConnectionHub {
         case 'playback_suggest': this.#playbackSuggest(connection, message); break;
         case 'playback_suggestion_action': this.#playbackSuggestionAction(connection, message); break;
         case 'playback_request': this.#playbackRequest(connection, message); break;
+        case 'p2p_want':
+        case 'p2p_offer':
+        case 'p2p_answer':
+        case 'p2p_candidate':
+        case 'p2p_closed':
+          this.#p2pRelay(connection, message); break;
         default:
           connection.peer.sendJson(envelope('error', {
             code: 'UNSUPPORTED_MESSAGE', message: `Unsupported message type: ${message.type}`,
@@ -197,7 +203,7 @@ export class ConnectionHub {
       features: [
         'room-core-v1', 'reconnect-v1', 'room-replication-v1', 'installation-proof-v1',
         'room-privacy-v1', 'room-admission-v1', 'room-invite-v1', 'room-template-permissions-v1',
-        'client-carried-room-recovery-v1', 'chat-v1', 'playback-v1', 'screen-share-v1', 'local-file-v1',
+        'client-carried-room-recovery-v1', 'chat-v1', 'playback-v1', 'screen-share-v1', 'local-file-v1', 'p2p-v1',
       ],
     }, message.messageId));
   }
@@ -555,6 +561,54 @@ export class ConnectionHub {
     const payload = message.payload ?? {};
     this.#playbackContext(connection, payload);
     this.#sendPlaybackState(connection, payload.roomId);
+  }
+
+  /**
+   * Relays WebRTC signalling between two room participants (master-spec §14, §121;
+   * docs/ARCHITECTURE.md §11). The server only binds the peers: it addresses the SDP/ICE
+   * payload to the right installation, never stores it and never sees a media byte. `p2p_want`
+   * is resolved against the authoritative playback state, so a viewer cannot ask for a file
+   * that is not the room's current local source.
+   */
+  #p2pRelay(connection, message) {
+    const payload = message.payload ?? {};
+    const roomId = payload.roomId;
+    requireId(roomId, 'roomId');
+    if (!connection.rooms.has(roomId)) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
+    const state = this.#rooms.snapshotFor(roomId);
+
+    let targetInstallationId;
+    if (message.type === 'p2p_want') {
+      const fileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : '';
+      if (!fileId) throw new RoomRuleViolation('BAD_REQUEST', 'fileId is required');
+      const source = this.#playbackFor(roomId).snapshot().source;
+      if (!source || !source.localFile || source.localFile.fileId !== fileId) {
+        throw new RoomRuleViolation('SOURCE_REQUIRED', 'No such local file source in this room');
+      }
+      targetInstallationId = source.ownerInstallationId;
+    } else {
+      targetInstallationId = typeof payload.toInstallationId === 'string' ? payload.toInstallationId.trim() : '';
+      if (!targetInstallationId) throw new RoomRuleViolation('BAD_REQUEST', 'toInstallationId is required');
+      if (targetInstallationId === connection.installationId) {
+        throw new RoomRuleViolation('BAD_REQUEST', 'Cannot signal yourself');
+      }
+      if (!Object.values(state.participants).some((p) => p.installationId === targetInstallationId)) {
+        throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Target is not a participant of this room');
+      }
+    }
+
+    let connections;
+    try { connections = this.#rooms.connectionsFor(roomId); } catch { return; }
+    const target = connections.find((c) => c.installationId === targetInstallationId);
+    if (!target) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Target is not connected');
+
+    // Whitelist the fields we pass through: the relay must not become an arbitrary
+    // message-forger between participants.
+    const forwarded = { roomId, fromInstallationId: connection.installationId };
+    for (const field of ['fileId', 'sdp', 'candidate', 'reason']) {
+      if (payload[field] !== undefined) forwarded[field] = payload[field];
+    }
+    target.peer.sendJson(envelope(message.type, forwarded));
   }
 
   #sendPlaybackState(connection, roomId) {

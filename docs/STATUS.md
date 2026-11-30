@@ -8,6 +8,14 @@
 
 **Направление с 2026-11-30 по решению пользователя:** основная линия — новая функциональность master-spec §135 (локальные видео → веб-источник → screen share → несколько источников/плитка → индивидуальный звук → адаптивная нагрузка); device-тесты и жалобы — коротким контуром по мере поступления. Архитектурное ограничение: **backend только связывает участников, байты тяжёлых потоков идут между клиентами напрямую** (`docs/CHANGES.md` «Изменение 2026-11-30», `docs/ARCHITECTURE.md` §11).
 
+Сделано 2026-11-30, пятый разрез — **§121 разрез 3, п.2: протокол 1.7 + signaling-relay**:
+
+- protocol **1.7** + флаг **`p2p-v1`** (`Protocol.kt`, `protocol.mjs`, features в `hello_ack`, `PROTOCOL.md` — раздел «Прямой канал P2P»);
+- relay `p2p_want/offer/answer/candidate/closed` в `hub.mjs`: сервер адресует SDP/ICE нужной стороне, не хранит их и не видит медиа; `p2p_want` резолвится сервером по актуальному `playback_state.source.localFile.fileId` (зритель не может запросить чужой файл); whitelist полей `fileId/sdp/candidate/reason`;
+- ошибки relay: `NOT_IN_ROOM`, `SOURCE_REQUIRED`, `BAD_REQUEST`, `PARTICIPANT_NOT_FOUND`;
+- новый `backend/test/p2p.test.mjs` — 5 тестов (флаги, резолв владельца, круговой обмен, отказы, посторонний вне комнаты);
+- проверки: `scripts/verify-all-local.sh` **EXIT=0**, backend **33/33** (было 28), JVM-верификации и network/recovery зелёные.
+
 Сделано 2026-11-30, четвёртый разрез — **§121 разрез 2: выбор файла в UI (ПК и Android)**, штампы **b22.10.10**:
 
 - общий API `RoomClientController.startLocalFilePlayback(source, name, mime)`: один `LocalMediaServer` на приложение, одна живая шара за раз, `stopPlayback()`/выход из комнаты/`close()` отзывают шару и гасят сервер (§57);

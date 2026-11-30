@@ -1,4 +1,4 @@
-export const PROTOCOL = Object.freeze({ major: 1, minor: 6 });
+export const PROTOCOL = Object.freeze({ major: 1, minor: 7 });
 export const MAX_MESSAGE_BYTES = 256 * 1024;
 
 export function isProtocolCompatible(version) {

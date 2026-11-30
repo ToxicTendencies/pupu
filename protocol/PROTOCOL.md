@@ -1,4 +1,4 @@
-# Pupu Watch wire protocol v1.6
+# Pupu Watch wire protocol v1.7
 
 ## Envelope
 
@@ -6,7 +6,7 @@
 
 ```json
 {
-  "protocol": { "major": 1, "minor": 6 },
+  "protocol": { "major": 1, "minor": 7 },
   "messageId": "unique-per-sender",
   "sentAtMs": 0,
   "type": "hello",
@@ -22,7 +22,8 @@
 - `1.3` — client-carried encrypted room recovery capsule для восстановления после stateless/cold restart backend;
 - `1.4` — room chat: text/image/system messages, server-side ring buffer истории и chat permissions;
 - `1.5` — room playback: единый authoritative источник (прямая http(s)-ссылка на видео), очередь, предложения, claim/transfer/orphaned и feature flag `playback-v1`;
-- `1.6` — локальный видеофайл как источник (master-spec §121): необязательный дескриптор `localFile` в `playback_start`/`playback_state` и feature flag `local-file-v1`.
+- `1.6` — локальный видеофайл как источник (master-spec §121): необязательный дескриптор `localFile` в `playback_start`/`playback_state` и feature flag `local-file-v1`;
+- `1.7` — прямой канал между участниками: signaling-relay `p2p_*` по room WebSocket и feature flag `p2p-v1`. Сервер только связывает две стороны, медиатрафик через него не проходит.
 
 ## Installation authentication
 
@@ -68,7 +69,8 @@ Handshake каждого нового WebSocket-соединения:
 - `chat-v1`;
 - `playback-v1`;
 - `screen-share-v1`;
-- `local-file-v1`.
+- `local-file-v1`;
+- `p2p-v1`.
 
 ## Room settings
 
@@ -358,6 +360,31 @@ Feature flag `local-file-v1` (protocol `1.6`). Владелец публикуе
 - **владелец покинул комнату → источник закрывается** (state уходит в `null`), а не переходит в `ORPHANED`: байты живут на устройстве владельца и после его ухода недостижимы (§57). Соответственно `playback_claim`/`ownerReturned` для локального файла бессмысленны и игнорируются;
 - кэш зрителя, лимиты и очистка после выхода из комнаты — §56; это локальное поведение клиента, в wire не попадает;
 - совместимость: старый клиент (< 1.6) проигнорирует `localFile` и попытается открыть `url` как обычный поток — в LAN он заработает, потому что URL достижим; клиент без `local-file-v1`, получающий локальный файл в **интернет**-комнате, получит недостижимый URL и должен показать честную ошибку источника.
+
+## Прямой канал P2P
+
+Feature flag `p2p-v1` (protocol `1.7`). Существующий room WebSocket используется **только как signaling**: сервер адресует SDP/ICE нужной стороне, не хранит их и не видит ни байта медиа (`docs/ARCHITECTURE.md` §11, master-spec §14).
+
+| Тип | Кто шлёт | Payload |
+|---|---|---|
+| `p2p_want` | зритель → сервер | `{ roomId, fileId }` |
+| `p2p_want` | сервер → владелец источника | `{ roomId, fileId, fromInstallationId }` |
+| `p2p_offer` | инициатор → сервер → адресат | `{ roomId, toInstallationId, sdp }` → `{ roomId, sdp, fromInstallationId }` |
+| `p2p_answer` | ответный → сервер → адресат | как `p2p_offer` |
+| `p2p_candidate` | обе стороны | `{ roomId, toInstallationId, candidate }` → `{ roomId, candidate, fromInstallationId }` |
+| `p2p_closed` | обе стороны | `{ roomId, toInstallationId, reason? }` → `{ roomId, reason?, fromInstallationId }` |
+
+Правила relay:
+
+- отправитель обязан быть участником комнаты (`NOT_IN_ROOM`);
+- `p2p_want` **не содержит адресата**: сервер сам находит владельца по актуальному `playback_state.source.localFile.fileId`. Файла нет в текущем источнике → `SOURCE_REQUIRED`; так зритель не может попросить чужой/устаревший файл;
+- для остальных типов `toInstallationId` обязателен (`BAD_REQUEST`), должен быть участником комнаты (`PARTICIPANT_NOT_FOUND`) и не совпадать с отправителем (`BAD_REQUEST`); адресат офлайн → `PARTICIPANT_NOT_FOUND`;
+- через relay проходит **whitelist полей** `fileId`, `sdp`, `candidate`, `reason` — лишние поля отбрасываются, relay не может подделать произвольное сообщение;
+- SDP/ICE не буферизуются и не сохраняются: доставка одноразовая, при отсутствии адресата — ошибка отправителю.
+
+Сообщения relay не меняют состояние комнаты и не участвуют в `room_snapshot`.
+
+Совместимость: клиент со старым backend (< 1.7) получит `UNSUPPORTED_MESSAGE` на `p2p_*`; новый backend принимает клиентов 1.x, но старые клиенты `p2p-*` не шлют. Feature-флаг — единственный надёжный признак готовности обеих сторон.
 
 ## Ограничения WebSocket transport
 

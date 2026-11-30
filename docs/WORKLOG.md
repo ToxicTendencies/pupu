@@ -693,3 +693,14 @@
 - попутно пойманы две ошибки самого пробника, а не движка: `await` внутри не-async колбэка `new Promise(executor)` (SyntaxError ровно на строке `await a.createOffer()`) и обработчик `ondatachannel`, повешенный на отправляющую сторону — из-за чего первый прогон отчитался `result:"timeout"` при открытом канале;
 - **проверки после спайка**: временный `remote_debugging_port` убран (`git status` — изменён только `MainActivity.kt` с debug-флагом), `:desktop:compileKotlin` = 0, `scripts/verify-all-local.sh` **EXIT=0**, APK пересобран с production URL (18:49:49), штамп `22.10.10` и debug-маркеры подтверждены в dex;
 - что дальше: п.2–7 плана из `docs/LOCAL-FILE-P2P.md` — протокол `1.7`/`p2p-v1`, relay `p2p_*` в backend, `RemoteMediaSource` + кэш §56, интеграция в обе платформы, тесты §143, снятие предупреждения «файл пока открывает только владелец».
+
+## 2026-11-30 — §121 разрез 3, п.2: протокол 1.7 / `p2p-v1` и signaling-relay в backend
+
+- **protocol → 1.7, флаг `p2p-v1`**: `Protocol.kt`, `backend/src/protocol.mjs`, features в `hello_ack`; `PROTOCOL.md` — changelog, флаги и новый раздел «Прямой канал P2P» (таблица типов, правила relay, ошибки, совместимость);
+- **relay в `hub.mjs` (`#p2pRelay`)** — сервер **только связывает** две стороны (`docs/ARCHITECTURE.md` §11): пять типов `p2p_want/offer/answer/candidate/closed`; адресация по существующему room WebSocket, SDP/ICE не буферизуются и не сохраняются, ни байта медиа через backend не проходит;
+- **`p2p_want` без адресата**: сервер сам находит владельца по актуальному `playback_state.source.localFile.fileId` — зритель не может попросить чужой или устаревший файл (нет в источнике → `SOURCE_REQUIRED`);
+- **проверки адресата**: отправитель обязан быть участником комнаты (`NOT_IN_ROOM`), `toInstallationId` обязателен (`BAD_REQUEST`), должен быть участником (`PARTICIPANT_NOT_FOUND`) и не совпадать с отправителем (`BAD_REQUEST`), адресат офлайн → `PARTICIPANT_NOT_FOUND`;
+- **whitelist полей** `fileId`/`sdp`/`candidate`/`reason`: лишние поля отбрасываются — relay не может стать форжером произвольных сообщений между участниками (покрыто тестом);
+- **новый `backend/test/p2p.test.mjs` — 5 тестов, все зелёные**: флаги в `hello_ack`; `p2p_want` резолвится в владельца и несёт `fromInstallationId`; круговой обмен offer → answer → candidate → closed между двумя пирами (плюс проверка, что `toInstallationId` не эхо и `evil` не проходит); отказы `SOURCE_REQUIRED`/`PARTICIPANT_NOT_FOUND`/`BAD_REQUEST`; посторонний вне комнаты получает `NOT_IN_ROOM`;
+- **проверки**: `node --check` для `hub.mjs` и теста, `scripts/verify-all-local.sh` **EXIT=0**, backend **33/33** (было 28), все JVM-верификации и network/recovery на месте — протокол 1.7 никого не сломал;
+- что дальше (п.3–5 плана): клиентские методы отправки `p2p_*` в `core`, `RemoteMediaSource` + кэш §56, интеграция в desktop/Android поверх WebRTC в странице-плеере.
