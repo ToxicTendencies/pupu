@@ -13,9 +13,12 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -27,6 +30,7 @@ import android.text.InputType
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -70,6 +74,7 @@ import app.pupu.watch.core.network.BackendEndpoints
 import app.pupu.watch.core.network.lan.DiscoveredLanRoom
 import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.room.RoomSettings
+import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.RoomVisibility
 import org.json.JSONArray
 import org.json.JSONObject
@@ -220,6 +225,21 @@ class MainActivity : Activity() {
     @Volatile private var siteMaskChangedAtMs = 0L
     private var lastCaptureWidth = 0
     private var lastCaptureHeight = 0
+    // §123 screen share (plan slice 3): the projection itself lives in [ScreenShareService]
+    // (process scope, survives rotations); the activity owns the consent flow, the region
+    // picker, the share row and the viewer's card.
+    private lateinit var shareRow: LinearLayout
+    private lateinit var shareStartButton: Button
+    private lateinit var shareRegionButton: Button
+    private lateinit var shareAppButton: Button
+    private lateinit var shareStopButton: Button
+    private lateinit var shareStatusLabel: TextView
+    private var screenFrameView: ImageView? = null
+    private var screenStatusView: TextView? = null
+    private var screenCardShown = false
+    private var pendingShareAtMs: Long? = null
+    private var pickingRegion = false
+    private var pendingRegionPick = false
     private val pageEncodeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "pupu-page-jpeg").apply { isDaemon = true }
     }
@@ -253,6 +273,9 @@ class MainActivity : Activity() {
         // §122 (plan slice 4): the viewer draws what arrives — decode on the frame's thread,
         // only the bitmap swap happens on the UI thread.
         controller.onPageFrame = { jpeg -> handleIncomingPageFrame(jpeg) }
+        // §123 (plan slice 3): same for the sharer's frames.
+        controller.onScreenFrame = { jpeg -> handleIncomingScreenFrame(jpeg) }
+        ScreenShareService.controller = controller
         // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
         // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
         window.decorView.post { runCatching { ensurePlayerWebView().visibility = View.GONE } }
@@ -456,6 +479,34 @@ class MainActivity : Activity() {
         playbackUrlRow.addView(maskInputsCheck)
         playbackClaim = smallButton("Забрать") { controller.claimPlayback() }.apply { visibility = View.GONE }
         playbackUrlRow.addView(playbackClaim)
+
+        // §123 screen share (plan slice 3): consent flow + honest Android limitation.
+        shareRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+        }
+        shareStartButton = smallButton("Экран") { requestScreenShare(wantRegion = false) }
+        shareRegionButton = smallButton("Область") { requestScreenShare(wantRegion = true) }
+        shareAppButton = smallButton("Приложение") {
+            // §63: Android provides no API to grab another app's window — say it, don't fake it.
+            Toast.makeText(this, "На Android доступен только показ всего экрана", Toast.LENGTH_LONG).show()
+        }
+        shareStopButton = smallButton("Стоп") {
+            pendingShareAtMs = null
+            ScreenShareService.stop(this)
+            runCatching { controller.stopScreenShare() }
+        }.apply { visibility = View.GONE }
+        shareStatusLabel = TextView(this).apply {
+            setTextColor(Color.parseColor(Ui.TEXT))
+            textSize = 13f
+        }
+        shareRow.addView(shareStartButton)
+        shareRow.addView(shareRegionButton)
+        shareRow.addView(shareAppButton)
+        shareRow.addView(shareStopButton)
+        shareRow.addView(shareStatusLabel)
         playbackControlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -496,6 +547,7 @@ class MainActivity : Activity() {
         playbackControlRow.addView(playbackTimeLabel)
         root.addView(playbackControlRow)
         root.addView(playbackUrlRow)
+        root.addView(shareRow)
         // Chat sits right under the player (bounded 140dp list + input): messages must be
         // visible without digging through the settings/sections scroll below.
         val chatBlock = LinearLayout(this).apply {
@@ -683,6 +735,7 @@ class MainActivity : Activity() {
     }
 
     private fun render(state: ClientUiState) {
+        renderShareState(state)
         status.text = state.statusText
         refreshButton.isEnabled = state.room != null ||
             state.awaitingApproval ||
@@ -2028,6 +2081,203 @@ class MainActivity : Activity() {
         }
     }
 
+    // --- screen share (§123, plan slice 3) --------------------------------------------
+
+    /** §63: asks the OS for the screen-capture consent; the service starts after the answer. */
+    private fun requestScreenShare(wantRegion: Boolean) {
+        if (controller.state().room == null) {
+            Toast.makeText(this, "Сначала войдите в комнату", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingRegionPick = wantRegion
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_SHARE)
+    }
+
+    /** The consent dialog answered: bring the projection up and start the share (or, for a
+     *  region, first let the user pick one on the opening frame). */
+    private fun onScreenShareConsent(resultCode: Int, data: Intent?) {
+        if (resultCode != RESULT_OK || data == null) return
+        if (pendingRegionPick) {
+            pickingRegion = true
+            ScreenShareService.listener = regionListener
+            ScreenShareService.start(this, resultCode, data, outputEnabled = false)
+        } else {
+            ScreenShareService.start(this, resultCode, data, outputEnabled = true)
+            pendingShareAtMs = System.currentTimeMillis()
+            controller.startScreenShare("FULL_SCREEN")
+        }
+        pendingRegionPick = false
+    }
+
+    private val regionListener = object : ScreenShareService.Listener {
+        override fun onFirstFrame(bitmap: Bitmap) {
+            runOnUiThread {
+                if (!pickingRegion) return@runOnUiThread
+                showRegionPicker(bitmap) { rect ->
+                    pickingRegion = false
+                    ScreenShareService.listener = null
+                    ScreenShareService.applyRegion(rect)
+                    pendingShareAtMs = System.currentTimeMillis()
+                    controller.startScreenShare(
+                        "REGION",
+                        "${rect.left},${rect.top},${rect.right},${rect.bottom}",
+                    )
+                }
+            }
+        }
+
+        override fun onProjectionError(message: String) {
+            runOnUiThread {
+                pickingRegion = false
+                ScreenShareService.listener = null
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** §64: the user drags the rectangle on the very frame the viewers would receive. */
+    private fun showRegionPicker(frame: Bitmap, onPicked: (Rect) -> Unit) {
+        val picker = RegionPickerView(this, frame)
+        AlertDialog.Builder(this)
+            .setTitle("Область показа")
+            .setView(picker)
+            .setPositiveButton("Показать") { _, _ ->
+                val rect = picker.selection
+                if (rect.width() < 16 || rect.height() < 16) {
+                    // Too small: open again with the same frame instead of silently sharing all.
+                    showRegionPicker(frame, onPicked)
+                } else {
+                    onPicked(rect)
+                }
+            }
+            .setNegativeButton("Отмена") { _, _ -> cancelRegionPick() }
+            .setOnCancelListener { cancelRegionPick() }
+            .show()
+    }
+
+    private fun cancelRegionPick() {
+        pickingRegion = false
+        ScreenShareService.listener = null
+        ScreenShareService.stop(this)
+    }
+
+    /** Room-state driven: share row, statuses, the viewer's card, and projection cleanup. */
+    private fun renderShareState(state: ClientUiState) {
+        val room = state.room
+        if (room == null) {
+            shareRow.visibility = View.GONE
+            if (ScreenShareService.active) ScreenShareService.stop(this)
+            pendingShareAtMs = null
+            pickingRegion = false
+            ScreenShareService.listener = null
+            hideScreenCard()
+            return
+        }
+        shareRow.visibility = View.VISIBLE
+        val share = room.screenShare
+        val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
+        shareStartButton.isEnabled = share == null
+        shareRegionButton.isEnabled = share == null
+        shareAppButton.isEnabled = share == null
+        shareStopButton.visibility = if (weAreSharer) View.VISIBLE else View.GONE
+
+        if (weAreSharer) {
+            pendingShareAtMs = null
+            shareStatusLabel.text = shareStatusText(share!!, room)
+        } else {
+            shareStatusLabel.text = share?.let { shareStatusText(it, room) } ?: " "
+            // A refused command or an ended share must not leave the projection running; the
+            // wait covers the snapshot round-trip after we sent the share command.
+            if (ScreenShareService.active && !pickingRegion) {
+                val pending = pendingShareAtMs
+                if (pending == null || System.currentTimeMillis() - pending > 3_000) {
+                    ScreenShareService.stop(this)
+                    pendingShareAtMs = null
+                }
+            }
+            if (!ScreenShareService.active) pendingShareAtMs = null
+        }
+
+        val showScreenCard = share != null && !weAreSharer
+        if (showScreenCard) {
+            ensureScreenFrameView().visibility = View.VISIBLE
+            val status = ensureScreenStatus()
+            status.text = when (state.activeTransport) {
+                ActiveTransport.INTERNET -> shareStatusText(share!!, room)
+                else -> "Screen share доступен только в интернет-комнате"
+            }
+            status.visibility = View.VISIBLE
+            screenCardShown = true
+        } else {
+            hideScreenCard()
+        }
+    }
+
+    private fun hideScreenCard() {
+        if (!screenCardShown) return
+        screenCardShown = false
+        screenFrameView?.let { it.setImageDrawable(null); it.visibility = View.GONE }
+        screenStatusView?.visibility = View.GONE
+    }
+
+    private fun shareStatusText(share: app.pupu.watch.core.room.ScreenShareInfo, room: RoomState): String {
+        val type = when (share.sourceType) {
+            app.pupu.watch.core.source.SourceType.FULL_SCREEN -> "весь экран"
+            app.pupu.watch.core.source.SourceType.REGION -> "область"
+            app.pupu.watch.core.source.SourceType.APPLICATION -> "приложение"
+            else -> share.sourceType.name.lowercase()
+        }
+        if (share.sharedByInstallationId == controller.identity.installationId) return "Идёт показ: $type"
+        val nickname = room.participants.values
+            .find { it.installationId == share.sharedByInstallationId }?.nickname ?: "участник"
+        return "Показывает $nickname · $type"
+    }
+
+    /** Viewer: one frame of the shared screen — decode here, swap on the UI thread. */
+    private fun handleIncomingScreenFrame(jpeg: ByteArray) {
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+        runOnUiThread {
+            if (!screenCardShown) return@runOnUiThread
+            val frame = ensureScreenFrameView()
+            frame.setImageBitmap(bitmap)
+            frame.visibility = View.VISIBLE
+        }
+    }
+
+    private fun ensureScreenFrameView(): ImageView {
+        screenFrameView?.let { return it }
+        val view = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+        playbackVideoContainer?.let { container -> container.addView(view) }
+        screenFrameView = view
+        return view
+    }
+
+    private fun ensureScreenStatus(): TextView {
+        screenStatusView?.let { return it }
+        val view = TextView(this).apply {
+            setTextColor(Color.parseColor(Ui.TEXT))
+            textSize = 13f
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setBackgroundColor(Color.parseColor("#CC101014"))
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        playbackVideoContainer?.let { container ->
+            val params = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            )
+            container.addView(view, params)
+        }
+        screenStatusView = view
+        return view
+    }
+
     /**
      * One capture opportunity (runs on the UI thread — `View.draw` demands it): skip unless a
      * viewer is actually waiting for a frame, draw the site into a bitmap and JPEG it on the
@@ -2086,6 +2336,10 @@ class MainActivity : Activity() {
         }
         if (requestCode == REQUEST_LOCAL_FILE) {
             if (resultCode == RESULT_OK) data?.data?.let(::startLocalFileFrom)
+            return
+        }
+        if (requestCode == REQUEST_SCREEN_SHARE) {
+            onScreenShareConsent(resultCode, data)
             return
         }
         if (requestCode != REQUEST_CHAT_IMAGES || resultCode != RESULT_OK || data == null) return
@@ -2462,6 +2716,9 @@ class MainActivity : Activity() {
         }
         playbackWebView = null
         controller.onPageFrame = null
+        controller.onScreenFrame = null
+        if (ScreenShareService.controller === controller) ScreenShareService.controller = null
+        ScreenShareService.listener = null
         siteWebView?.let { web ->
             runCatching {
                 (web.parent as? android.view.ViewGroup)?.removeView(web)
@@ -2472,7 +2729,12 @@ class MainActivity : Activity() {
         siteFrameView = null
         siteStatusView = null
         loadedSiteUrl = null
-        if (!isChangingConfigurations) controller.close()
+        if (!isChangingConfigurations) {
+            controller.close()
+            // The projection belongs to this room session: closing the app must not leave a
+            // foreground service capturing the screen in the background.
+            ScreenShareService.stop(this)
+        }
         multicastLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }
@@ -2510,6 +2772,7 @@ class MainActivity : Activity() {
         private const val REQUEST_SUBTITLES = 1003
         private const val REQUEST_NOTIFICATIONS = 1004
         private const val REQUEST_LOCAL_FILE = 1005
+        private const val REQUEST_SCREEN_SHARE = 1006
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
         private const val BUILD_STAMP = "22.10.14"
@@ -2523,5 +2786,96 @@ class MainActivity : Activity() {
 
         /** [SubtitleTrack.id] prefix for tracks downloaded from the video's own service (§69). */
         private const val SOURCE_TRACK_PREFIX = "source::"
+    }
+}
+
+/**
+ * §64: the user drags a rectangle over the first captured frame; only that rectangle is
+ * shared afterwards. The frame itself is drawn here (FIT_CENTER), the area outside the
+ * selection is dimmed, and touches are mapped from view coordinates back to bitmap pixels —
+ * the rectangle the service receives is in screen coordinates, which is exactly what the
+ * crop needs.
+ */
+private class RegionPickerView(
+    context: Context,
+    private val bitmap: Bitmap,
+) : View(context) {
+    /** The chosen rectangle in bitmap (= screen) pixels. */
+    val selection = Rect()
+
+    private val dimPaint = Paint().apply { color = 0x99000000.toInt() }
+    private val borderPaint = Paint().apply {
+        color = 0xFF4A9EFF.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+
+    /** The bitmap drawn with FIT_CENTER inside this view. */
+    private fun fitted(): RectF {
+        val scale = minOf(width.toFloat() / bitmap.width, height.toFloat() / bitmap.height)
+        val w = bitmap.width * scale
+        val h = bitmap.height * scale
+        return RectF((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
+    }
+
+    private fun toBitmapPoint(x: Float, y: Float, fit: RectF): Pair<Int, Int> {
+        val bx = ((x - fit.left) * bitmap.width / fit.width()).toInt().coerceIn(0, bitmap.width)
+        val by = ((y - fit.top) * bitmap.height / fit.height()).toInt().coerceIn(0, bitmap.height)
+        return bx to by
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val fit = fitted()
+        if (fit.width() <= 0f || fit.height() <= 0f) return
+        canvas.drawBitmap(bitmap, null, fit, null)
+        if (selection.isEmpty) return
+        val left = fit.left + selection.left * fit.width() / bitmap.width
+        val top = fit.top + selection.top * fit.height() / bitmap.height
+        val right = fit.left + selection.right * fit.width() / bitmap.width
+        val bottom = fit.top + selection.bottom * fit.height() / bitmap.height
+        // Dim everything inside the picture except the chosen rectangle.
+        canvas.drawRect(fit.left, fit.top, fit.right, top, dimPaint)
+        canvas.drawRect(fit.left, bottom, fit.right, fit.bottom, dimPaint)
+        canvas.drawRect(fit.left, top, left, bottom, dimPaint)
+        canvas.drawRect(right, top, fit.right, bottom, dimPaint)
+        canvas.drawRect(left, top, right, bottom, borderPaint)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val fit = fitted()
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                dragging = true
+                downX = event.x
+                downY = event.y
+                selection.setEmpty()
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging) return false
+                val (x1, y1) = toBitmapPoint(downX, downY, fit)
+                val (x2, y2) = toBitmapPoint(event.x, event.y, fit)
+                selection.set(
+                    minOf(x1, x2),
+                    minOf(y1, y2),
+                    maxOf(x1, x2),
+                    maxOf(y1, y2),
+                )
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                dragging = false
+                if (selection.width() < 16 || selection.height() < 16) selection.setEmpty()
+                invalidate()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 }
