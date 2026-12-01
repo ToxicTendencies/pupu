@@ -80,6 +80,9 @@ class AudioMixer {
         /** The system/loopback source (§66 «Системный звук»). */
         const val SOURCE_SYSTEM = "system"
 
+        /** A single chosen application's sound (§66 «Звук приложения», Android per-UID). */
+        const val SOURCE_APP = "app"
+
         /** Four frames (~80 ms) per source: enough to absorb reader jitter, small enough
          *  that an unconsumed stream overflows quickly instead of building a backlog. */
         const val QUEUE_FRAMES = 4

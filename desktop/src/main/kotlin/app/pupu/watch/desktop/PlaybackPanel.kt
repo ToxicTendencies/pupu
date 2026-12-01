@@ -174,6 +174,11 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     private lateinit var soundRow: JPanel
     private val micCheck = JCheckBox("Микрофон")
     private val systemCheck = JCheckBox("Системный звук")
+    private val appCheck = JCheckBox("Звук приложения")
+
+    /** §66/§63: Windows exposes no per-application render capture — the hint survives in
+     *  the status line until a real state replaces it. */
+    private var appAudioRefused = false
     private val audioStatusLabel = JLabel(" ", JLabel.LEFT).apply {
         foreground = Ui.onVideo
         font = font.deriveFont(Font.PLAIN, 13f)
@@ -188,6 +193,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     private val audioMixer = AudioMixer().apply {
         addSource(AudioMixer.SOURCE_MIC)
         addSource(AudioMixer.SOURCE_SYSTEM)
+        addSource(AudioMixer.SOURCE_APP)
     }
     private val micCapture = MicCapture(audioMixer) { message ->
         SwingUtilities.invokeLater { if (!shutdownDone) audioStatusLabel.text = message }
@@ -697,6 +703,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
                 add(micCheck)
                 add(systemCheck)
+                add(appCheck)
                 add(audioStatusLabel)
             }, BorderLayout.CENTER)
         }
@@ -708,6 +715,16 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         }
         micCheck.addActionListener { onAudioToggle() }
         systemCheck.addActionListener { onAudioToggle() }
+        appCheck.addActionListener {
+            if (appCheck.isSelected) {
+                // §63: WASAPI loopback captures the whole endpoint — Windows offers no way
+                // to isolate one application's output, and «Системный звук» already carries
+                // every application's sound. Refuse honestly instead of pretending.
+                appCheck.isSelected = false
+                appAudioRefused = true
+                renderShareState(controller.state())
+            }
+        }
         soundRow.isVisible = false
         bodyPanel.add(soundRow)
 
@@ -1296,6 +1313,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             wantMic -> "Идёт передача: микрофон"
             wantSystem -> "Идёт передача: системный звук"
             someoneSpeaks -> "Звук: у другого участника"
+            appAudioRefused -> "Windows: звук приложений входит в «Системный звук»"
             else -> " "
         }
         shareScreenButton.isEnabled = share == null

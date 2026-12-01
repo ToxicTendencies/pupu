@@ -62,6 +62,11 @@ class ScreenShareService : Service() {
     private var playbackRecord: AudioRecord? = null
     private var audioThread: Thread? = null
 
+    // §66 slice6в: one chosen application's recorder (per-UID playback capture).
+    @Volatile
+    private var appRecord: AudioRecord? = null
+    private var appThread: Thread? = null
+
     @Volatile private var outputEnabled = false
     @Volatile private var region: Rect? = null
     @Volatile private var firstFrameDelivered = false
@@ -118,8 +123,10 @@ class ScreenShareService : Service() {
 
         if (audioOnly) {
             // §66 slice6б: the projection exists only to authorize the playback capture —
-            // no display, no frames, just the system-sound recorder.
+            // no display, no frames, just the sound recorders.
             reconcileSystemAudio()
+            reconcileAppAudio()
+            reconcileStopSelf()
             return START_NOT_STICKY
         }
 
@@ -152,55 +159,24 @@ class ScreenShareService : Service() {
             failAndStop("Не удалось создать поверхность показа")
         }
         reconcileSystemAudio()
+        reconcileAppAudio()
+        reconcileStopSelf()
         return START_NOT_STICKY
     }
 
     /**
-     * §66 slice6б: create or release the playback-capture recorder so it matches the
-     * wanted flag. Safe to call from a render pass — it never asks for consent (the
-     * projection must already exist) and does nothing when the state already matches.
+     * §66 slices6б/6в: create or release a playback-capture recorder so it matches its
+     * wanted flag (system = everything, app = one chosen UID). Safe to call from a render
+     * pass — it never asks for consent (the projection must already exist) and does
+     * nothing when the state already matches.
      */
     private fun reconcileSystemAudio() {
         val wanted = wantSystemAudio && projection != null
         if (wanted && playbackRecord == null) {
-            if (Build.VERSION.SDK_INT < 29) {
-                Toast.makeText(this, "Системный звук доступен с Android10", Toast.LENGTH_LONG).show()
-                return
-            }
-            val current = projection ?: return
-            val config = runCatching {
-                AudioPlaybackCaptureConfiguration.Builder(current).build()
-            }.getOrNull()
-            if (config == null) {
-                Toast.makeText(this, "Не удалось захватить звук системы", Toast.LENGTH_LONG).show()
-                return
-            }
-            val record = runCatching {
-                val format = AudioFormat.Builder()
-                    .setSampleRate(AudioStreamSpec.SAMPLE_RATE)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .build()
-                AudioRecord.Builder()
-                    .setAudioPlaybackCaptureConfig(config)
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(AudioStreamSpec.FRAME_SAMPLES * 4)
-                    .build()
-            }.getOrNull()
-            if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-                record?.release()
-                Toast.makeText(this, "Не удалось захватить звук системы", Toast.LENGTH_LONG).show()
-                return
-            }
-            if (record.sampleRate != AudioStreamSpec.SAMPLE_RATE) {
-                val rate = record.sampleRate
-                record.release()
-                Toast.makeText(this, "Звук системы: $rate Гц вместо ${AudioStreamSpec.SAMPLE_RATE} — не поддерживается", Toast.LENGTH_LONG).show()
-                return
-            }
-            record.startRecording()
+            val config = playbackConfig(null) ?: return
+            val record = buildPlaybackRecord(config) ?: return
             playbackRecord = record
-            audioThread = Thread({ readSystemAudio(record) }, "pupu-system-audio").apply {
+            audioThread = Thread({ pumpPcm(record, AudioMixer.SOURCE_SYSTEM) { playbackRecord === it } }, "pupu-system-audio").apply {
                 isDaemon = true
                 start()
             }
@@ -210,17 +186,88 @@ class ScreenShareService : Service() {
             audioThread = null
             runCatching { record?.stop() }
             runCatching { record?.release() }
-            if (audioOnlyMode && !wantSystemAudio) stopSelf()
+            reconcileStopSelf()
         }
     }
 
-    /** The system-sound reader: the capture's own thread, straight into the mixer. */
-    private fun readSystemAudio(record: AudioRecord) {
+    /** §66 slice6в: the same recorder limited to one application's UID (API29+). */
+    private fun reconcileAppAudio() {
+        val uid = appAudioUid
+        val wanted = wantAppAudio && uid != null && projection != null
+        if (wanted && appRecord == null) {
+            val config = playbackConfig(uid) ?: return
+            val record = buildPlaybackRecord(config) ?: return
+            appRecord = record
+            appThread = Thread({ pumpPcm(record, AudioMixer.SOURCE_APP) { appRecord === it } }, "pupu-app-audio").apply {
+                isDaemon = true
+                start()
+            }
+        } else if (!wanted && appRecord != null) {
+            val record = appRecord
+            appRecord = null
+            appThread = null
+            runCatching { record?.stop() }
+            runCatching { record?.release() }
+            reconcileStopSelf()
+        }
+    }
+
+    /** An audio-only service exists for the sound only — no wanted source left, no service. */
+    private fun reconcileStopSelf() {
+        if (audioOnlyMode && playbackRecord == null && appRecord == null) stopSelf()
+    }
+
+    /** The playback-capture configuration for the projection; null (with an honest Toast)
+     *  when the device cannot do it at all. */
+    private fun playbackConfig(uid: Int?): AudioPlaybackCaptureConfiguration? {
+        if (Build.VERSION.SDK_INT < 29) {
+            Toast.makeText(this, "Звук системы доступен с Android10", Toast.LENGTH_LONG).show()
+            return null
+        }
+        val current = projection ?: return null
+        return runCatching {
+            val builder = AudioPlaybackCaptureConfiguration.Builder(current)
+            if (uid != null) builder.addMatchingUid(uid)
+            builder.build()
+        }.getOrElse { null }
+    }
+
+    /** A started recorder at the stream's format, or null (with an honest Toast). */
+    private fun buildPlaybackRecord(config: AudioPlaybackCaptureConfiguration): AudioRecord? {
+        val record = runCatching {
+            val format = AudioFormat.Builder()
+                .setSampleRate(AudioStreamSpec.SAMPLE_RATE)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+            AudioRecord.Builder()
+                .setAudioPlaybackCaptureConfig(config)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(AudioStreamSpec.FRAME_SAMPLES * 4)
+                .build()
+        }.getOrNull()
+        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+            record?.release()
+            Toast.makeText(this, "Не удалось захватить звук", Toast.LENGTH_LONG).show()
+            return null
+        }
+        if (record.sampleRate != AudioStreamSpec.SAMPLE_RATE) {
+            val rate = record.sampleRate
+            record.release()
+            Toast.makeText(this, "Звук: $rate Гц вместо ${AudioStreamSpec.SAMPLE_RATE} — не поддерживается", Toast.LENGTH_LONG).show()
+            return null
+        }
+        record.startRecording()
+        return record
+    }
+
+    /** The capture's own thread: LE16 frames straight into the shared mixer. */
+    private fun pumpPcm(record: AudioRecord, sourceId: String, isCurrent: (AudioRecord) -> Boolean) {
         val raw = ByteArray(AudioStreamSpec.FRAME_SAMPLES * 2)
         val pcm = ShortArray(AudioStreamSpec.FRAME_SAMPLES)
-        while (playbackRecord === record) {
+        while (isCurrent(record)) {
             var read = 0
-            while (read < raw.size && playbackRecord === record) {
+            while (read < raw.size && isCurrent(record)) {
                 val n = record.read(raw, read, raw.size - read)
                 if (n <= 0) break
                 read += n
@@ -229,7 +276,7 @@ class ScreenShareService : Service() {
             for (i in pcm.indices) {
                 pcm[i] = ((raw[i * 2 + 1].toInt() shl 8) or (raw[i * 2].toInt() and 0xFF)).toShort()
             }
-            VoiceSender.mixer.submit(AudioMixer.SOURCE_SYSTEM, pcm)
+            VoiceSender.mixer.submit(sourceId, pcm)
         }
     }
 
@@ -307,6 +354,12 @@ class ScreenShareService : Service() {
         playbackRecord?.let { record ->
             playbackRecord = null
             audioThread = null
+            runCatching { record.stop() }
+            runCatching { record.release() }
+        }
+        appRecord?.let { record ->
+            appRecord = null
+            appThread = null
             runCatching { record.stop() }
             runCatching { record.release() }
         }
@@ -453,16 +506,36 @@ class ScreenShareService : Service() {
         @Volatile
         private var wantSystemAudio = false
 
+        /** §66 slice6в: whether «Звук приложения» wants its per-UID recorder, and for whom. */
+        @Volatile
+        private var wantAppAudio = false
+
+        @Volatile
+        private var appAudioUid: Int? = null
+
         /** True while the system-sound recorder is actually running. */
         val systemAudioActive: Boolean
             get() = instance?.playbackRecord != null
+
+        /** True while the chosen application's recorder is actually running. */
+        val appAudioActive: Boolean
+            get() = instance?.appRecord != null
 
         /** Toggle from a render pass: reconciles an existing projection, never consents. */
         fun setSystemAudioWanted(wanted: Boolean) {
             wantSystemAudio = wanted
             val current = instance ?: return
             current.reconcileSystemAudio()
-            if (!wanted && current.audioOnlyMode && current.playbackRecord == null) current.stopSelf()
+            current.reconcileStopSelf()
+        }
+
+        /** The application was picked (or released): reconcile the per-UID recorder. */
+        fun setAppAudioWanted(wanted: Boolean, uid: Int?) {
+            wantAppAudio = wanted
+            appAudioUid = uid
+            val current = instance ?: return
+            current.reconcileAppAudio()
+            current.reconcileStopSelf()
         }
 
         /** System sound without a screen share: the consent was already answered. */

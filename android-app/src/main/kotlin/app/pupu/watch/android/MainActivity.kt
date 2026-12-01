@@ -250,9 +250,13 @@ class MainActivity : Activity() {
     private lateinit var soundRow: LinearLayout
     private lateinit var micCheck: CheckBox
     private lateinit var systemCheck: CheckBox
+    private lateinit var appCheck: CheckBox
     private lateinit var audioStatusLabel: TextView
     @Volatile private var micWanted = false
     @Volatile private var systemWanted = false
+    @Volatile private var appAudioWanted = false
+    private var appAudioUid: Int? = null
+    private var suppressAppToggle = false
     private var voiceTrack: AudioTrack? = null
     private val voiceTrackLock = Any()
     private val pageEncodeExecutor = Executors.newSingleThreadExecutor { r ->
@@ -601,6 +605,22 @@ class MainActivity : Activity() {
                 }
             }
             addView(systemCheck)
+            appCheck = CheckBox(this@MainActivity).apply {
+                text = "Звук приложения"
+                setOnCheckedChangeListener { _, checked ->
+                    if (suppressAppToggle) return@setOnCheckedChangeListener
+                    if (checked && appAudioUid == null) {
+                        // §66 slice6в: pick whose sound gets shared before the flag is set
+                        // (per-UID playback capture needs the choice first).
+                        showAppAudioPicker()
+                        return@setOnCheckedChangeListener
+                    }
+                    appAudioWanted = checked
+                    applyAudioIntent()
+                    render(controller.state())
+                }
+            }
+            addView(appCheck)
             audioStatusLabel = TextView(this@MainActivity).apply {
                 setTextColor(Color.parseColor(Ui.TEXT))
                 textSize = 13f
@@ -2235,6 +2255,7 @@ class MainActivity : Activity() {
             MicCapture.stop()
             VoiceSender.stop()
             ScreenShareService.setSystemAudioWanted(false)
+            ScreenShareService.setAppAudioWanted(false, appAudioUid)
             if (ScreenShareService.active) ScreenShareService.stop(this)
             pendingShareAtMs = null
             pickingRegion = false
@@ -2251,29 +2272,34 @@ class MainActivity : Activity() {
         shareAppButton.isEnabled = share == null
         shareStopButton.visibility = if (weAreSharer) View.VISIBLE else View.GONE
 
-        // §66 (slice6а/6б): capture only while the room confirms we are the speaker and a
-        // toggle still wants the source; both toggles lock while someone else speaks.
+        // §66 (slice6а/6б/6в): capture only while the room confirms we are the speaker and a
+        // toggle still wants the source; all toggles lock while someone else speaks.
         val weAreSpeaker = room.audioShare?.sharedByInstallationId == controller.identity.installationId
         val someoneSpeaks = room.audioShare != null
         micCheck.isEnabled = weAreSpeaker || !someoneSpeaks
         systemCheck.isEnabled = weAreSpeaker || !someoneSpeaks
+        appCheck.isEnabled = weAreSpeaker || !someoneSpeaks
         val wantMic = weAreSpeaker && micWanted
         val wantSystem = weAreSpeaker && systemWanted
+        val wantApp = weAreSpeaker && appAudioWanted
         VoiceSender.mixer.setEnabled(AudioMixer.SOURCE_MIC, wantMic)
         VoiceSender.mixer.setEnabled(AudioMixer.SOURCE_SYSTEM, wantSystem && ScreenShareService.systemAudioActive)
+        VoiceSender.mixer.setEnabled(AudioMixer.SOURCE_APP, wantApp && ScreenShareService.appAudioActive)
         if (wantMic) MicCapture.start() else MicCapture.stop()
-        // Reconcile-safe: an existing projection attaches/detaches the recorder; without
+        // Reconcile-safe: an existing projection attaches/detaches the recorders; without
         // one this only records the intent — the consent lives in applyAudioIntent.
         ScreenShareService.setSystemAudioWanted(wantSystem)
-        if (wantMic || wantSystem) VoiceSender.start() else VoiceSender.stop()
+        ScreenShareService.setAppAudioWanted(wantApp, appAudioUid)
+        if (wantMic || wantSystem || wantApp) VoiceSender.start() else VoiceSender.stop()
+        val wantedSources = buildList {
+            if (wantMic) add("микрофон")
+            if (wantSystem) add("системный звук")
+            if (wantApp) add("звук приложения")
+        }
+        val anyActive = MicCapture.active || ScreenShareService.systemAudioActive || ScreenShareService.appAudioActive
         audioStatusLabel.text = when {
-            wantMic && wantSystem -> "Идёт передача: микрофон + системный звук"
-            wantMic -> "Идёт передача: микрофон"
-            wantSystem -> if (ScreenShareService.systemAudioActive) {
-                "Идёт передача: системный звук"
-            } else {
-                "Системный звук: ждём разрешение…"
-            }
+            wantedSources.isNotEmpty() && anyActive -> "Идёт передача: " + wantedSources.joinToString(" + ")
+            wantedSources.isNotEmpty() -> "Ждём разрешение…"
             someoneSpeaks -> "Звук: у другого участника"
             else -> " "
         }
@@ -2359,10 +2385,10 @@ class MainActivity : Activity() {
     }
 
     /** §66: the toggles are the intent — on starts our share (the microphone first needs
-     *  its grant, the system sound its projection consent), off ends ours and the captures. */
+     *  its grant, the sound sources their projection consent), off ends ours and the captures. */
     private fun applyAudioIntent() {
         val room = controller.state().room ?: return
-        if (micWanted || systemWanted) {
+        if (micWanted || systemWanted || appAudioWanted) {
             if (micWanted &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
             ) {
@@ -2370,22 +2396,68 @@ class MainActivity : Activity() {
                 return
             }
             if (room.audioShare == null) runCatching { controller.startAudioShare() }
+            if ((systemWanted || appAudioWanted) && !ScreenShareService.active) {
+                // Both sound sources ride the same projection as the screen share — one
+                // consent covers them; while the screen share already projects, the
+                // recorders just attach.
+                val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SYSTEM_AUDIO)
+            }
         } else {
             ScreenShareService.setSystemAudioWanted(false)
+            ScreenShareService.setAppAudioWanted(false, appAudioUid)
             if (room.audioShare?.sharedByInstallationId == controller.identity.installationId) {
                 runCatching { controller.stopAudioShare() }
             }
             MicCapture.stop()
             VoiceSender.stop()
         }
-        if (systemWanted && !ScreenShareService.active) {
-            // The system sound rides the same projection as the screen share — ask once;
-            // while the screen share is already projecting, the recorder just attaches.
-            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SYSTEM_AUDIO)
-        } else if (!systemWanted) {
-            ScreenShareService.setSystemAudioWanted(false)
+    }
+
+    /** §66 slice6в: pick whose sound gets shared — launchable applications, no special
+     *  permission; the capture itself filters by the chosen UID. */
+    private fun showAppAudioPicker() {
+        Thread({
+            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = packageManager.queryIntentActivities(launcher, 0)
+                .filter { it.activityInfo?.applicationInfo != null }
+                .sortedBy { it.loadLabel(packageManager).toString().lowercase() }
+            runOnUiThread {
+                if (resolved.isEmpty()) {
+                    suppressAppToggle = true
+                    appCheck.isChecked = false
+                    suppressAppToggle = false
+                    Toast.makeText(this, "Нет запускаемых приложений", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val labels = resolved.map { it.loadLabel(packageManager).toString() }
+                AlertDialog.Builder(this)
+                    .setTitle("Звук приложения")
+                    .setItems(labels.toTypedArray()) { _, which ->
+                        appAudioUid = resolved[which].activityInfo.applicationInfo.uid
+                        appAudioWanted = true
+                        suppressAppToggle = true
+                        appCheck.isChecked = true
+                        suppressAppToggle = false
+                        applyAudioIntent()
+                        render(controller.state())
+                    }
+                    .setNegativeButton("Отмена") { _, _ -> cancelAppAudioPick() }
+                    .setOnCancelListener { cancelAppAudioPick() }
+                    .show()
+            }
+        }, "pupu-app-list").apply {
+            isDaemon = true
+            start()
         }
+    }
+
+    private fun cancelAppAudioPick() {
+        appAudioWanted = false
+        suppressAppToggle = true
+        appCheck.isChecked = false
+        suppressAppToggle = false
+        render(controller.state())
     }
 
     /** §66 viewer side: decoded PCM into an AudioTrack — created lazily, closed on exit;
