@@ -35,15 +35,20 @@ import java.awt.Font
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.KeyboardFocusManager
+import java.awt.RenderingHints
 import java.awt.event.ActionEvent
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import javax.imageio.ImageIO
 import javax.swing.AbstractAction
 import javax.swing.DefaultListCellRenderer
 import javax.swing.DefaultListModel
 import javax.swing.BoxLayout
+import javax.swing.ImageIcon
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
@@ -117,6 +122,12 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         onStatus = { status -> SwingUtilities.invokeLater { browserStatusLabel.text = status } },
         onP2p = { json -> controller.onP2pPageMessage(json) },
     )
+    /** §62: masks passwords/payment inputs in outgoing frames; shown only while we own a site. */
+    private val maskInputsCheck = JCheckBox("Маскировать ввод").apply {
+        isSelected = controller.playerPreferences().pageMaskInputs
+        toolTipText = "Закрашивать пароли и платёжные поля в кадрах, которые видят зрители (§62)"
+        isVisible = false
+    }
 
     init {
         // The page stays a dumb pipe: the controller owns the channel, the engine only carries
@@ -138,14 +149,43 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         browserEngine.captureDue = { controller.pageFrameDue() }
         browserEngine.onPageFrame = { jpeg -> controller.pageFrameReady(jpeg) }
         browserEngine.onCaptureSize = { w, h -> controller.configurePageStream(w, h, controller.pageStreamFps()) }
-        browserEngine.onSiteState = { url -> controller.publishPageState(url) }
+        browserEngine.onSiteState = { url ->
+            controller.publishPageState(url)
+            SwingUtilities.invokeLater { if (!shutdownDone) siteStatusLabel.text = url }
+        }
         browserEngine.captureIntervalMs = { controller.pageStreamIntervalMs() }
+        // §62: the owner decides whether sensitive inputs are masked (persisted, on by default).
+        browserEngine.maskInputs = maskInputsCheck.isSelected
+        maskInputsCheck.addActionListener {
+            val on = maskInputsCheck.isSelected
+            controller.updatePlayerPreferences { it.copy(pageMaskInputs = on) }
+            browserEngine.maskInputs = on
+        }
+        // §122 (plan slice 4): the viewer draws what arrives — decode off the EDT, only the
+        // icon swap happens on it.
+        controller.onPageFrame = { jpeg ->
+            val image = runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) }.getOrNull()
+            if (image != null) {
+                SwingUtilities.invokeLater { if (!shutdownDone) renderPageFrame(image) }
+            }
+        }
     }
     private val videoCards = CardLayout()
-    /** Viewer of a foreign page: placeholder until the received frames are drawn (slice 4). */
-    private val pageCardLabel = JLabel("Страница владельца · кадры идут по прямому каналу", JLabel.CENTER).apply {
+    /** Viewer of a foreign page: the received frames are drawn here (§122, plan slice 4). */
+    private val pageFrameView = JLabel().apply {
+        horizontalAlignment = SwingConstants.CENTER
+        verticalAlignment = SwingConstants.CENTER
+    }
+    /** Status strip of the viewer's frame card: waiting text, then the owner's live URL. */
+    private val pageStatusLabel = JLabel("Ожидание кадров страницы владельца…", JLabel.CENTER).apply {
         foreground = Ui.onVideo
-        font = font.deriveFont(Font.PLAIN, 16f)
+        font = font.deriveFont(Font.PLAIN, 13f)
+    }
+    /** Address strip of the owner's site card — the live URL reported by the site browser. */
+    private val siteStatusLabel = JLabel(" ", JLabel.LEFT).apply {
+        foreground = Ui.onVideo
+        font = font.deriveFont(Font.PLAIN, 13f)
+        border = EmptyBorder(4, 8, 4, 8)
     }
     private val videoContainer = JPanel(videoCards).apply {
         preferredSize = Dimension(880, 495)
@@ -170,14 +210,16 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             add(browserStatusLabel, BorderLayout.SOUTH)
         }
         // §122: the owner's site lives in its own browser so the player page (and with it the
-        // direct channel) survives; the viewer's card shows the frames once slice 4 renders them.
+        // direct channel) survives; the viewer's card draws the frames arriving over that channel.
         val siteCard = JPanel(BorderLayout()).apply {
             background = Ui.videoBg
             add(browserEngine.siteContainer, BorderLayout.CENTER)
+            add(siteStatusLabel, BorderLayout.SOUTH)
         }
         val pageCard = JPanel(BorderLayout()).apply {
             background = Ui.videoBg
-            add(pageCardLabel, BorderLayout.CENTER)
+            add(pageFrameView, BorderLayout.CENTER)
+            add(pageStatusLabel, BorderLayout.SOUTH)
         }
         add(fxPanel, "FX")
         add(browserCard, "BROWSER")
@@ -486,8 +528,9 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         urlRow.add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
             add(JButton("Файл…").apply { addActionListener { pickLocalFile() } })
             add(JButton("Играть").apply { addActionListener { startFromUrlField() } })
-            add(JButton("Сайт").apply { addActionListener { openSiteFromUrlField() } })
+            add(JButton("Открыть сайт").apply { addActionListener { openSiteFromUrlField() } })
             add(JButton("Стоп").apply { addActionListener { controller.stopPlayback() } })
+            add(maskInputsCheck)
             add(claimButton)
         }, BorderLayout.EAST)
         bodyPanel.add(urlRow)
@@ -598,6 +641,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         positionTimer.stop()
         runCatching { browserEngine.p2pClose() }
         runCatching { controller.p2pPageSink = null }
+        runCatching { controller.onPageFrame = null }
         runCatching { browserEngine.shutdown() }
         runCatching { youtubeResolverExecutor.shutdownNow() }
         val player = mediaPlayer
@@ -885,6 +929,8 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         controlsScroll.isVisible = !on
         cinemaButton.text = if (on) "Выйти из кино (Esc)" else "Кино (F11)"
         if (on && webOwnsVideo()) browserEngine.onCardShown()
+        // The site browser's native widget was laid out for the normal card size.
+        if (on && loadedSiteUrl != null && siteSourceOwned) browserEngine.onSiteCardShown()
         revalidate()
         repaint()
     }
@@ -960,22 +1006,66 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         loadedSiteUrl = source.url
         siteSourceOwned = weAreOwner
         if (weAreOwner) {
+            pageFrameView.icon = null
+            siteStatusLabel.text = source.url // live navigations overwrite it through onSiteState
+            maskInputsCheck.isVisible = true
             browserEngine.openSite(source.url)
             showVideoCard("SITE")
         } else {
             browserEngine.closeSite()
-            pageCardLabel.text = "Страница владельца · кадры идут по прямому каналу"
+            pageFrameView.icon = null
+            maskInputsCheck.isVisible = false
+            // LAN rooms have no direct channel (p2p_* lives only in the internet transport),
+            // so the viewer gets the honest reason instead of an endless waiting screen.
+            pageStatusLabel.text = when (controller.state().activeTransport) {
+                ActiveTransport.INTERNET -> "Ожидание кадров страницы владельца…"
+                else -> "Веб-источник показывается только в интернет-комнате"
+            }
             showVideoCard("PAGE")
         }
     }
 
-    /** The source stopped being a page (or went away): drop the site browser. */
+    /** The source stopped being a page (or went away): drop the site browser and the picture. */
     private fun closePageSource() {
         if (loadedSiteUrl == null) return
         loadedSiteUrl = null
         siteSourceOwned = false
         browserEngine.closeSite()
+        pageFrameView.icon = null
+        pageStatusLabel.text = "Ожидание кадров страницы владельца…"
+        siteStatusLabel.text = " "
+        maskInputsCheck.isVisible = false
         videoCards.show(videoContainer, "EMPTY")
+    }
+
+    /** Viewer: one frame arrived over the direct channel (§122) — draw it fitted into the card. */
+    private fun renderPageFrame(image: BufferedImage) {
+        if (loadedSiteUrl == null || siteSourceOwned) return
+        val bounds = pageFrameView.size
+        val maxW = if (bounds.width > 8) bounds.width else image.width
+        val maxH = if (bounds.height > 8) bounds.height else image.height
+        pageFrameView.icon = ImageIcon(fitImage(image, maxW, maxH))
+        // The owner's live address doubles as the source state (§122 «состояние источника»).
+        pageStatusLabel.text = controller.pageViewerUrl ?: "Кадры страницы владельца"
+    }
+
+    /** Letterbox-scale into at most (maxW × maxH); the card background fills the rest. */
+    private fun fitImage(image: BufferedImage, maxW: Int, maxH: Int): BufferedImage {
+        val scale = minOf(maxW.toDouble() / image.width, maxH.toDouble() / image.height, 1.0)
+        val w = (image.width * scale).toInt().coerceAtLeast(1)
+        val h = (image.height * scale).toInt().coerceAtLeast(1)
+        if (w == image.width && h == image.height) return image
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        val g = out.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+            g.color = Color.BLACK
+            g.fillRect(0, 0, w, h)
+            g.drawImage(image, 0, 0, w, h, null)
+        } finally {
+            g.dispose()
+        }
+        return out
     }
 
     private fun renderQueue(items: List<PlaybackQueueItem>) {

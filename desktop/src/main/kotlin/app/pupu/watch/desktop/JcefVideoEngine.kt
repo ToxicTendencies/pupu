@@ -1,6 +1,8 @@
 package app.pupu.watch.desktop
 
 import app.pupu.watch.core.playback.PlaybackVideoRef
+import app.pupu.watch.core.playback.PageMask
+import app.pupu.watch.core.playback.PageMaskState
 import app.pupu.watch.core.playback.PupuPlayerPage
 import app.pupu.watch.core.playback.ResolvedStream
 import app.pupu.watch.core.playback.StreamResolver
@@ -374,6 +376,12 @@ internal class JcefVideoEngine(
                         callback?.success("")
                         return true
                     }
+                    q.startsWith("M:") -> {
+                        // §62: the site page pushes its sensitive-field rectangles.
+                        handleMaskPush(q.removePrefix("M:"))
+                        callback?.success("")
+                        return true
+                    }
                 }
                 return false
             }
@@ -384,6 +392,11 @@ internal class JcefVideoEngine(
         newClient.addLoadHandler(object : org.cef.handler.CefLoadHandlerAdapter() {
             override fun onLoadEnd(browser: CefBrowser?, frame: org.cef.browser.CefFrame?, httpStatusCode: Int) {
                 if (frame?.isMain != true) return
+                // §62: (re)install the mask script on every site navigation — SPA navigations
+                // keep the installed copy, full loads need it again.
+                if (browser != null && browser === siteBrowser) {
+                    runCatching { frame.executeJavaScript(PageMask.SCRIPT, browser.url ?: "", 0) }
+                }
                 // Ignore the initial about:blank load — only the served player page arms the queue.
                 val url = browser?.url
                 val expected = pageUrl
@@ -646,6 +659,14 @@ internal class JcefVideoEngine(
     /** Capture cadence from the owner's `fps`; the pump still has the final say per frame. */
     @Volatile var captureIntervalMs: (() -> Long)? = null
 
+    /** §62: mask passwords/payment inputs in outgoing frames (owner's toggle, on by default). */
+    @Volatile var maskInputs: Boolean = true
+    @Volatile private var maskState: PageMaskState? = null
+    @Volatile private var maskChangedAtMs = 0L
+
+    /** Last mask pushed by the site page (§62); exposed for probes and diagnostics. */
+    val currentMask: PageMaskState? get() = maskState
+
     @Volatile private var siteBrowser: CefBrowser? = null
     @Volatile private var siteUrl: String? = null
     private val captureScheduler = Executors.newSingleThreadScheduledExecutor { r ->
@@ -807,6 +828,7 @@ internal class JcefVideoEngine(
         val site = siteBrowser ?: return
         val due = runCatching { captureDue?.invoke() }.getOrNull() == true
         if (!due) return
+        val capturedAtMs = System.currentTimeMillis()
         val shot = runCatching { site.createScreenshot(false) }.getOrElse { t ->
             onStatus("Захват страницы недоступен: ${t.message}")
             return
@@ -822,6 +844,10 @@ internal class JcefVideoEngine(
             if (image == null || disposed) return@whenComplete
             jpegExecutor.execute {
                 if (disposed || siteBrowser !== site) return@execute
+                // §62: a frame captured before the newest mask arrived may show a field that
+                // just appeared or moved — drop it; the next tick carries current rectangles.
+                if (maskInputs && capturedAtMs < maskChangedAtMs) return@execute
+                if (maskInputs) applyMask(image)
                 val jpeg = runCatching { jpegBytes(image) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@execute
                 if (image.width != captureWidth || image.height != captureHeight) {
                     captureWidth = image.width
@@ -830,6 +856,36 @@ internal class JcefVideoEngine(
                 }
                 runCatching { onPageFrame?.invoke(jpeg) }
             }
+        }
+    }
+
+    /** §62: one mask push from the site page; a payload change restarts the drop window. */
+    private fun handleMaskPush(payload: String) {
+        val state = PageMask.parse(payload) ?: return
+        if (state != maskState) {
+            maskState = state
+            maskChangedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    /** Paints the current sensitive-field rectangles over the frame (§62); the owner's own
+     *  view is a live browser and never sees these rectangles — only the outgoing image does. */
+    private fun applyMask(image: BufferedImage) {
+        val state = maskState ?: return
+        val rects = PageMask.scaled(state, image.width, image.height)
+        if (rects.isEmpty()) return
+        val g = image.createGraphics()
+        try {
+            g.color = java.awt.Color.BLACK
+            for (rect in rects) {
+                val x = rect.x.toInt().coerceAtLeast(0)
+                val y = rect.y.toInt().coerceAtLeast(0)
+                val w = rect.w.toInt().coerceAtMost(image.width - x)
+                val h = rect.h.toInt().coerceAtMost(image.height - y)
+                if (w > 0 && h > 0) g.fillRect(x, y, w, h)
+            }
+        } finally {
+            g.dispose()
         }
     }
 

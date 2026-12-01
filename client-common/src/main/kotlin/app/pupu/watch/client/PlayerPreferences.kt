@@ -19,6 +19,8 @@ data class PlayerPreferences(
     val subtitlesEnabled: Boolean = true,
     val subtitleAppearance: SubtitleAppearance = SubtitleAppearance(),
     val youtubeCaptions: Boolean = false,
+    /** §62: mask passwords/payment inputs in the frames sent from this device's site (on by default). */
+    val pageMaskInputs: Boolean = true,
 ) {
     /** Volume is stored 0..100 and always clamped before it reaches a player engine. */
     fun normalizedVolume(): Int = volume.coerceIn(0, 100)
@@ -54,6 +56,8 @@ class FilePlayerPreferencesStore(private val file: File) {
                 ),
                 youtubeCaptions = p.getProperty("player.youtubeCaptions")?.toBooleanStrictOrNull()
                     ?: defaults.youtubeCaptions,
+                pageMaskInputs = p.getProperty("player.pageMaskInputs")?.toBooleanStrictOrNull()
+                    ?: defaults.pageMaskInputs,
             )
         }.getOrDefault(PlayerPreferences())
     }
@@ -74,6 +78,7 @@ class FilePlayerPreferencesStore(private val file: File) {
             setProperty("player.sub.offsetMs", appearance.offsetMs.toString())
             setProperty("player.sub.offsetYdp", appearance.offsetYdp.toString())
             setProperty("player.youtubeCaptions", preferences.youtubeCaptions.toString())
+            setProperty("player.pageMaskInputs", preferences.pageMaskInputs.toString())
         }
         file.parentFile?.mkdirs()
         val temp = File(file.parentFile ?: File("."), "${file.name}.tmp")

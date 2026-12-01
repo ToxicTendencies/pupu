@@ -96,6 +96,7 @@ fun main(args: Array<String>) {
     println("navigations: " + (navigations.distinct().joinToString(", ").ifEmpty { "нет данных" }))
     println("due checks (capture loop ticks): ${dueChecks.get()}")
     println("last frame blank: " + (blank?.let { if (it) "ДА — захват пустой" else "нет" } ?: "нет кадра"))
+    reportMask(engine, sampleJpeg.get())
     // Orderly teardown: dispose the window on the EDT and let it drain before the JVM dies,
     // so JOGL/CEF teardown does not race System.exit and spew half-printed EDT exceptions.
     engine.shutdown()
@@ -123,4 +124,38 @@ private fun looksBlank(jpeg: ByteArray): Boolean {
         x += 32
     }
     return max - min < 8
+}
+
+/**
+ * §62 live check: the page pushed its sensitive fields, so the OUTGOING frame must be black
+ * over them (and only over them — the sample outside the rectangle must still be the page).
+ */
+private fun reportMask(engine: JcefVideoEngine, jpeg: ByteArray?) {
+    val mask = engine.currentMask
+    println("mask rects pushed by the page: ${mask?.rects?.size ?: 0}")
+    if (mask == null || mask.rects.isEmpty() || jpeg == null) return
+    val image = ImageIO.read(ByteArrayInputStream(jpeg)) ?: return
+    val rect = app.pupu.watch.core.playback.PageMask.scaled(mask, image.width, image.height).first()
+    fun luma(x: Int, y: Int): Int {
+        val rgb = image.getRGB(x.coerceIn(0, image.width - 1), y.coerceIn(0, image.height - 1))
+        return (((rgb shr 16) and 0xFF) + ((rgb shr 8) and 0xFF) + (rgb and 0xFF)) / 3
+    }
+    val cx = (rect.x + rect.w / 2).toInt()
+    val cy = (rect.y + rect.h / 2).toInt()
+    var inside = 0
+    var samples = 0
+    for (dx in intArrayOf(-12, 0, 12)) {
+        for (dy in intArrayOf(-6, 0, 6)) {
+            inside += luma(cx + dx, cy + dy)
+            samples++
+        }
+    }
+    inside /= samples
+    val outside = luma((rect.x - 30).toInt(), cy)
+    val masked = inside < 40
+    println(
+        "mask check: rect=${rect.x.toInt()},${rect.y.toInt()} ${rect.w.toInt()}x${rect.h.toInt()} " +
+            "inside=$inside outside=$outside → " +
+            if (masked) "MASKED_OK" else "MASK_FAIL — поле не закрашено",
+    )
 }

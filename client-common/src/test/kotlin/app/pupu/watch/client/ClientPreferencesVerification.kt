@@ -54,6 +54,7 @@ fun main() {
                     muted = true,
                     subtitlesEnabled = false,
                     youtubeCaptions = true,
+                    pageMaskInputs = false,
                     subtitleAppearance = SubtitleAppearance(
                         scale = 1.4,
                         textColor = "#FFEE00",
@@ -71,6 +72,7 @@ fun main() {
         RoomClientController(dir, endpoints).use { reopenedPlayerPrefs ->
             val prefs = reopenedPlayerPrefs.playerPreferences()
             check(prefs.volume == 35 && prefs.muted && !prefs.subtitlesEnabled && prefs.youtubeCaptions)
+            check(!prefs.pageMaskInputs) { "§62 mask option must persist" }
             check(prefs.subtitleAppearance.scale == 1.4)
             check(prefs.subtitleAppearance.textColor == "#FFEE00")
             check(prefs.subtitleAppearance.backgroundColor == "#102030")

@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
@@ -49,6 +50,8 @@ import app.pupu.watch.core.chat.ChatMessage
 import app.pupu.watch.core.chat.ChatMessageKind
 import app.pupu.watch.core.invite.RoomLocator
 import app.pupu.watch.core.playback.HlsRelay
+import app.pupu.watch.core.playback.PageMask
+import app.pupu.watch.core.playback.PageMaskState
 import app.pupu.watch.core.playback.PlaybackProvider
 import app.pupu.watch.core.playback.PlaybackProviders
 import app.pupu.watch.core.playback.PlaybackQueueItem
@@ -127,6 +130,8 @@ class MainActivity : Activity() {
     private var nativeLoadToken = 0
     private lateinit var playbackSourceLabel: TextView
     private lateinit var playbackUrlRow: LinearLayout
+    /** §62: masks passwords/payment inputs in outgoing frames; shown only while we own a site. */
+    private lateinit var maskInputsCheck: CheckBox
     private lateinit var playbackControlRow: LinearLayout
     private lateinit var playbackUrlInput: EditText
     private lateinit var playbackPlayPause: Button
@@ -204,11 +209,15 @@ class MainActivity : Activity() {
             playbackUiHandler.postDelayed(this, 250)
         }
     }
-    // §122 (plan slice 3): the owner's site browser and the page capture loop.
+    // §122 (plan slice 3/4): the owner's site browser, the page capture loop and the viewer's
+    // frame surface.
     private var siteWebView: WebView? = null
-    private var sitePlaceholder: TextView? = null
+    private var siteFrameView: ImageView? = null
+    private var siteStatusView: TextView? = null
     private var loadedSiteUrl: String? = null
     private var siteSourceOwned = false
+    @Volatile private var siteMaskState: PageMaskState? = null
+    @Volatile private var siteMaskChangedAtMs = 0L
     private var lastCaptureWidth = 0
     private var lastCaptureHeight = 0
     private val pageEncodeExecutor = Executors.newSingleThreadExecutor { r ->
@@ -241,6 +250,9 @@ class MainActivity : Activity() {
         render(controller.state())
         playbackUiHandler.post(playbackPositionTick)
         playbackUiHandler.post(pageCaptureTick)
+        // §122 (plan slice 4): the viewer draws what arrives — decode on the frame's thread,
+        // only the bitmap swap happens on the UI thread.
+        controller.onPageFrame = { jpeg -> handleIncomingPageFrame(jpeg) }
         // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
         // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
         window.decorView.post { runCatching { ensurePlayerWebView().visibility = View.GONE } }
@@ -433,6 +445,15 @@ class MainActivity : Activity() {
             controller.startPlayback(url, render = PlaybackRender.PAGE)
         })
         playbackUrlRow.addView(smallButton("Стоп") { controller.stopPlayback() })
+        maskInputsCheck = CheckBox(this).apply {
+            text = "Маска"
+            isChecked = controller.playerPreferences().pageMaskInputs
+            visibility = View.GONE
+            setOnCheckedChangeListener { _, checked ->
+                controller.updatePlayerPreferences { it.copy(pageMaskInputs = checked) }
+            }
+        }
+        playbackUrlRow.addView(maskInputsCheck)
         playbackClaim = smallButton("Забрать") { controller.claimPlayback() }.apply { visibility = View.GONE }
         playbackUrlRow.addView(playbackClaim)
         playbackControlRow = LinearLayout(this).apply {
@@ -850,11 +871,13 @@ class MainActivity : Activity() {
         playbackProvider = provider
         playbackYtCaptions.visibility = if (provider == PlaybackProvider.YOUTUBE) View.VISIBLE else View.GONE
         playbackYtCaptions.text = if (controller.playerPreferences().youtubeCaptions) "YT-суб ✓" else "YT-суб"
-        val providerSuffix = when (provider) {
-            PlaybackProvider.DIRECT -> ""
-            PlaybackProvider.YOUTUBE -> " · youtube"
-            PlaybackProvider.RUTUBE -> " · rutube"
-            PlaybackProvider.VK -> " · vk"
+        val providerSuffix = when {
+            source.render == PlaybackRender.PAGE -> " · сайт"
+            provider == PlaybackProvider.DIRECT -> ""
+            provider == PlaybackProvider.YOUTUBE -> " · youtube"
+            provider == PlaybackProvider.RUTUBE -> " · rutube"
+            provider == PlaybackProvider.VK -> " · vk"
+            else -> ""
         }
         playbackSourceLabel.text = "Ведёт: ${source.ownerNickname}$orphanSuffix$providerSuffix · ${source.title ?: source.url}"
         // §122: a page source is shown, not played — the owner opens the site in its own
@@ -1827,9 +1850,9 @@ class MainActivity : Activity() {
         controller.startLocalFilePlayback(source, name, source.contentType)
     }
 
-    // --- Web source (§122): the owner's site browser and page capture (plan slice 3) ------
+    // --- Web source (§122): the owner's site browser, capture and viewer frames ----------
 
-    /** Owner/viewer of a PAGE source: opens the site or shows the viewer's frame placeholder. */
+    /** Owner/viewer of a PAGE source: opens the site or shows the viewer's frame surface. */
     private fun renderPageSource(source: PlaybackSource) {
         val weAreOwner = source.ownerInstallationId == controller.identity.installationId
         if (loadedSiteUrl == source.url && siteSourceOwned == weAreOwner) return
@@ -1841,34 +1864,53 @@ class MainActivity : Activity() {
             playbackProvider = null
             PlaybackService.stop(this)
         }
+        playerView.visibility = View.GONE
         subtitleView.visibility = View.GONE
         loadedSiteUrl = source.url
         siteSourceOwned = weAreOwner
         if (weAreOwner) {
-            sitePlaceholder?.visibility = View.GONE
+            ensureSiteFrameView().visibility = View.GONE
+            maskInputsCheck.visibility = View.VISIBLE
+            val status = ensureSiteStatus()
+            status.text = source.url // live navigations overwrite it in doUpdateVisitedHistory
+            status.visibility = View.VISIBLE
             val web = ensureSiteWebView()
             web.visibility = View.VISIBLE
             web.loadUrl(source.url)
         } else {
             siteWebView?.stopLoading()
             siteWebView?.visibility = View.GONE
-            ensureSitePlaceholder().visibility = View.VISIBLE
+            maskInputsCheck.visibility = View.GONE
+            val frame = ensureSiteFrameView()
+            frame.setImageDrawable(null)
+            frame.visibility = View.GONE
+            val status = ensureSiteStatus()
+            // LAN rooms have no direct channel (p2p_* lives only in the internet transport),
+            // so the viewer gets the honest reason instead of an endless waiting screen.
+            status.text = when (controller.state().activeTransport) {
+                ActiveTransport.INTERNET -> "Ожидание кадров страницы владельца…"
+                else -> "Веб-источник показывается только в интернет-комнате"
+            }
+            status.visibility = View.VISIBLE
         }
     }
 
-    /** The source stopped being a page (or went away): hide the site browser. */
+    /** The source stopped being a page (or went away): hide the site browser and the picture. */
     private fun closePageSource() {
         if (loadedSiteUrl == null) return
         loadedSiteUrl = null
         siteSourceOwned = false
         siteWebView?.let { it.stopLoading(); it.visibility = View.GONE }
-        sitePlaceholder?.visibility = View.GONE
+        siteFrameView?.let { it.setImageDrawable(null); it.visibility = View.GONE }
+        siteStatusView?.visibility = View.GONE
+        maskInputsCheck.visibility = View.GONE
     }
 
     /**
      * The owner's site browser. Deliberately a **second** WebView: the player WebView hosts the
      * shared page and with it the direct channel — navigating it to the site would kill the
      * stream. Unlike the player WebView, main-frame navigation is the whole point here (§61).
+     * Added at index 0 so the frame surface and status strip always draw above it.
      */
     private fun ensureSiteWebView(): WebView {
         siteWebView?.let { return it }
@@ -1880,29 +1922,104 @@ class MainActivity : Activity() {
             settings.displayZoomControls = false
             webViewClient = object : WebViewClient() {
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-                    url?.let { controller.publishPageState(it) }
+                    url?.let {
+                        controller.publishPageState(it)
+                        siteStatusView?.text = it // runs on the UI thread — the address strip
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    // §62: (re)install the mask script on every navigation; SPA navigations
+                    // keep the installed copy.
+                    view?.evaluateJavascript(PageMask.SCRIPT, null)
                 }
             }
+            // §62: the site page pushes its sensitive-field rectangles into this host.
+            addJavascriptInterface(SiteMaskBridge(), "PupuMask")
         }
-        // Topmost child: while the site is up it covers the player surfaces (all GONE by then).
-        playbackVideoContainer?.let { container -> container.addView(web) }
+        playbackVideoContainer?.let { container -> container.addView(web, 0) }
         siteWebView = web
         return web
     }
 
-    /** Viewer's placeholder card until slice 4 draws the received frames. */
-    private fun ensureSitePlaceholder(): TextView {
-        sitePlaceholder?.let { return it }
-        val label = TextView(this).apply {
-            text = "Страница владельца · кадры идут по прямому каналу"
-            setTextColor(Color.parseColor(Ui.TEXT))
-            textSize = 16f
-            gravity = Gravity.CENTER
+    /** Viewer's frame surface (§122): one ImageView, FIT_CENTER scales every frame into it. */
+    private fun ensureSiteFrameView(): ImageView {
+        siteFrameView?.let { return it }
+        val view = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
         }
-        playbackVideoContainer?.let { container -> container.addView(label) }
-        sitePlaceholder = label
-        return label
+        playbackVideoContainer?.let { container -> container.addView(view) }
+        siteFrameView = view
+        return view
+    }
+
+    /** Address/status strip above the site and the frames: live URL, or why nothing shows. */
+    private fun ensureSiteStatus(): TextView {
+        siteStatusView?.let { return it }
+        val view = TextView(this).apply {
+            setTextColor(Color.parseColor(Ui.TEXT))
+            textSize = 13f
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setBackgroundColor(Color.parseColor("#CC101014"))
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        playbackVideoContainer?.let { container ->
+            val params = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            )
+            container.addView(view, params)
+        }
+        siteStatusView = view
+        return view
+    }
+
+    /** Viewer: one frame arrived over the direct channel — decode here, swap on the UI thread. */
+    private fun handleIncomingPageFrame(jpeg: ByteArray) {
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+        runOnUiThread {
+            if (loadedSiteUrl == null || siteSourceOwned) return@runOnUiThread
+            val frame = ensureSiteFrameView()
+            frame.setImageBitmap(bitmap)
+            frame.visibility = View.VISIBLE
+            ensureSiteStatus().text = controller.pageViewerUrl ?: "Кадры страницы владельца"
+        }
+    }
+
+    /** §62: the site page pushes its sensitive-field rectangles; a payload change restarts
+     *  the drop window so a moved field is never covered by a stale rectangle. */
+    private inner class SiteMaskBridge {
+        @JavascriptInterface
+        fun push(payload: String) {
+            val state = PageMask.parse(payload) ?: return
+            if (state != siteMaskState) {
+                siteMaskState = state
+                siteMaskChangedAtMs = System.currentTimeMillis()
+            }
+        }
+    }
+
+    /** §62: paints the current sensitive-field rectangles over the frame the viewers get. */
+    private fun applySiteMask(bitmap: Bitmap) {
+        val state = siteMaskState ?: return
+        val rects = PageMask.scaled(state, bitmap.width, bitmap.height)
+        if (rects.isEmpty()) return
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        for (rect in rects) {
+            val left = rect.x.toFloat().coerceAtLeast(0f)
+            val top = rect.y.toFloat().coerceAtLeast(0f)
+            val right = (rect.x + rect.w).toFloat().coerceAtMost(bitmap.width.toFloat())
+            val bottom = (rect.y + rect.h).toFloat().coerceAtMost(bitmap.height.toFloat())
+            if (right > left && bottom > top) canvas.drawRect(left, top, right, bottom, paint)
+        }
     }
 
     /**
@@ -1918,6 +2035,8 @@ class MainActivity : Activity() {
         val width = web.width
         val height = web.height
         if (width <= 0 || height <= 0) return
+        val maskOn = controller.playerPreferences().pageMaskInputs
+        val capturedAtMs = System.currentTimeMillis()
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val drawn = runCatching { web.draw(canvas) }.isSuccess
@@ -1927,6 +2046,10 @@ class MainActivity : Activity() {
         }
         pageEncodeExecutor.execute {
             try {
+                // §62: a frame captured before the newest mask arrived may show a field that
+                // just appeared or moved — drop it; the next tick carries current rectangles.
+                if (maskOn && capturedAtMs < siteMaskChangedAtMs) return@execute
+                if (maskOn) applySiteMask(bitmap)
                 val out = ByteArrayOutputStream()
                 if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)) return@execute
                 val bytes = out.toByteArray()
@@ -2332,6 +2455,7 @@ class MainActivity : Activity() {
             }
         }
         playbackWebView = null
+        controller.onPageFrame = null
         siteWebView?.let { web ->
             runCatching {
                 (web.parent as? android.view.ViewGroup)?.removeView(web)
@@ -2339,7 +2463,8 @@ class MainActivity : Activity() {
             }
         }
         siteWebView = null
-        sitePlaceholder = null
+        siteFrameView = null
+        siteStatusView = null
         loadedSiteUrl = null
         if (!isChangingConfigurations) controller.close()
         multicastLock?.let { if (it.isHeld) it.release() }

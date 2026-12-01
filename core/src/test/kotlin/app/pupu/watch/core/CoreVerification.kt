@@ -382,6 +382,31 @@ fun main() {
             badRender.code == "PLAYBACK_RENDER_INVALID",
     ) { "an unknown render mode must be refused, was $badRender" }
 
+    // Spec §62 (plan slice 5 of §122): the mask script is injected into the site browser and
+    // its geometry can be scaled onto a frame of any size without a browser in the loop.
+    val maskScript = app.pupu.watch.core.playback.PageMask.SCRIPT
+    check(maskScript.contains("__pupuMaskInstalled")) { "the script must be idempotent" }
+    check(maskScript.contains("'password'")) { "password inputs must be masked" }
+    check(maskScript.contains("'cc-'")) { "payment inputs must be masked" }
+    check(maskScript.contains("'M:'")) { "desktop must receive pushes over the message router" }
+    check(maskScript.contains("PupuMask")) { "Android must receive pushes over its bridge" }
+    check(maskScript.contains("__pupuMaskPush")) { "an on-demand refresh must be available" }
+    val maskState = requireNotNull(
+        app.pupu.watch.core.playback.PageMask.parse("""{"rects":[[10,20,30,40],[1,2,3,4,5]],"vw":100,"vh":50}"""),
+    ) { "a well-formed mask payload must parse" }
+    check(
+        maskState.rects.size == 2 &&
+            maskState.rects[0] == app.pupu.watch.core.playback.PageMaskRect(10.0, 20.0, 30.0, 40.0),
+    ) { "rectangles must parse in order, was ${maskState.rects}" }
+    val scaledMask = app.pupu.watch.core.playback.PageMask.scaled(maskState, 200, 100)
+    check(scaledMask[0] == app.pupu.watch.core.playback.PageMaskRect(20.0, 40.0, 60.0, 80.0)) {
+        "the mask must scale with the frame, was ${scaledMask[0]}"
+    }
+    check(app.pupu.watch.core.playback.PageMask.parse("not json") == null) { "junk must be ignored" }
+    check(app.pupu.watch.core.playback.PageMask.parse("""{"rects":"x","vw":1,"vh":1}""") == null) {
+        "a malformed payload must be ignored"
+    }
+
     // Provider payloads are JSON; escapes (\u0026 inside query strings) must survive parsing.
     val streamRoot = app.pupu.watch.core.playback.MiniJson.parse(
         """{"video_balancer":{"default":"https://bl.rutube.ru/route/x.m3u8?sign=a\u0026expire=9"}}""",
