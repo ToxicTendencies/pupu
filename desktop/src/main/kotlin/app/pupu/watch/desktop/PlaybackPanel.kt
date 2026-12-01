@@ -18,6 +18,9 @@ import app.pupu.watch.core.playback.PlaybackSuggestion
 import app.pupu.watch.core.playback.SubtitleAppearance
 import app.pupu.watch.core.playback.SubtitleTrack
 import app.pupu.watch.core.playback.Subtitles
+import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.ScreenShareInfo
+import app.pupu.watch.core.source.SourceType
 import javafx.application.Platform
 import javafx.embed.swing.JFXPanel
 import javafx.scene.Scene
@@ -25,20 +28,29 @@ import javafx.scene.media.Media
 import javafx.scene.media.MediaPlayer
 import javafx.scene.media.MediaView
 import javafx.scene.layout.StackPane
+import java.awt.AlphaComposite
+import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
 import java.awt.Component
+import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.Graphics
+import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.KeyboardFocusManager
+import java.awt.Point
+import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.event.ActionEvent
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
+import java.awt.event.KeyAdapter
+import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
@@ -54,10 +66,12 @@ import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JComponent
 import javax.swing.JFileChooser
+import javax.swing.JFrame
 import javax.swing.JLabel
 import javax.swing.JOptionPane
 import javax.swing.JLayeredPane
 import javax.swing.JList
+import javax.swing.ListSelectionModel
 import javax.swing.JPanel
 import javax.swing.JSlider
 import javax.swing.JSpinner
@@ -129,6 +143,29 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         isVisible = false
     }
 
+    // --- screen share (§123, plan slice 2) --------------------------------------------
+    /** The sharer's capture loop; it starts only once the room confirms our share. */
+    private val screenSharer = ScreenSharer(controller) { message ->
+        // Sticky: renderShareState rewrites the label on every push and must not erase it.
+        SwingUtilities.invokeLater { if (!shutdownDone) captureProblem = message }
+    }
+
+    /** Surface the user picked, applied when the snapshot shows us as the sharer. */
+    @Volatile private var pendingShareSurface: ShareSurface? = null
+    private var captureProblem: String? = null
+    private var stoppingShare = false
+    private var shareRowShown = false
+
+    private lateinit var shareRow: JPanel
+    private val shareStatusLabel = JLabel(" ", JLabel.LEFT).apply {
+        foreground = Ui.onVideo
+        font = font.deriveFont(Font.PLAIN, 13f)
+    }
+    private val shareScreenButton = JButton("Экран")
+    private val shareRegionButton = JButton("Область")
+    private val shareAppButton = JButton("Приложение")
+    private val shareStopButton = JButton("Стоп показа").apply { isVisible = false }
+
     init {
         // The page stays a dumb pipe: the controller owns the channel, the engine only carries
         // the JSON in both directions.
@@ -169,6 +206,13 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
                 SwingUtilities.invokeLater { if (!shutdownDone) renderPageFrame(image) }
             }
         }
+        // §123 (plan slice 2): the viewer draws the sharer's frames the same way.
+        controller.onScreenFrame = { jpeg ->
+            val image = runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) }.getOrNull()
+            if (image != null) {
+                SwingUtilities.invokeLater { if (!shutdownDone) renderScreenFrame(image) }
+            }
+        }
     }
     private val videoCards = CardLayout()
     /** Viewer of a foreign page: the received frames are drawn here (§122, plan slice 4). */
@@ -187,6 +231,18 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         font = font.deriveFont(Font.PLAIN, 13f)
         border = EmptyBorder(4, 8, 4, 8)
     }
+    /** Viewer's screen-share card (§123): the sharer's frames are drawn here. */
+    private val screenFrameView = JLabel().apply {
+        horizontalAlignment = SwingConstants.CENTER
+        verticalAlignment = SwingConstants.CENTER
+    }
+    /** Who is sharing and what — under the frames, or the honest LAN reason. */
+    private val screenStatusLabel = JLabel(" ", JLabel.CENTER).apply {
+        foreground = Ui.onVideo
+        font = font.deriveFont(Font.PLAIN, 13f)
+    }
+    private var currentCard = "EMPTY"
+    private var cardBeforeScreen: String? = null
     private val videoContainer = JPanel(videoCards).apply {
         preferredSize = Dimension(880, 495)
         // BoxLayout does not stretch children beyond preferredSize unless maximumSize allows it;
@@ -221,10 +277,16 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             add(pageFrameView, BorderLayout.CENTER)
             add(pageStatusLabel, BorderLayout.SOUTH)
         }
+        val screenCard = JPanel(BorderLayout()).apply {
+            background = Ui.videoBg
+            add(screenFrameView, BorderLayout.CENTER)
+            add(screenStatusLabel, BorderLayout.SOUTH)
+        }
         add(fxPanel, "FX")
         add(browserCard, "BROWSER")
         add(siteCard, "SITE")
         add(pageCard, "PAGE")
+        add(screenCard, "SCREEN")
         add(emptyCard, "EMPTY")
     }
     private var activeEngine: PlaybackProvider? = null
@@ -537,6 +599,36 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         // Transport controls (play/seek/time/speed/quality/sound/cinema) live in the strip under
         // the video; the panel below keeps the URL, subtitle settings, queue and suggestions.
 
+        // §123 screen share: what to share (screen / region / one window) and the live state.
+        shareRow = JPanel(BorderLayout(6, 0)).apply {
+            add(JLabel("Показ:"), BorderLayout.WEST)
+            add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
+                add(shareScreenButton)
+                add(shareRegionButton)
+                add(shareAppButton)
+                add(shareStopButton)
+                add(shareStatusLabel)
+            }, BorderLayout.CENTER)
+        }
+        shareScreenButton.addActionListener { startShare(ShareSurface.Screen, "FULL_SCREEN") }
+        shareRegionButton.addActionListener {
+            pickRegion { rect -> startShare(ShareSurface.Region(rect), "REGION") }
+        }
+        shareAppButton.addActionListener {
+            pickApplication { window ->
+                val sourceId = com.sun.jna.Pointer.nativeValue(window.handle).toString()
+                startShare(window, "APPLICATION", sourceId)
+            }
+        }
+        shareStopButton.addActionListener {
+            stoppingShare = true
+            screenSharer.stop()
+            pendingShareSurface = null
+            controller.stopScreenShare()
+        }
+        shareRow.isVisible = false
+        bodyPanel.add(shareRow)
+
         // Viewer-local player settings (§119): subtitles and their look.
         bodyPanel.add(JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
             add(subtitlesButton)
@@ -642,6 +734,8 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         runCatching { browserEngine.p2pClose() }
         runCatching { controller.p2pPageSink = null }
         runCatching { controller.onPageFrame = null }
+        runCatching { controller.onScreenFrame = null }
+        runCatching { screenSharer.shutdown() }
         runCatching { browserEngine.shutdown() }
         runCatching { youtubeResolverExecutor.shutdownNow() }
         val player = mediaPlayer
@@ -936,6 +1030,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     }
 
     fun render(state: ClientUiState) {
+        renderShareState(state)
         val playback = state.playback
         if (playback == null) {
             renderSource(null)
@@ -1068,6 +1163,216 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         return out
     }
 
+    /* ---------------- screen share (§123, plan slice 2) ---------------- */
+
+    /**
+     * Drives everything §123: the share row, the capture loop (it starts only once the room
+     * confirms we are the sharer — a refused command therefore starts nothing), the viewer's
+     * card, and the honest LAN reason when the signalling cannot reach anyone.
+     */
+    private fun renderShareState(state: ClientUiState) {
+        val room = state.room
+        if (room == null) {
+            screenSharer.stop()
+            pendingShareSurface = null
+            stoppingShare = false
+            setShareRowVisible(false)
+            return
+        }
+        setShareRowVisible(true)
+        val share = room.screenShare
+        val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
+        shareScreenButton.isEnabled = share == null
+        shareRegionButton.isEnabled = share == null
+        shareAppButton.isEnabled = share == null
+        shareStopButton.isVisible = weAreSharer
+
+        if (weAreSharer) {
+            if (screenSharer.activeSurface == null) {
+                val surface = pendingShareSurface
+                when {
+                    surface != null -> {
+                        pendingShareSurface = null
+                        screenSharer.start(surface)
+                    }
+                    // «Стоп» is already on its way; wait for the snapshot instead of re-sending.
+                    stoppingShare -> Unit
+                    // We restarted into a share we cannot produce (no surface): drop it
+                    // rather than freeze the viewers.
+                    else -> runCatching { controller.stopScreenShare() }
+                }
+            }
+            shareStatusLabel.text = captureProblem ?: "Идёт показ: ${screenShareTypeLabel(share.sourceType)}"
+        } else {
+            stoppingShare = false
+            captureProblem = null
+            if (screenSharer.activeSurface != null || pendingShareSurface != null) {
+                screenSharer.stop()
+                pendingShareSurface = null
+            }
+            shareStatusLabel.text = share?.let { screenShareStatusText(it, room) } ?: " "
+        }
+
+        val showScreenCard = share != null && !weAreSharer
+        if (showScreenCard && currentCard != "SCREEN") {
+            cardBeforeScreen = currentCard
+            screenStatusLabel.text = when (state.activeTransport) {
+                ActiveTransport.INTERNET -> screenShareStatusText(share!!, room)
+                else -> "Screen share доступен только в интернет-комнате"
+            }
+            screenFrameView.icon = null
+            showVideoCard("SCREEN")
+        } else if (!showScreenCard && currentCard == "SCREEN") {
+            showVideoCard(cardBeforeScreen ?: "EMPTY")
+            cardBeforeScreen = null
+            screenFrameView.icon = null
+        } else if (showScreenCard) {
+            screenStatusLabel.text = screenShareStatusText(share!!, room)
+        }
+    }
+
+    private fun setShareRowVisible(visible: Boolean) {
+        if (shareRowShown == visible) return
+        shareRowShown = visible
+        shareRow.isVisible = visible
+        shareRow.revalidate()
+        shareRow.repaint()
+    }
+
+    private fun screenShareTypeLabel(type: SourceType): String = when (type) {
+        SourceType.FULL_SCREEN -> "весь экран"
+        SourceType.APPLICATION -> "приложение"
+        SourceType.REGION -> "область"
+        else -> type.name.lowercase()
+    }
+
+    private fun screenShareStatusText(share: ScreenShareInfo, room: RoomState): String {
+        val type = screenShareTypeLabel(share.sourceType)
+        if (share.sharedByInstallationId == controller.identity.installationId) {
+            return "Идёт показ: $type"
+        }
+        val nickname = room.participants.values
+            .find { it.installationId == share.sharedByInstallationId }?.nickname ?: "участник"
+        return "Показывает $nickname · $type"
+    }
+
+    /** Publishes the chosen surface; the capture itself starts when the room confirms it. */
+    private fun startShare(surface: ShareSurface, type: String, sourceId: String? = null) {
+        if (controller.state().room == null) {
+            shareStatusLabel.text = "Сначала войдите в комнату"
+            return
+        }
+        captureProblem = null
+        pendingShareSurface = surface
+        controller.startScreenShare(type, sourceId)
+    }
+
+    /** Viewer: one frame of the shared screen — same fitted draw as the page frames. */
+    private fun renderScreenFrame(image: BufferedImage) {
+        if (currentCard != "SCREEN") return
+        val bounds = screenFrameView.size
+        val maxW = if (bounds.width > 8) bounds.width else image.width
+        val maxH = if (bounds.height > 8) bounds.height else image.height
+        screenFrameView.icon = ImageIcon(fitImage(image, maxW, maxH))
+    }
+
+    /**
+     * §63 «выбранная область»: a full-screen overlay where the user drags the rectangle.
+     * The overlay itself is never part of the picture — sharing crops a plain full-screen
+     * grab, so the visible selector stays on the sharer's screen only.
+     */
+    private fun pickRegion(onPicked: (Rectangle) -> Unit) {
+        val bounds = ScreenCapture.virtualBounds()
+        val selection = Rectangle()
+        val overlay = object : JFrame("Выбор области") {
+            init {
+                isUndecorated = true
+                isAlwaysOnTop = true
+                defaultCloseOperation = DISPOSE_ON_CLOSE
+                val panel = object : JPanel() {
+                    override fun paintComponent(g: Graphics) {
+                        super.paintComponent(g)
+                        val g2 = g as Graphics2D
+                        g2.color = Color(0, 0, 0, 90)
+                        g2.fillRect(0, 0, width, height)
+                        if (!selection.isEmpty) {
+                            g2.color = Color(0, 0, 0, 0)
+                            g2.composite = AlphaComposite.Clear
+                            g2.fillRect(selection.x, selection.y, selection.width, selection.height)
+                            g2.composite = AlphaComposite.SrcOver
+                            g2.color = Color(74, 158, 255)
+                            g2.stroke = BasicStroke(2f)
+                            g2.drawRect(selection.x, selection.y, selection.width, selection.height)
+                        }
+                        g2.dispose()
+                    }
+                }
+                contentPane = panel
+                cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.CROSSHAIR_CURSOR)
+                var dragStart: Point? = null
+                panel.addMouseListener(object : MouseAdapter() {
+                    override fun mousePressed(e: MouseEvent) {
+                        dragStart = e.point
+                        selection.setBounds(0, 0, 0, 0)
+                        repaint()
+                    }
+
+                    override fun mouseReleased(e: MouseEvent) {
+                        val start = dragStart ?: return
+                        dragStart = null
+                        val rect = normalizeRectangle(start, e.point)
+                        if (rect.width < 8 || rect.height < 8) return // a click cancels nothing yet
+                        selection.setBounds(rect)
+                        repaint()
+                        val picked = Rectangle(rect.x + bounds.x, rect.y + bounds.y, rect.width, rect.height)
+                        dispose()
+                        onPicked(picked)
+                    }
+                })
+                addKeyListener(object : KeyAdapter() {
+                    override fun keyPressed(e: KeyEvent) {
+                        if (e.keyCode == KeyEvent.VK_ESCAPE) dispose()
+                    }
+                })
+                isFocusable = true
+            }
+        }
+        overlay.bounds = bounds
+        overlay.isVisible = true
+        overlay.requestFocus()
+    }
+
+    /** §63 «отдельное приложение»: pick one of the visible top-level windows. */
+    private fun pickApplication(onPicked: (ShareSurface.Application) -> Unit) {
+        val windows = ScreenCapture().listWindows().filter { !it.title.startsWith("Pupu Watch") }
+        if (windows.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Нет окон для показа", "Приложение", JOptionPane.WARNING_MESSAGE)
+            return
+        }
+        val model = DefaultListModel<ShareWindow>().apply { windows.forEach(::addElement) }
+        val list = JList(model).apply {
+            visibleRowCount = minOf(windows.size, 12)
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+        }
+        val result = JOptionPane.showConfirmDialog(
+            this,
+            JScrollPane(list),
+            "Какое окно показывать?",
+            JOptionPane.OK_CANCEL_OPTION,
+            JOptionPane.PLAIN_MESSAGE,
+        )
+        if (result != JOptionPane.OK_OPTION) return
+        val selected = list.selectedValue ?: return
+        onPicked(ShareSurface.Application(selected.handle, selected.title))
+    }
+
+    private fun normalizeRectangle(a: Point, b: Point): Rectangle = Rectangle(
+        minOf(a.x, b.x),
+        minOf(a.y, b.y),
+        abs(a.x - b.x),
+        abs(a.y - b.y),
+    )
+
     private fun renderQueue(items: List<PlaybackQueueItem>) {
         val signature = items.joinToString("|") { it.id }
         if (signature == renderedQueueSignature) return
@@ -1196,6 +1501,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
      * resize or a user seek used to be the only such triggers; this makes the swap itself one.
      */
     private fun showVideoCard(card: String) {
+        currentCard = card
         videoCards.show(videoContainer, card)
         if (card == "SITE") browserEngine.onSiteCardShown()
         nudgeVideoSurface(0)

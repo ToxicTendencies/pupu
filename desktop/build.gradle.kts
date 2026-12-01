@@ -14,6 +14,8 @@ dependencies {
     implementation("org.openjfx:javafx-media:$javafxVersion:$javafxPlatform")
     implementation("org.openjfx:javafx-swing:$javafxVersion:$javafxPlatform")
     implementation("me.friwi:jcefmaven:146.0.10")
+    // §123 (plan slice 2): window enumeration/bounds/foreground for application screen share.
+    implementation("net.java.dev.jna:jna-platform:5.14.0")
     // Dark theme by default (master-spec §83): FlatLaf Dark replaces the always-light
     // Windows L&F before any component is built; bundled automatically by fatJar.
     implementation("com.formdev:flatlaf:3.8")
@@ -43,6 +45,15 @@ tasks.register<JavaExec>("probePageCapture") {
         systemProperty("nativewindow.debug", "true")
         systemProperty("jogamp.debug.gl", "true")
     }
+}
+
+// Live §123 slice-2 probe: screen/region/application grabs through the real capture code.
+tasks.register<JavaExec>("probeScreenCapture") {
+    group = "verification"
+    description = "Grabs screen, region and this window; reports cadence and JPEG size."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("app.pupu.watch.desktop.ScreenCaptureProbeKt")
+    args(providers.gradleProperty("probeSeconds").orElse("8").get())
 }
 
 

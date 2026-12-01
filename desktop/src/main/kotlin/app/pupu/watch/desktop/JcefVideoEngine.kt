@@ -21,9 +21,6 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import javax.imageio.IIOImage
-import javax.imageio.ImageIO
-import javax.imageio.ImageWriteParam
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
@@ -904,37 +901,9 @@ internal class JcefVideoEngine(
 
     /**
      * JPEG at the plan's quality (~70): small enough for 5 fps over a home link, sharp enough
-     * for text. The screenshot is ARGB and JPEG has no alpha channel — the JDK writer refuses
-     * such images outright, so the frame is composited onto black (the page's own backdrop).
+     * for text. The shared encoder (§122/§123) also flattens the ARGB screenshot onto black.
      */
-    private fun jpegBytes(image: BufferedImage): ByteArray {
-        val rgb = if (image.type == BufferedImage.TYPE_INT_RGB) {
-            image
-        } else {
-            val flattened = BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_RGB)
-            val g = flattened.createGraphics()
-            try {
-                g.color = java.awt.Color.BLACK
-                g.fillRect(0, 0, image.width, image.height)
-                g.drawImage(image, 0, 0, null)
-            } finally {
-                g.dispose()
-            }
-            flattened
-        }
-        val out = java.io.ByteArrayOutputStream(64 * 1024)
-        val writer = ImageIO.getImageWritersByFormatName("jpg").next()
-        try {
-            writer.output = ImageIO.createImageOutputStream(out)
-            val params = writer.defaultWriteParam
-            params.compressionMode = ImageWriteParam.MODE_EXPLICIT
-            params.compressionQuality = JPEG_QUALITY
-            writer.write(null, IIOImage(rgb, null, null), params)
-        } finally {
-            writer.dispose()
-        }
-        return out.toByteArray()
-    }
+    private fun jpegBytes(image: BufferedImage): ByteArray = Jpeg.encode(image, JPEG_QUALITY)
 
     private fun evalNow(expr: String) {
         val b = browser ?: return
