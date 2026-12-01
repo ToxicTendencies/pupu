@@ -412,6 +412,16 @@ function normalizeClientCommand(command, actorInstallationId, atMs) {
       type: 'set_individual_permission', actorInstallationId, targetInstallationId: requireString(command.targetInstallationId),
       permission: requireString(command.permission), allowed: Boolean(command.allowed),
     };
+    // §123: the actor comes from the connection (never from the payload), like every command.
+    case 'share_screen': return {
+      type: 'share_screen',
+      actorInstallationId,
+      screenShareId: requireString(command.screenShareId),
+      sourceType: requireString(command.sourceType),
+      sourceId: typeof command.sourceId === 'string' ? requireString(command.sourceId) : null,
+      atMs,
+    };
+    case 'stop_share_screen': return { type: 'stop_share_screen', actorInstallationId, atMs };
     default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
   }
 }

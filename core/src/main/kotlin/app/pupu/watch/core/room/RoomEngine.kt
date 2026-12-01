@@ -89,14 +89,8 @@ class RoomEngine(
     }
 
     private fun decideShareScreen(state: RoomState, command: RoomCommand.ShareScreen): List<RoomEvent> {
-        if (state.activeScreenShareInstallationId != null) {
-            throw RoomRuleViolation("Screen share already active")
-        }
-        val participant = state.participants[command.participantId]
+        val participant = state.participants.values.firstOrNull { it.installationId == command.actorInstallationId }
             ?: throw RoomRuleViolation("Participant not found")
-        if (!state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
-            throw RoomRuleViolation("Permission denied: SCREEN_SHARE")
-        }
         if (command.sourceType !in listOf(
             app.pupu.watch.core.source.SourceType.FULL_SCREEN,
             app.pupu.watch.core.source.SourceType.APPLICATION,
@@ -104,16 +98,22 @@ class RoomEngine(
         )) {
             throw RoomRuleViolation("Invalid source type for screen share")
         }
-        return listOf(RoomEvent.ScreenShareStarted(command.participantId, command.sourceId, command.sourceType))
+        if (!state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
+            throw RoomRuleViolation("Permission denied: SCREEN_SHARE")
+        }
+        if (state.screenShare != null) {
+            throw RoomRuleViolation("Screen share already active")
+        }
+        return listOf(RoomEvent.ScreenShareStarted(participant.id, command.screenShareId, command.sourceId, command.sourceType))
     }
 
     private fun decideStopShareScreen(state: RoomState, command: RoomCommand.StopShareScreen): List<RoomEvent> {
-        val participant = state.participants[command.participantId]
+        val participant = state.participants.values.firstOrNull { it.installationId == command.actorInstallationId }
             ?: throw RoomRuleViolation("Participant not found")
-        if (state.activeScreenShareInstallationId != participant.installationId) {
+        if (state.screenShare?.sharedByInstallationId != command.actorInstallationId) {
             throw RoomRuleViolation("Not active screen sharer")
         }
-        return listOf(RoomEvent.ScreenShareStopped(command.participantId))
+        return listOf(RoomEvent.ScreenShareStopped(participant.id))
     }
 
     private fun decideCursor(state: RoomState, command: RoomCommand.CursorPosition): List<RoomEvent> {
@@ -322,9 +322,19 @@ class RoomEngine(
                 participants = state.participants + (event.participant.id to event.participant),
                 emptySinceMs = null,
             )
-            is RoomEvent.ParticipantLeft -> state.copy(
-                participants = state.participants - event.participantId,
-            )
+            is RoomEvent.ParticipantLeft -> {
+                val left = state.participants[event.participantId]
+                state.copy(
+                    participants = state.participants - event.participantId,
+                    // A sharer taking their device away ends the share: viewers must not wait
+                    // on a stream whose owner is gone (§123 «корректное завершение»).
+                    screenShare = if (left != null && state.screenShare?.sharedByInstallationId == left.installationId) {
+                        null
+                    } else {
+                        state.screenShare
+                    },
+                )
+            }
             is RoomEvent.ParticipantReconnecting -> {
                 val participant = state.participants.getValue(event.participantId)
                 state.copy(participants = state.participants + (
@@ -373,12 +383,15 @@ class RoomEngine(
                 emptySinceMs = if (event.lifecycle == RoomLifecycle.EMPTY_GRACE_PERIOD) event.atMs else null,
             )
             is RoomEvent.ScreenShareStarted -> state.copy(
-                activeScreenShareInstallationId = state.participants[event.participantId]?.installationId,
-                activeScreenShareSourceId = event.sourceId,
+                screenShare = ScreenShareInfo(
+                    id = event.screenShareId,
+                    sourceType = event.sourceType,
+                    sourceId = event.sourceId,
+                    sharedByInstallationId = state.participants.getValue(event.participantId).installationId,
+                ),
             )
             is RoomEvent.ScreenShareStopped -> state.copy(
-                activeScreenShareInstallationId = null,
-                activeScreenShareSourceId = null,
+                screenShare = null,
                 remoteControlParticipantId = null,
             )
             is RoomEvent.CursorPositionChanged -> state.copy()

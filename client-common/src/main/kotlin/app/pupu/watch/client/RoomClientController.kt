@@ -29,6 +29,7 @@ import app.pupu.watch.core.playback.PlaybackRuleViolation
 import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.playback.PlaybackState
 import app.pupu.watch.core.playback.PlaybackWireCodec
+import app.pupu.watch.core.protocol.Protocol
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.rights.PermissionPolicy
 import app.pupu.watch.core.room.*
@@ -53,8 +54,10 @@ fun interface P2pSignalHandler {
 }
 
 /**
- * Host → page pipe for the direct channel. The player page never learns about transports: it
+ * Host → page pipe for the direct channels. The player page never learns about transports: it
  * reports what happened as one `P:` message and receives JSON/strings back through here.
+ * [channel] names which of the page's two peers a call targets (`media` = §121/§122,
+ * `screen` = §123); the default keeps every existing call on the media channel.
  */
 interface P2pPageSink {
     /** A room-relayed frame (`offer`/`answer`/`candidate`) for the page to apply. */
@@ -66,20 +69,20 @@ interface P2pPageSink {
     /** Ask the owner (through the page) for a window of the file being watched. */
     fun want(off: Long, len: Int)
 
-    /** Start the peer as the viewer: create the offer towards the file's owner. */
-    fun connect(toInstallationId: String, fileId: String)
+    /** Start the peer as the viewer: create the offer towards the source's owner. */
+    fun connect(toInstallationId: String, fileId: String, channel: String = P2P_CHANNEL_MEDIA)
 
-    /** Drop the peer; the page keeps running, only the channel goes away. */
-    fun closeChannel()
+    /** Drop one channel; the page keeps running and the other channel stays alive. */
+    fun closeChannel(channel: String = P2P_CHANNEL_MEDIA)
 
-    /** One already-framed binary message of the web-source stream (§122), base64-encoded. */
-    fun frame(messageB64: String)
+    /** One already-framed binary message of a frame stream (§122/§123), base64-encoded. */
+    fun frame(messageB64: String, channel: String = P2P_CHANNEL_MEDIA)
 
     /** An arbitrary control string for the peer (`page_on`/`page_off`/`page_ack`/`page_meta`/`page_state`). */
-    fun pageSend(json: String)
+    fun pageSend(json: String, channel: String = P2P_CHANNEL_MEDIA)
 
-    /** Tells the page which binary format incoming messages use: web-source frame or file window. */
-    fun pageMode(on: Boolean)
+    /** Tells the page which binary format incoming messages use: frame stream or file window. */
+    fun pageMode(on: Boolean, channel: String = P2P_CHANNEL_MEDIA)
 }
 
 data class PendingJoinRequestUi(
@@ -591,6 +594,7 @@ class RoomClientController(
         p2pOwner = null
         teardownP2pViewer()
         teardownPageViewer()
+        teardownScreenViewer()
         runCatching { p2pViewerCache?.clear() }
         p2pViewerCache = null
         synchronized(localMediaLock) {
@@ -633,41 +637,44 @@ class RoomClientController(
     /** Asks the room's current local-file owner to open a direct channel to this device. */
     fun sendP2pWant(fileId: String) = sendP2p(quiet = false) { it.p2pWant(fileId) }
 
-    fun sendP2pOffer(toInstallationId: String, sdp: String) =
-        sendP2p(quiet = false) { it.p2pOffer(toInstallationId, sdp) }
+    fun sendP2pOffer(toInstallationId: String, sdp: String, channel: String = P2P_CHANNEL_MEDIA) =
+        sendP2p(quiet = false) { it.p2pOffer(toInstallationId, sdp, channel) }
 
-    fun sendP2pAnswer(toInstallationId: String, sdp: String) =
-        sendP2p(quiet = false) { it.p2pAnswer(toInstallationId, sdp) }
+    fun sendP2pAnswer(toInstallationId: String, sdp: String, channel: String = P2P_CHANNEL_MEDIA) =
+        sendP2p(quiet = false) { it.p2pAnswer(toInstallationId, sdp, channel) }
 
-    fun sendP2pCandidate(toInstallationId: String, candidate: Map<String, Any?>) =
-        sendP2p(quiet = true) { it.p2pCandidate(toInstallationId, candidate) }
+    fun sendP2pCandidate(toInstallationId: String, candidate: Map<String, Any?>, channel: String = P2P_CHANNEL_MEDIA) =
+        sendP2p(quiet = true) { it.p2pCandidate(toInstallationId, candidate, channel) }
 
     fun sendP2pClosed(toInstallationId: String, reason: String? = null) =
         sendP2p(quiet = true) { it.p2pClosed(toInstallationId, reason) }
 
     /**
      * One `P:` message from the player page. The page reports only what happened — room
-     * signalling, bytes for the viewer's cache, a read request from the owner — and this decides
-     * where it actually goes.
+     * signalling, bytes for the viewer's cache, a read request from the owner, frame-stream
+     * control — and this decides where it actually goes. Everything carries the channel it
+     * happened on (`media` = §121/§122, `screen` = §123); an absent channel means media,
+     * which keeps an older page build working.
      */
     fun onP2pPageMessage(json: String) {
         val message = runCatching { Json.parseObject(json) }.getOrNull() ?: return
+        val channel = message["ch"] as? String ?: P2P_CHANNEL_MEDIA
         when (message["t"] as? String) {
             "offer" -> {
                 val to = message["toInstallationId"] as? String ?: return
                 val sdp = message["sdp"] as? String ?: return
-                sendP2pOffer(to, sdp)
+                sendP2pOffer(to, sdp, channel)
             }
             "answer" -> {
                 val to = message["toInstallationId"] as? String ?: return
                 val sdp = message["sdp"] as? String ?: return
-                sendP2pAnswer(to, sdp)
+                sendP2pAnswer(to, sdp, channel)
             }
             "candidate" -> {
                 val to = message["toInstallationId"] as? String ?: return
                 @Suppress("UNCHECKED_CAST")
                 val candidate = message["candidate"] as? Map<String, Any?> ?: return
-                sendP2pCandidate(to, candidate)
+                sendP2pCandidate(to, candidate, channel)
             }
             // Viewer: a framed window straight from the owner, into the local cache.
             "deliver" -> {
@@ -682,14 +689,24 @@ class RoomClientController(
                 val len = (message["len"] as? Number)?.toInt() ?: return
                 serveOwnerWindow(off, len)
             }
-            // §122 frame stream: control messages the page forwarded verbatim.
-            "page_on" -> {
-                if (pagePump.viewerAttached()) sendPageMeta()
+            // Frame stream control (§122/§123): each channel keeps its own pump.
+            "page_on" -> when (channel) {
+                P2P_CHANNEL_SCREEN -> screenPump.viewerAttached() // no page_meta for a screen
+                else -> if (pagePump.viewerAttached()) sendPageMeta()
             }
-            "page_off" -> pagePump.viewerDetached()
-            "page_ack" -> (message["seq"] as? Number)?.toInt()?.let { pagePump.ack(it) }
+            "page_off" -> when (channel) {
+                P2P_CHANNEL_SCREEN -> screenPump.viewerDetached()
+                else -> pagePump.viewerDetached()
+            }
+            "page_ack" -> {
+                val seq = (message["seq"] as? Number)?.toInt() ?: return
+                when (channel) {
+                    P2P_CHANNEL_SCREEN -> screenPump.ack(seq)
+                    else -> pagePump.ack(seq)
+                }
+            }
             // Viewer: one framed snapshot (or fragment) from the owner.
-            "page_frame" -> handlePageFrame(message["b64"] as? String ?: return)
+            "page_frame" -> handleFrame(channel, message["b64"] as? String ?: return)
             "page_meta" -> {
                 val w = (message["w"] as? Number)?.toInt() ?: return
                 val h = (message["h"] as? Number)?.toInt() ?: return
@@ -700,19 +717,23 @@ class RoomClientController(
                 pageViewerUrl = (message["url"] as? String) ?: return
             }
             // Channel lifecycle: a dead channel stops the owner's capture and makes an active
-            // page viewer reconnect (bounded backoff, reset once the channel is open again).
-            "open" -> pageViewerAttempt = 0
-            "closed" -> handlePageChannelClosed()
+            // viewer reconnect (bounded backoff, reset once the channel is open again).
+            "open" -> when (channel) {
+                P2P_CHANNEL_SCREEN -> screenViewerAttempt = 0
+                else -> pageViewerAttempt = 0
+            }
+            "closed" -> handleChannelClosed(channel)
             // Page-side lifecycle is informational; a failure is already visible to the viewer.
             else -> Unit
         }
     }
 
-    /** Viewer: decode one wire message, reassemble it and confirm receipt to the owner. */
-    private fun handlePageFrame(b64: String) {
+    /** Viewer: decode one wire message, reassemble it and confirm receipt on the same channel. */
+    private fun handleFrame(channel: String, b64: String) {
         val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return
         val chunk = PageFrameWire.decode(bytes) ?: return
-        val result = pageInbox.accept(chunk)
+        val inbox = if (channel == P2P_CHANNEL_SCREEN) screenInbox else pageInbox
+        val result = inbox.accept(chunk)
         if (result is PageFrameResult.Partial) return
         // A late frame is acknowledged too: the owner waits for page_ack and must not stall
         // the stream because this viewer dropped the snapshot.
@@ -721,11 +742,23 @@ class RoomClientController(
             is PageFrameResult.Stale -> result.ackSeq
             PageFrameResult.Partial -> return
         }
-        runCatching { p2pPageSink?.pageSend(Json.stringify(mapOf("t" to "page_ack", "seq" to ackSeq))) }
-        if (result is PageFrameResult.Delivered) onPageFrame?.invoke(result.bytes)
+        runCatching {
+            p2pPageSink?.pageSend(Json.stringify(mapOf("t" to "page_ack", "seq" to ackSeq)), channel)
+        }
+        if (result is PageFrameResult.Delivered) {
+            if (channel == P2P_CHANNEL_SCREEN) onScreenFrame?.invoke(result.bytes) else onPageFrame?.invoke(result.bytes)
+        }
     }
 
-    private fun handlePageChannelClosed() {
+    private fun handleChannelClosed(channel: String) {
+        if (channel == P2P_CHANNEL_SCREEN) {
+            screenPump.channelClosed()
+            if (screenViewerShare != null && screenViewerOn) {
+                screenViewerOn = false
+                scheduleScreenReconnect()
+            }
+            return
+        }
         pagePump.channelClosed()
         if (pageViewerSource != null && pageViewerOn) {
             pageViewerOn = false
@@ -787,6 +820,115 @@ class RoomClientController(
         pageScheduler.schedule({
             if (pageViewerSource?.id == source.id && !pageViewerOn) startPageViewer(source)
         }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    // --- screen share (§123) ------------------------------------------------------------
+    // The screen stream runs on its own channel ('screen') next to the playback channel
+    // ('media'), with its own pump and inbox: showing a screen never disturbs an ongoing
+    // viewing and the other way round. State lives in the room snapshot, so joining,
+    // resuming or refreshing re-attaches the viewer by itself (§123 «восстановление»).
+
+    private val screenPump = PageFramePump()
+    private val screenInbox = PageFrameInbox()
+
+    /** Screen-share frames arrive here for the UI to draw (§123). */
+    @Volatile var onScreenFrame: ((ByteArray) -> Unit)? = null
+
+    @Volatile private var screenViewerShare: ScreenShareInfo? = null
+    @Volatile private var screenViewerOn = false
+    @Volatile private var screenViewerAttempt = 0
+
+    /**
+     * Called for every room snapshot: opens the screen channel when someone else shares and
+     * closes it when the share ends (stop, the sharer left, the room went away). Only
+     * internet rooms get a channel — the `p2p_*` signalling exists only there.
+     */
+    internal fun onRoomScreenShareChanged(room: RoomState) {
+        val share = room.screenShare
+        publish { it.copy(screenShareActive = share != null) }
+        val weAreSharer = share?.sharedByInstallationId == identity.installationId
+        if (share != null && !weAreSharer && state().activeTransport == ActiveTransport.INTERNET) {
+            startScreenViewer(share)
+        } else if (screenViewerShare != null) {
+            teardownScreenViewer()
+        }
+    }
+
+    internal fun startScreenViewer(share: ScreenShareInfo) {
+        if (screenViewerShare?.id == share.id && screenViewerOn) return
+        if (screenViewerShare?.id != share.id) {
+            teardownScreenViewer()
+            screenViewerShare = share
+            screenViewerAttempt = 0
+            screenInbox.reset()
+        }
+        val sink = p2pPageSink
+        sink?.pageMode(true, P2P_CHANNEL_SCREEN)
+        sink?.connect(share.sharedByInstallationId.value, share.id, P2P_CHANNEL_SCREEN)
+        // The relay resolves the id against the room's active screen share (§123).
+        if (state().activeTransport == ActiveTransport.INTERNET) runCatching { sendP2pWant(share.id) }
+        sink?.pageSend(PAGE_ON_JSON, P2P_CHANNEL_SCREEN)
+        screenViewerOn = true
+    }
+
+    internal fun teardownScreenViewer() {
+        if (screenViewerShare == null) return
+        screenViewerShare = null
+        screenViewerOn = false
+        screenViewerAttempt = 0
+        val sink = p2pPageSink ?: return
+        runCatching { sink.pageSend(PAGE_OFF_JSON, P2P_CHANNEL_SCREEN) }
+        runCatching { sink.pageMode(false, P2P_CHANNEL_SCREEN) }
+        runCatching { sink.closeChannel(P2P_CHANNEL_SCREEN) }
+    }
+
+    private fun scheduleScreenReconnect() {
+        val share = screenViewerShare ?: return
+        val attempt = screenViewerAttempt++
+        val delayMs = when (attempt) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 4_000L
+            3 -> 8_000L
+            else -> 15_000L
+        }
+        pageScheduler.schedule({
+            if (screenViewerShare?.id == share.id && !screenViewerOn) startScreenViewer(share)
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    /** Owner (sharer): true while at least one viewer wants screen frames. */
+    fun screenStreamActive(): Boolean = screenPump.viewers > 0
+
+    /** Owner (sharer): true when a frame would go out right now. */
+    fun screenFrameDue(): Boolean = screenPump.isDue(System.currentTimeMillis())
+
+    /** Owner (sharer): capture cadence for the platform loop. */
+    fun screenStreamIntervalMs(): Long = screenPump.intervalMs
+
+    /** Owner (sharer): fps of the screen stream (tunable before capture starts). */
+    fun configureScreenStream(fps: Int) {
+        screenPump.fps = fps.coerceIn(1, 60)
+    }
+
+    /**
+     * Owner (sharer): one JPEG of the shared screen (§123). Same rules as the page stream:
+     * no viewer → no frame, not faster than fps, never before the previous ack (or its
+     * timeout) — the pump and the 'screen' channel do the rest.
+     */
+    fun screenFrameReady(jpeg: ByteArray): Boolean {
+        if (jpeg.isEmpty()) return false
+        val sink = p2pPageSink ?: return false
+        val seq = screenPump.claim(System.currentTimeMillis()) ?: return false
+        var offset = 0
+        while (offset < jpeg.size) {
+            val length = minOf(PageFrameWire.MAX_FRAGMENT_BYTES, jpeg.size - offset)
+            val flags = if (offset + length >= jpeg.size) 0 else PageFrameWire.FLAG_CONTINUED
+            val message = PageFrameWire.encode(seq, flags, jpeg, offset, length)
+            runCatching { sink.frame(Base64.getEncoder().encodeToString(message), P2P_CHANNEL_SCREEN) }
+            offset += length
+        }
+        return true
     }
 
     // --- owner side of the frame stream ---------------------------------------------
@@ -1126,7 +1268,22 @@ class RoomClientController(
         }
     }
 
-    fun shareScreen(installationId: InstallationId, screenShareId: String, sourceType: String, sourceId: String?) {
+    /**
+     * Publishes this device's screen to the room (§123): the command only announces the
+     * intent — the platform capture (разрез 2/3) starts pumping frames once viewers attach
+     * with `page_on` on the 'screen' channel.
+     */
+    fun startScreenShare(sourceType: String, sourceId: String? = null) {
+        val screenShareId = "ss_${UUID.randomUUID()}"
+        shareScreen(identity.installationId, screenShareId, sourceType, sourceId)
+    }
+
+    /** Stops this device's screen share (or throws — only the active sharer may stop it). */
+    fun stopScreenShare() {
+        stopShareScreen(identity.installationId)
+    }
+
+    private fun shareScreen(installationId: InstallationId, screenShareId: String, sourceType: String, sourceId: String?) {
         sendRoomCommand(mapOf(
             "type" to "share_screen",
             "installationId" to installationId.value,
@@ -1136,7 +1293,7 @@ class RoomClientController(
         ))
     }
 
-    fun stopShareScreen(installationId: InstallationId) {
+    private fun stopShareScreen(installationId: InstallationId) {
         sendRoomCommand(mapOf("type" to "stop_share_screen", "installationId" to installationId.value))
     }
 
@@ -1281,12 +1438,8 @@ class RoomClientController(
                 onPlaybackState(playback)
                 publish { clearTransientStatus(it.copy(playback = playback)) }
             }
-            "screen_share_started" -> {
-                val screenShareId = message.payload["screenShareId"] as? String
-                val controllerId = message.payload["controllerId"] as? String
-                publish { it.copy(screenShareActive = true, remoteControllerId = controllerId) }
-            }
-            "screen_share_stopped" -> publish { it.copy(screenShareActive = false, remoteControllerId = null) }
+            // §123: screen share state arrives with the room snapshot (publishRoom), not as
+            // a standalone message — there is no producer for one.
             "remote_control_local" -> publish { it.copy(remoteControlsLocal = true) }
             "remote_control_local_stopped" -> publish { it.copy(remoteControlsLocal = false) }
             "cursor_position", "mouse_click", "keyboard_input" -> Unit
@@ -1329,12 +1482,7 @@ class RoomClientController(
             "playback_state" -> runCatching { PlaybackWireCodec.decode(message["payload"].asObject("payload")) }.onSuccess { playback ->
                 publish { clearTransientStatus(it.copy(playback = playback)) }
             }
-            "screen_share_started" -> {
-                val screenShareId = message["payload"].asObject("payload")["screenShareId"] as? String
-                val controllerId = message["payload"].asObject("payload")["controllerId"] as? String
-                publish { it.copy(screenShareActive = true, remoteControllerId = controllerId) }
-            }
-            "screen_share_stopped" -> publish { it.copy(screenShareActive = false, remoteControllerId = null) }
+            // §123: LAN screen-share state also arrives with the room snapshot.
             "remote_control_local" -> publish { it.copy(remoteControlsLocal = true) }
             "remote_control_local_stopped" -> publish { it.copy(remoteControlsLocal = false) }
             "cursor_position", "mouse_click", "keyboard_input" -> Unit
@@ -1408,8 +1556,15 @@ class RoomClientController(
 
     private fun publishRoom(room: RoomState) {
         val isAdmin = room.primaryOwnerInstallationId == identity.installationId || room.temporaryOwnerInstallationId == identity.installationId
-        publish { current -> current.copy(room = room, pendingRequests = if (isAdmin) current.pendingRequests else emptyList()) }
+        publish { current -> current.copy(
+            room = room,
+            pendingRequests = if (isAdmin) current.pendingRequests else emptyList(),
+        ) }
         refreshPendingIfAdmin(room)
+        // The snapshot is the single source of truth for §123: every mutation and every
+        // join/resume re-runs the screen-share attach/detach decision (and publishes the
+        // derived screenShareActive flag).
+        onRoomScreenShareChanged(room)
     }
 
     private fun publishPlayback(playback: PlaybackState?) {
@@ -1527,6 +1682,10 @@ private fun AdmissionCandidate.toUi() = PendingJoinRequestUi(requestId, particip
 /** One DataChannel message never carries more than this (Chromium's cap is 256 KB). */
 private const val MAX_P2P_WINDOW_BYTES = 128L * 1024
 
+/** Direct channels of the player page: playback media (§121/§122) and screen share (§123). */
+const val P2P_CHANNEL_MEDIA = Protocol.P2P_CHANNEL_MEDIA
+const val P2P_CHANNEL_SCREEN = Protocol.P2P_CHANNEL_SCREEN
+
 /** §122: control strings of the frame stream, sent verbatim over the direct channel. */
 private const val PAGE_ON_JSON = """{"t":"page_on"}"""
 private const val PAGE_OFF_JSON = """{"t":"page_off"}"""
@@ -1632,6 +1791,8 @@ private val SERVER_ERROR_TEXTS = mapOf(
     "SUGGEST_CONTENT_REQUIRED" to "Нет прав предлагать видео",
     "CHANGE_ROOM_SETTINGS_REQUIRED" to "Нет прав менять настройки комнаты",
     "SCREEN_SHARE_REQUIRED" to "Нет прав показывать экран",
+    "SCREEN_SHARE_ACTIVE" to "Уже кто-то показывает экран",
+    "NOT_ACTIVE_SCREEN_SHARER" to "Этот экран показывает другой участник",
     "SHARE_APPLICATION_REQUIRED" to "Нет прав показывать приложение",
     "SHARE_REGION_REQUIRED" to "Нет прав показывать область экрана",
     "REACTIONS_REQUIRED" to "Реакции отключены",

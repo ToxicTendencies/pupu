@@ -35,4 +35,12 @@ object Protocol {
     const val FEATURE_LOCAL_FILE = "local-file-v1"
     const val FEATURE_P2P = "p2p-v1"
     const val FEATURE_WEB_SOURCE = "web-source-v1"
+
+    /**
+     * Named DataChannels of the player page (§121–§123): `media` carries file windows and
+     * web-source frames, `screen` carries screen-share frames. Signalling messages tag their
+     * channel with `ch` so the receiving page applies them to the right peer.
+     */
+    const val P2P_CHANNEL_MEDIA = "media"
+    const val P2P_CHANNEL_SCREEN = "screen"
 }

@@ -102,17 +102,17 @@ private fun recordingSink(signals: MutableList<String>, connects: MutableList<St
 
     override fun want(off: Long, len: Int) = Unit
 
-    override fun connect(toInstallationId: String, fileId: String) {
+    override fun connect(toInstallationId: String, fileId: String, channel: String) {
         connects += "$toInstallationId/$fileId"
     }
 
-    override fun closeChannel() = Unit
+    override fun closeChannel(channel: String) = Unit
 
-    override fun frame(messageB64: String) = Unit
+    override fun frame(messageB64: String, channel: String) = Unit
 
-    override fun pageSend(json: String) = Unit
+    override fun pageSend(json: String, channel: String) = Unit
 
-    override fun pageMode(on: Boolean) = Unit
+    override fun pageMode(on: Boolean, channel: String) = Unit
 }
 
 private class HttpResult(val status: Int, val body: ByteArray)

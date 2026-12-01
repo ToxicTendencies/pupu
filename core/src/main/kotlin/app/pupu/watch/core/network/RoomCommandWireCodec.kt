@@ -2,10 +2,12 @@ package app.pupu.watch.core.network
 
 import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
+import app.pupu.watch.core.SourceId
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.room.RoomCommand
 import app.pupu.watch.core.room.RoomVisibility
 import app.pupu.watch.core.room.RoomAccessMode
+import app.pupu.watch.core.source.SourceType
 
 object RoomCommandWireCodec {
     fun decode(command: Map<String, Any?>, actor: InstallationId, atMs: Long): RoomCommand = when (val type = command.string("type")) {
@@ -28,6 +30,19 @@ object RoomCommandWireCodec {
             InstallationId(command.string("targetInstallationId")),
             Permission.valueOf(command.string("permission")),
             command.boolean("allowed"),
+        )
+        // §123: the wire carries the actor's installation id (what the sender knows about
+        // itself); the engine resolves the participant, exactly like the backend does.
+        "share_screen" -> RoomCommand.ShareScreen(
+            actorInstallationId = InstallationId(command.string("installationId")),
+            screenShareId = command.string("screenShareId"),
+            sourceId = command.optionalString("sourceId")?.let(::SourceId),
+            sourceType = SourceType.valueOf(command.string("sourceType")),
+            atMs = atMs,
+        )
+        "stop_share_screen" -> RoomCommand.StopShareScreen(
+            actorInstallationId = InstallationId(command.string("installationId")),
+            atMs = atMs,
         )
         else -> throw WireFormatException("Unsupported room command: $type")
     }

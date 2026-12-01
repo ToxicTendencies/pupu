@@ -373,17 +373,18 @@ Feature flag `p2p-v1` (protocol `1.7`). Существующий room WebSocket 
 |---|---|---|
 | `p2p_want` | зритель → сервер | `{ roomId, fileId }` |
 | `p2p_want` | сервер → владелец источника | `{ roomId, fileId, fromInstallationId }` |
-| `p2p_offer` | инициатор → сервер → адресат | `{ roomId, toInstallationId, sdp }` → `{ roomId, sdp, fromInstallationId }` |
+| `p2p_offer` | инициатор → сервер → адресат | `{ roomId, toInstallationId, sdp, ch }` → `{ roomId, sdp, ch, fromInstallationId }` |
 | `p2p_answer` | ответный → сервер → адресат | как `p2p_offer` |
-| `p2p_candidate` | обе стороны | `{ roomId, toInstallationId, candidate }` → `{ roomId, candidate, fromInstallationId }` |
+| `p2p_candidate` | обе стороны | `{ roomId, toInstallationId, candidate, ch }` → `{ roomId, candidate, ch, fromInstallationId }` |
 | `p2p_closed` | обе стороны | `{ roomId, toInstallationId, reason? }` → `{ roomId, reason?, fromInstallationId }` |
 
 Правила relay:
 
 - отправитель обязан быть участником комнаты (`NOT_IN_ROOM`);
-- `p2p_want` **не содержит адресата**: сервер сам находит владельца по актуальному `playback_state`. Файла/страницы нет в текущем источнике → `SOURCE_REQUIRED`; так зритель не может попросить чужой/устаревший поток. Идентификатор потока — `source.localFile.fileId` для локального файла и `source.id` для страницы (`render: PAGE`); оба варианта принимаются, потому что оба потока отдаёт напрямую владелец, а не сервер;
+- `p2p_want` **не содержит адресата**: сервер сам находит владельца по актуальному состоянию. Файла/страницы нет в текущем источнике и активного показа нет → `SOURCE_REQUIRED`; так зритель не может попросить чужой/устаревший поток. Идентификатор потока — `source.localFile.fileId` для локального файла, `source.id` для страницы (`render: PAGE`) и `screenShare.id` для screen share (§123); все три принимаются, потому что все три потока отдаёт напрямую владелец, а не сервер;
 - для остальных типов `toInstallationId` обязателен (`BAD_REQUEST`), должен быть участником комнаты (`PARTICIPANT_NOT_FOUND`) и не совпадать с отправителем (`BAD_REQUEST`); адресат офлайн → `PARTICIPANT_NOT_FOUND`;
-- через relay проходит **whitelist полей** `fileId`, `sdp`, `candidate`, `reason` — лишние поля отбрасываются, relay не может подделать произвольное сообщение;
+- через relay проходит **whitelist полей** `fileId`, `sdp`, `candidate`, `reason`, `ch` — лишние поля отбрасываются, relay не может подделать произвольное сообщение;
+- **`ch`** — именованный канал страницы-плеера (`media` | `screen`, см. «Screen share»): метку ставит отправляющая страница, принимающая страница применяет SDP/ICE к нужному peer; отсутствие `ch` читается как `media` (совместимость со старыми клиентами);
 - SDP/ICE не буферизуются и не сохраняются: доставка одноразовая, при отсутствии адресата — ошибка отправителю.
 
 Сообщения relay не меняют состояние комнаты и не участвуют в `room_snapshot`.
@@ -403,6 +404,33 @@ Feature flag `web-source-v1` (protocol `1.8`). `playback_start` принимае
 - **`PAGE`** — источник показывается **кадрами страницы владельца** (master-spec §122): зритель не загружает сайт сам и не пытается открыть `url` как видео; поток идёт по прямому каналу, для которого `p2p_want` использует `source.id` как идентификатор потока;
 - поле присутствует в каждом `playback_state`, но его **отсутствие означает `MEDIA`** — клиенты до 1.8 продолжают играть всё как медиа;
 - `render` не меняет прав: запуск по-прежнему требует `SERVICE_VIDEO`, очередь/предложения/останов — те же правила.
+
+## Screen share
+
+Feature flag `screen-share-v1` (protocol `1.8`). Состояние показа живёт **в snapshot комнаты** — начать/остановить может только участник с правом `SCREEN_SHARE`, одновременно действует не более одного шаринга.
+
+Команды (`room_command`):
+
+```json
+{ "type": "share_screen", "screenShareId": "ss_…", "sourceType": "FULL_SCREEN|APPLICATION|REGION", "sourceId": null }
+{ "type": "stop_share_screen" }
+```
+
+- `screenShareId` генерирует отправитель и используется как идентификатор потока в `p2p_want`;
+- `sourceId` — необязательный идентификатор конкретного окна/области на стороне шарера;
+- ошибки: `SCREEN_SHARE_REQUIRED` (нет права), `SCREEN_SHARE_ACTIVE` (уже кто-то показывает), `NOT_ACTIVE_SCREEN_SHARER` (стоп не от активного шарера), `BAD_REQUEST` (неизвестный `sourceType`);
+- после подтверждённой мутации (как любая комната) рассылается `room_events` + `room_snapshot`.
+
+Поле в snapshot комнаты:
+
+```json
+"screenShare": { "id": "ss_…", "sourceType": "FULL_SCREEN", "sourceId": null, "sharedByInstallationId": "i_…" }
+```
+
+- отсутствие поля или `null` — показа нет (старые снапшоты без поля читаются как `null`);
+- шарер покинул комнату (leave/kick/ban) → поле очищается — зрители не ждут поток без владельца;
+- **кадры идут по прямому каналу** (секция «Прямой канал P2P»): зритель шлёт `p2p_want` c `fileId = screenShareId` (сервер резолвит адресата по `screenShare.sharedByInstallationId`), открывает канал **`screen`** и шлёт `page_on`/`page_ack` на этом канале; формат кадров — тот же, что у веб-источника (`PageFrameWire`);
+- канал `screen` независим от канала `media` (файл/страница): показ экрана не рвёт идущий просмотр и наоборот.
 
 ## Ограничения WebSocket transport
 

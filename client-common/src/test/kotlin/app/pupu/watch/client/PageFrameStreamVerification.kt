@@ -142,42 +142,42 @@ private fun endToEnd() {
         override fun signal(type: String, payloadJson: String) = Unit
         override fun put(off: Long, b64: String) = Unit
         override fun want(off: Long, len: Int) = Unit
-        override fun connect(toInstallationId: String, fileId: String) = Unit
-        override fun closeChannel() {
+        override fun connect(toInstallationId: String, fileId: String, channel: String) = Unit
+        override fun closeChannel(channel: String) {
             if (pipeOpen) viewer.onP2pPageMessage("""{"t":"closed"}""")
         }
 
-        override fun frame(messageB64: String) {
+        override fun frame(messageB64: String, channel: String) {
             ownerFrames += messageB64
             if (!pipeOpen) return
             // The viewer's page forwards the framed message to its host, header included.
             viewer.onP2pPageMessage(Json.stringify(mapOf("t" to "page_frame", "b64" to messageB64)))
         }
 
-        override fun pageSend(json: String) {
+        override fun pageSend(json: String, channel: String) {
             ownerControl += json
             if (pipeOpen) viewer.onP2pPageMessage(json)
         }
 
-        override fun pageMode(on: Boolean) = Unit
+        override fun pageMode(on: Boolean, channel: String) = Unit
     }
 
     viewer.p2pPageSink = object : P2pPageSink {
         override fun signal(type: String, payloadJson: String) = Unit
         override fun put(off: Long, b64: String) = Unit
         override fun want(off: Long, len: Int) = Unit
-        override fun frame(messageB64: String) = Unit
-        override fun pageMode(on: Boolean) { viewerModes += on }
+        override fun frame(messageB64: String, channel: String) = Unit
+        override fun pageMode(on: Boolean, channel: String) { viewerModes += on }
 
-        override fun connect(toInstallationId: String, fileId: String) {
+        override fun connect(toInstallationId: String, fileId: String, channel: String) {
             viewerConnects += "$toInstallationId/$fileId"
         }
 
-        override fun closeChannel() {
+        override fun closeChannel(channel: String) {
             if (pipeOpen) owner.onP2pPageMessage("""{"t":"closed"}""")
         }
 
-        override fun pageSend(json: String) {
+        override fun pageSend(json: String, channel: String) {
             viewerControl += json
             owner.onP2pPageMessage(json)
         }

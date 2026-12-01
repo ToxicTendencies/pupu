@@ -39,19 +39,19 @@ fun main() {
             wants += off to len
         }
 
-        override fun connect(toInstallationId: String, fileId: String) {
+        override fun connect(toInstallationId: String, fileId: String, channel: String) {
             connects += "$toInstallationId/$fileId"
         }
 
-        override fun closeChannel() {
+        override fun closeChannel(channel: String) {
             closed++
         }
 
-        override fun frame(messageB64: String) = Unit
+        override fun frame(messageB64: String, channel: String) = Unit
 
-        override fun pageSend(json: String) = Unit
+        override fun pageSend(json: String, channel: String) = Unit
 
-        override fun pageMode(on: Boolean) = Unit
+        override fun pageMode(on: Boolean, channel: String) = Unit
     }
     controller.p2pPageSink = sink
 

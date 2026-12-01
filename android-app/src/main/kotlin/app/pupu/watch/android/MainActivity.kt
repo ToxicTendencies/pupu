@@ -1278,32 +1278,38 @@ class MainActivity : Activity() {
                     this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.want(" + off + "," + len + ")")
                 }
 
-                override fun connect(toInstallationId: String, fileId: String) {
+                override fun connect(toInstallationId: String, fileId: String, channel: String) {
                     this@MainActivity.evalP2p(
                         "window.PupuP2P && window.PupuP2P.connect(" +
-                            JSONObject.quote(toInstallationId) + "," + JSONObject.quote(fileId) + ")",
+                            JSONObject.quote(toInstallationId) + "," + JSONObject.quote(fileId) + "," +
+                            JSONObject.quote(channel) + ")",
                     )
                 }
 
-                override fun closeChannel() {
-                    this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.close()")
-                }
-
-                override fun frame(messageB64: String) {
+                override fun closeChannel(channel: String) {
                     this@MainActivity.evalP2p(
-                        "window.PupuP2P && window.PupuP2P.frame(" + JSONObject.quote(messageB64) + ")",
+                        "window.PupuP2P && window.PupuP2P.close(" + JSONObject.quote(channel) + ")",
                     )
                 }
 
-                override fun pageSend(json: String) {
+                override fun frame(messageB64: String, channel: String) {
                     this@MainActivity.evalP2p(
-                        "window.PupuP2P && window.PupuP2P.pageSend(" + JSONObject.quote(json) + ")",
+                        "window.PupuP2P && window.PupuP2P.frame(" +
+                            JSONObject.quote(messageB64) + "," + JSONObject.quote(channel) + ")",
                     )
                 }
 
-                override fun pageMode(on: Boolean) {
+                override fun pageSend(json: String, channel: String) {
                     this@MainActivity.evalP2p(
-                        "window.PupuP2P && window.PupuP2P.pageMode(" + (if (on) "true" else "false") + ")",
+                        "window.PupuP2P && window.PupuP2P.pageSend(" +
+                            JSONObject.quote(json) + "," + JSONObject.quote(channel) + ")",
+                    )
+                }
+
+                override fun pageMode(on: Boolean, channel: String) {
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.pageMode(" +
+                            (if (on) "true" else "false") + "," + JSONObject.quote(channel) + ")",
                     )
                 }
             }

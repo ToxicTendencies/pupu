@@ -46,15 +46,17 @@ sealed interface RoomCommand {
     ) : RoomCommand
     data class Tick(val atMs: Long) : RoomCommand
 
-    // Screen share commands
+    // Screen share commands. They carry the actor's installation id (that is what the wire
+    // has) and the engine resolves the participant from it — same shape as the backend.
     data class ShareScreen(
-        val participantId: ParticipantId,
-        val sourceId: SourceId,
+        val actorInstallationId: InstallationId,
+        val screenShareId: String,
+        val sourceId: SourceId?,
         val sourceType: SourceType,
         val atMs: Long,
     ) : RoomCommand
 
-    data class StopShareScreen(val participantId: ParticipantId, val atMs: Long) : RoomCommand
+    data class StopShareScreen(val actorInstallationId: InstallationId, val atMs: Long) : RoomCommand
 
     // Remote control commands
     data class CursorPosition(

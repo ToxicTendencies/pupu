@@ -275,14 +275,14 @@ class InternetRoomClient(
     fun p2pWant(roomId: RoomId, fileId: String): String =
         sendEnvelope("p2p_want", mapOf("roomId" to roomId.value, "fileId" to fileId))
 
-    fun p2pOffer(roomId: RoomId, toInstallationId: String, sdp: String): String =
-        sendEnvelope("p2p_offer", p2pTarget(roomId, toInstallationId) + mapOf("sdp" to sdp))
+    fun p2pOffer(roomId: RoomId, toInstallationId: String, sdp: String, channel: String = Protocol.P2P_CHANNEL_MEDIA): String =
+        sendEnvelope("p2p_offer", p2pTarget(roomId, toInstallationId) + mapOf("sdp" to sdp, "ch" to channel))
 
-    fun p2pAnswer(roomId: RoomId, toInstallationId: String, sdp: String): String =
-        sendEnvelope("p2p_answer", p2pTarget(roomId, toInstallationId) + mapOf("sdp" to sdp))
+    fun p2pAnswer(roomId: RoomId, toInstallationId: String, sdp: String, channel: String = Protocol.P2P_CHANNEL_MEDIA): String =
+        sendEnvelope("p2p_answer", p2pTarget(roomId, toInstallationId) + mapOf("sdp" to sdp, "ch" to channel))
 
-    fun p2pCandidate(roomId: RoomId, toInstallationId: String, candidate: Map<String, Any?>): String =
-        sendEnvelope("p2p_candidate", p2pTarget(roomId, toInstallationId) + mapOf("candidate" to candidate))
+    fun p2pCandidate(roomId: RoomId, toInstallationId: String, candidate: Map<String, Any?>, channel: String = Protocol.P2P_CHANNEL_MEDIA): String =
+        sendEnvelope("p2p_candidate", p2pTarget(roomId, toInstallationId) + mapOf("candidate" to candidate, "ch" to channel))
 
     fun p2pClosed(roomId: RoomId, toInstallationId: String, reason: String?): String =
         sendEnvelope("p2p_closed", p2pTarget(roomId, toInstallationId) +

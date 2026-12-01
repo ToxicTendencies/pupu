@@ -14,6 +14,7 @@ import app.pupu.watch.core.room.RoomSettings
 import app.pupu.watch.core.room.RoomVisibility
 import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.ScreenShareInfo
 import app.pupu.watch.core.source.ContentSource
 import app.pupu.watch.core.source.SourceState
 import app.pupu.watch.core.source.SourceType
@@ -59,6 +60,15 @@ object RoomWireCodec {
         "emptySinceMs" to value.emptySinceMs,
         "createdAtMs" to value.createdAtMs,
         "revision" to value.revision,
+        // §123: who is sharing right now; null (or absent, for older peers) means nobody.
+        "screenShare" to value.screenShare?.let { share ->
+            linkedMapOf(
+                "id" to share.id,
+                "sourceType" to share.sourceType.name,
+                "sourceId" to share.sourceId?.value,
+                "sharedByInstallationId" to share.sharedByInstallationId.value,
+            )
+        },
     )
 
     fun encodeSnapshot(value: RoomState): Map<String, Any?> = mapOf("room" to encodeRoom(value))
@@ -126,6 +136,15 @@ object RoomWireCodec {
             emptySinceMs = value.optionalLong("emptySinceMs"),
             createdAtMs = value.long("createdAtMs"),
             revision = value.long("revision"),
+            screenShare = value["screenShare"]?.let { raw ->
+                val share = raw.asObject("screenShare")
+                ScreenShareInfo(
+                    id = share.string("id"),
+                    sourceType = SourceType.valueOf(share.string("sourceType")),
+                    sourceId = share.optionalString("sourceId")?.let(::SourceId),
+                    sharedByInstallationId = InstallationId(share.string("sharedByInstallationId")),
+                )
+            },
         )
     }
 }

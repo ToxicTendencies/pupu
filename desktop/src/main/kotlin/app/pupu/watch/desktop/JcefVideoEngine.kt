@@ -610,8 +610,15 @@ internal class JcefVideoEngine(
         eval("window.PupuP2P && window.PupuP2P.put(" + off + "," + jsonString(b64) + ")")
     }
 
-    fun p2pClose() {
-        eval("window.PupuP2P && window.PupuP2P.close()")
+    /** Host → page: close one named channel; without a name both channels go away (shutdown). */
+    fun p2pClose(channel: String? = null) {
+        eval(
+            if (channel == null) {
+                "window.PupuP2P && window.PupuP2P.close()"
+            } else {
+                "window.PupuP2P && window.PupuP2P.close(" + jsonString(channel) + ")"
+            },
+        )
     }
 
     /** Host → page (viewer): ask the owner for a window of the file being watched. */
@@ -619,24 +626,30 @@ internal class JcefVideoEngine(
         eval("window.PupuP2P && window.PupuP2P.want(" + off + "," + len + ")")
     }
 
-    /** Host → page (viewer): open the peer towards the owner of the shared file. */
-    fun p2pConnect(toInstallationId: String, fileId: String) {
-        eval("window.PupuP2P && window.PupuP2P.connect(" + jsonString(toInstallationId) + "," + jsonString(fileId) + ")")
+    /** Host → page (viewer): open one named channel towards the source's owner. */
+    fun p2pConnect(toInstallationId: String, fileId: String, channel: String) {
+        eval(
+            "window.PupuP2P && window.PupuP2P.connect(" +
+                jsonString(toInstallationId) + "," + jsonString(fileId) + "," + jsonString(channel) + ")",
+        )
     }
 
-    /** Host → page (owner): one already-framed binary message of the web-source stream (§122). */
-    fun p2pFrame(messageB64: String) {
-        eval("window.PupuP2P && window.PupuP2P.frame(" + jsonString(messageB64) + ")")
+    /** Host → page (owner): one already-framed binary message of a frame stream (§122/§123). */
+    fun p2pFrame(messageB64: String, channel: String) {
+        eval("window.PupuP2P && window.PupuP2P.frame(" + jsonString(messageB64) + "," + jsonString(channel) + ")")
     }
 
     /** Host → page: a control string for the peer (`page_on`/`page_off`/`page_ack`/…). */
-    fun p2pPageSend(json: String) {
-        eval("window.PupuP2P && window.PupuP2P.pageSend(" + jsonString(json) + ")")
+    fun p2pPageSend(json: String, channel: String) {
+        eval("window.PupuP2P && window.PupuP2P.pageSend(" + jsonString(json) + "," + jsonString(channel) + ")")
     }
 
-    /** Host → page: which binary format incoming messages use (web-source frame or file window). */
-    fun p2pPageMode(on: Boolean) {
-        eval("window.PupuP2P && window.PupuP2P.pageMode(" + (if (on) "true" else "false") + ")")
+    /** Host → page: which binary format incoming messages use (frame stream or file window). */
+    fun p2pPageMode(on: Boolean, channel: String) {
+        eval(
+            "window.PupuP2P && window.PupuP2P.pageMode(" +
+                (if (on) "true" else "false") + "," + jsonString(channel) + ")",
+        )
     }
 
     // --- Web source (§122): the owner's site browser and page capture (plan slice 3) -----

@@ -586,15 +586,19 @@ export class ConnectionHub {
       if (!fileId) throw new RoomRuleViolation('BAD_REQUEST', 'fileId is required');
       const source = this.#playbackFor(roomId).snapshot().source;
       // A local file streams under its descriptor id, a page source under its source id
-      // (master-spec §122) - both are served directly by the owner, never by the server.
-      const servedByOwner = source !== null && (
+      // (master-spec §122) and a screen share under its screenShareId (§123) — all three
+      // are served directly by the owner, never by the server.
+      const playbackMatch = source !== null && (
         (source.localFile !== null && source.localFile !== undefined && source.localFile.fileId === fileId) ||
         source.id === fileId
       );
-      if (!servedByOwner) {
+      const screenShare = state.screenShare;
+      const screenMatch = Boolean(screenShare?.id) && screenShare.id === fileId &&
+        Boolean(screenShare.sharedByInstallationId);
+      if (!playbackMatch && !screenMatch) {
         throw new RoomRuleViolation('SOURCE_REQUIRED', 'No such local file source in this room');
       }
-      targetInstallationId = source.ownerInstallationId;
+      targetInstallationId = playbackMatch ? source.ownerInstallationId : screenShare.sharedByInstallationId;
     } else {
       targetInstallationId = typeof payload.toInstallationId === 'string' ? payload.toInstallationId.trim() : '';
       if (!targetInstallationId) throw new RoomRuleViolation('BAD_REQUEST', 'toInstallationId is required');
@@ -612,9 +616,10 @@ export class ConnectionHub {
     if (!target) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Target is not connected');
 
     // Whitelist the fields we pass through: the relay must not become an arbitrary
-    // message-forger between participants.
+    // message-forger between participants. `ch` names the sender's channel (media/screen)
+    // so the receiving page applies the signal to the right peer (§123).
     const forwarded = { roomId, fromInstallationId: connection.installationId };
-    for (const field of ['fileId', 'sdp', 'candidate', 'reason']) {
+    for (const field of ['fileId', 'sdp', 'candidate', 'reason', 'ch']) {
       if (payload[field] !== undefined) forwarded[field] = payload[field];
     }
     target.peer.sendJson(envelope(message.type, forwarded));

@@ -25,6 +25,8 @@ export function createRoomState({ roomId, owner, atMs, settings = defaultRoomSet
     emptySinceMs: null,
     createdAtMs: atMs,
     revision: 1,
+    // §123: the active screen share (null = nobody shares); travels in every room snapshot.
+    screenShare: null,
   };
 }
 
@@ -85,9 +87,53 @@ export function decideRoomCommand(state, command, { gracePeriodMs = GRACE_PERIOD
         permission: command.permission,
         allowed: Boolean(command.allowed),
       }];
+    case 'share_screen': return decideShareScreen(state, command);
+    case 'stop_share_screen': return decideStopShareScreen(state, command);
     case 'tick': return decideTick(state, command.atMs, gracePeriodMs);
     default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
   }
+}
+
+/**
+ * §123 screen share: one active sharer per room, gated by the SCREEN_SHARE right and a
+ * source type the spec allows (full screen / application / region). Mirrors the Kotlin
+ * RoomEngine so both engines decide identically.
+ */
+function decideShareScreen(state, command) {
+  const participant = Object.values(state.participants)
+    .find((p) => p.installationId === command.actorInstallationId);
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (!['FULL_SCREEN', 'APPLICATION', 'REGION'].includes(command.sourceType)) {
+    throw new RoomRuleViolation('BAD_REQUEST', 'Invalid source type for screen share');
+  }
+  if (!permissionAllowed(state, participant.installationId, 'SCREEN_SHARE')) {
+    throw new RoomRuleViolation('SCREEN_SHARE_REQUIRED', 'Permission denied: SCREEN_SHARE');
+  }
+  if (state.screenShare) throw new RoomRuleViolation('SCREEN_SHARE_ACTIVE', 'Screen share already active');
+  return [{
+    type: 'screen_share_started',
+    participantId: participant.id,
+    screenShareId: command.screenShareId,
+    sourceType: command.sourceType,
+    sourceId: typeof command.sourceId === 'string' ? command.sourceId : null,
+    atMs: command.atMs,
+  }];
+}
+
+function decideStopShareScreen(state, command) {
+  const participant = Object.values(state.participants)
+    .find((p) => p.installationId === command.actorInstallationId);
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (state.screenShare?.sharedByInstallationId !== command.actorInstallationId) {
+    throw new RoomRuleViolation('NOT_ACTIVE_SCREEN_SHARER', 'Not active screen sharer');
+  }
+  return [{ type: 'screen_share_stopped', participantId: participant.id, atMs: command.atMs }];
+}
+
+function permissionAllowed(state, installationId, permission) {
+  const individual = state.permissions.individual?.[installationId];
+  if (individual && Object.hasOwn(individual, permission)) return Boolean(individual[permission]);
+  return Boolean(state.permissions.defaults?.[permission]);
 }
 
 function decideJoin(state, command, gracePeriodMs) {
@@ -253,8 +299,14 @@ export function applyRoomEvent(state, event) {
       break;
     case 'participant_left': {
       const participants = { ...state.participants };
+      const left = participants[event.participantId];
       delete participants[event.participantId];
-      next = { ...state, participants };
+      // §123: a sharer taking their device away ends the share — viewers must not wait on a
+      // stream whose owner is gone.
+      const screenShare = left && state.screenShare?.sharedByInstallationId === left.installationId
+        ? null
+        : state.screenShare;
+      next = { ...state, participants, screenShare };
       break;
     }
     case 'participant_reconnecting': {
@@ -269,8 +321,12 @@ export function applyRoomEvent(state, event) {
     }
     case 'participant_banned': {
       const participants = { ...state.participants };
+      const banned = participants[event.participantId];
       delete participants[event.participantId];
-      next = { ...state, participants, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
+      const screenShare = banned && state.screenShare?.sharedByInstallationId === banned.installationId
+        ? null
+        : state.screenShare;
+      next = { ...state, participants, screenShare, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
       break;
     }
     case 'installation_unbanned':
@@ -303,6 +359,22 @@ export function applyRoomEvent(state, event) {
       break;
     case 'lifecycle_changed':
       next = { ...state, lifecycle: event.lifecycle, emptySinceMs: event.lifecycle === 'EMPTY_GRACE_PERIOD' ? event.atMs : null };
+      break;
+    case 'screen_share_started': {
+      const participant = state.participants[event.participantId];
+      next = {
+        ...state,
+        screenShare: {
+          id: event.screenShareId,
+          sourceType: event.sourceType,
+          sourceId: event.sourceId ?? null,
+          sharedByInstallationId: participant?.installationId ?? null,
+        },
+      };
+      break;
+    }
+    case 'screen_share_stopped':
+      next = { ...state, screenShare: null };
       break;
     default: throw new Error(`Unknown room event: ${event.type}`);
   }

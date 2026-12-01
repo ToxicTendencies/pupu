@@ -136,13 +136,13 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             override fun signal(type: String, payloadJson: String) = browserEngine.p2pSignal(type, payloadJson)
             override fun put(off: Long, b64: String) = browserEngine.p2pPut(off, b64)
             override fun want(off: Long, len: Int) = browserEngine.p2pWant(off, len)
-            override fun connect(toInstallationId: String, fileId: String) =
-                browserEngine.p2pConnect(toInstallationId, fileId)
+            override fun connect(toInstallationId: String, fileId: String, channel: String) =
+                browserEngine.p2pConnect(toInstallationId, fileId, channel)
 
-            override fun closeChannel() = browserEngine.p2pClose()
-            override fun frame(messageB64: String) = browserEngine.p2pFrame(messageB64)
-            override fun pageSend(json: String) = browserEngine.p2pPageSend(json)
-            override fun pageMode(on: Boolean) = browserEngine.p2pPageMode(on)
+            override fun closeChannel(channel: String) = browserEngine.p2pClose(channel)
+            override fun frame(messageB64: String, channel: String) = browserEngine.p2pFrame(messageB64, channel)
+            override fun pageSend(json: String, channel: String) = browserEngine.p2pPageSend(json, channel)
+            override fun pageMode(on: Boolean, channel: String) = browserEngine.p2pPageMode(on, channel)
         }
         // §122 (plan slice 3): the capture loop asks the controller whether a frame is due and
         // pushes the JPEG straight back; size and navigation keep page_meta/page_state honest.

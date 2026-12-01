@@ -22,6 +22,15 @@ data class Participant(
     val presence: Presence = Presence.CONNECTED,
 )
 
+/** An active screen share as the room knows it (master-spec §123): who shares, what kind of
+ *  source, and the wire id viewers use to open their direct channel (`p2p_want`). */
+data class ScreenShareInfo(
+    val id: String,
+    val sourceType: SourceType,
+    val sourceId: SourceId?,
+    val sharedByInstallationId: InstallationId,
+)
+
 data class RoomState(
     val id: RoomId,
     val lifecycle: RoomLifecycle,
@@ -35,10 +44,13 @@ data class RoomState(
     val emptySinceMs: Long? = null,
     val createdAtMs: Long,
     val revision: Long = 0,
-    val activeScreenShareInstallationId: InstallationId? = null,
-    val activeScreenShareSourceId: SourceId? = null,
+    val screenShare: ScreenShareInfo? = null,
     val remoteControlParticipantId: ParticipantId? = null,
 ) {
+    /** Derived from [screenShare] — one source of truth for the active sharer. */
+    val activeScreenShareInstallationId: InstallationId? get() = screenShare?.sharedByInstallationId
+
+    val activeScreenShareSourceId: SourceId? get() = screenShare?.sourceId
     fun roleOf(installationId: InstallationId): RoomRole = when (installationId) {
         primaryOwnerInstallationId -> RoomRole.PRIMARY_OWNER
         temporaryOwnerInstallationId -> RoomRole.TEMPORARY_OWNER

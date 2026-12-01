@@ -321,20 +321,31 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("frame: function")) {
         "framed messages need a host entry point"
     }
-    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("P2P.mode === 'page'")) {
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("c.mode === 'page'")) {
         "the page must know which binary format it parses"
     }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('page_frame'")) {
         "frames must reach the host untouched"
     }
-    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("if (m && m.t) p2pEmit(m.t")) {
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit(m.t")) {
         "peer control messages (page_on/off/ack/meta/state) must be forwarded as-is"
     }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pFlush")) {
         "messages queued before the channel opens must be flushed on open"
     }
-    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("P2P.outbox = []")) {
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("outbox = []")) {
         "a reconnect must start with an empty outbox"
+    }
+    // §123: the page keeps two independent peers — a screen share must not disturb an
+    // ongoing viewing and the other way round.
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("screen: { pc: null")) {
+        "the page must keep a separate screen channel"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("ch: chOf(name)")) {
+        "signalling must name its channel so the far side routes it to the right peer"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('page_frame', { b64: p2pB64(u8), ch:")) {
+        "frames must be tagged with their channel"
     }
 
     // Spec §122 / protocol 1.8: the render mode round-trips, and a source published without the

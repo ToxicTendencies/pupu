@@ -40,7 +40,8 @@ sealed interface RoomEvent {
     // Screen share events
     data class ScreenShareStarted(
         val participantId: ParticipantId,
-        val sourceId: SourceId,
+        val screenShareId: String,
+        val sourceId: SourceId?,
         val sourceType: app.pupu.watch.core.source.SourceType,
     ) : RoomEvent
 

@@ -266,14 +266,14 @@ class InternetRoomSession(
 
     fun p2pWant(fileId: String): String = requireConnected().p2pWant(roomId, fileId)
 
-    fun p2pOffer(toInstallationId: String, sdp: String): String =
-        requireConnected().p2pOffer(roomId, toInstallationId, sdp)
+    fun p2pOffer(toInstallationId: String, sdp: String, channel: String = app.pupu.watch.core.protocol.Protocol.P2P_CHANNEL_MEDIA): String =
+        requireConnected().p2pOffer(roomId, toInstallationId, sdp, channel)
 
-    fun p2pAnswer(toInstallationId: String, sdp: String): String =
-        requireConnected().p2pAnswer(roomId, toInstallationId, sdp)
+    fun p2pAnswer(toInstallationId: String, sdp: String, channel: String = app.pupu.watch.core.protocol.Protocol.P2P_CHANNEL_MEDIA): String =
+        requireConnected().p2pAnswer(roomId, toInstallationId, sdp, channel)
 
-    fun p2pCandidate(toInstallationId: String, candidate: Map<String, Any?>): String =
-        requireConnected().p2pCandidate(roomId, toInstallationId, candidate)
+    fun p2pCandidate(toInstallationId: String, candidate: Map<String, Any?>, channel: String = app.pupu.watch.core.protocol.Protocol.P2P_CHANNEL_MEDIA): String =
+        requireConnected().p2pCandidate(roomId, toInstallationId, candidate, channel)
 
     fun p2pClosed(toInstallationId: String, reason: String?): String =
         requireConnected().p2pClosed(roomId, toInstallationId, reason)
