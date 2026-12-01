@@ -55,6 +55,7 @@ import app.pupu.watch.core.chat.ChatLimits
 import app.pupu.watch.core.chat.ChatMessage
 import app.pupu.watch.core.chat.ChatMessageKind
 import app.pupu.watch.core.invite.RoomLocator
+import app.pupu.watch.core.playback.AudioMixer
 import app.pupu.watch.core.playback.AudioStreamSpec
 import app.pupu.watch.core.playback.HlsRelay
 import app.pupu.watch.core.playback.PageMask
@@ -248,8 +249,10 @@ class MainActivity : Activity() {
     // their own slices. Capture is process-scoped (MicCapture), playback dies with the activity.
     private lateinit var soundRow: LinearLayout
     private lateinit var micCheck: CheckBox
+    private lateinit var systemCheck: CheckBox
     private lateinit var audioStatusLabel: TextView
     @Volatile private var micWanted = false
+    @Volatile private var systemWanted = false
     private var voiceTrack: AudioTrack? = null
     private val voiceTrackLock = Any()
     private val pageEncodeExecutor = Executors.newSingleThreadExecutor { r ->
@@ -293,7 +296,7 @@ class MainActivity : Activity() {
         // §66 (slice6а): decoded shared voice goes to the sound track; the microphone
         // capture lives in MicCapture (process scope, survives rotations).
         controller.onAudioPcm = { pcm -> playSharedVoice(pcm) }
-        MicCapture.controller = controller
+        VoiceSender.controller = controller
         ScreenShareService.controller = controller
         // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
         // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
@@ -584,11 +587,20 @@ class MainActivity : Activity() {
                 text = "Микрофон"
                 setOnCheckedChangeListener { _, checked ->
                     micWanted = checked
-                    applyMicIntent()
+                    applyAudioIntent()
                     render(controller.state())
                 }
             }
             addView(micCheck)
+            systemCheck = CheckBox(this@MainActivity).apply {
+                text = "Системный звук"
+                setOnCheckedChangeListener { _, checked ->
+                    systemWanted = checked
+                    applyAudioIntent()
+                    render(controller.state())
+                }
+            }
+            addView(systemCheck)
             audioStatusLabel = TextView(this@MainActivity).apply {
                 setTextColor(Color.parseColor(Ui.TEXT))
                 textSize = 13f
@@ -2221,6 +2233,8 @@ class MainActivity : Activity() {
             shareRow.visibility = View.GONE
             soundRow.visibility = View.GONE
             MicCapture.stop()
+            VoiceSender.stop()
+            ScreenShareService.setSystemAudioWanted(false)
             if (ScreenShareService.active) ScreenShareService.stop(this)
             pendingShareAtMs = null
             pickingRegion = false
@@ -2237,14 +2251,30 @@ class MainActivity : Activity() {
         shareAppButton.isEnabled = share == null
         shareStopButton.visibility = if (weAreSharer) View.VISIBLE else View.GONE
 
-        // §66 (slice6а): capture only while the room confirms we are the speaker and the
-        // toggle wants the microphone; the toggle locks while someone else speaks.
+        // §66 (slice6а/6б): capture only while the room confirms we are the speaker and a
+        // toggle still wants the source; both toggles lock while someone else speaks.
         val weAreSpeaker = room.audioShare?.sharedByInstallationId == controller.identity.installationId
-        micCheck.isEnabled = weAreSpeaker || room.audioShare == null
-        if (weAreSpeaker && micWanted) MicCapture.start() else MicCapture.stop()
+        val someoneSpeaks = room.audioShare != null
+        micCheck.isEnabled = weAreSpeaker || !someoneSpeaks
+        systemCheck.isEnabled = weAreSpeaker || !someoneSpeaks
+        val wantMic = weAreSpeaker && micWanted
+        val wantSystem = weAreSpeaker && systemWanted
+        VoiceSender.mixer.setEnabled(AudioMixer.SOURCE_MIC, wantMic)
+        VoiceSender.mixer.setEnabled(AudioMixer.SOURCE_SYSTEM, wantSystem && ScreenShareService.systemAudioActive)
+        if (wantMic) MicCapture.start() else MicCapture.stop()
+        // Reconcile-safe: an existing projection attaches/detaches the recorder; without
+        // one this only records the intent — the consent lives in applyAudioIntent.
+        ScreenShareService.setSystemAudioWanted(wantSystem)
+        if (wantMic || wantSystem) VoiceSender.start() else VoiceSender.stop()
         audioStatusLabel.text = when {
-            weAreSpeaker && micWanted -> "Идёт передача: микрофон"
-            room.audioShare != null -> "Звук: у другого участника"
+            wantMic && wantSystem -> "Идёт передача: микрофон + системный звук"
+            wantMic -> "Идёт передача: микрофон"
+            wantSystem -> if (ScreenShareService.systemAudioActive) {
+                "Идёт передача: системный звук"
+            } else {
+                "Системный звук: ждём разрешение…"
+            }
+            someoneSpeaks -> "Звук: у другого участника"
             else -> " "
         }
 
@@ -2328,19 +2358,33 @@ class MainActivity : Activity() {
         screenStatusView?.visibility = View.GONE
     }
 
-    /** §66: the toggle is the intent — on starts our share (unless someone else already
-     *  speaks), off ends ours and the capture with it. The microphone needs its grant first. */
-    private fun applyMicIntent() {
+    /** §66: the toggles are the intent — on starts our share (the microphone first needs
+     *  its grant, the system sound its projection consent), off ends ours and the captures. */
+    private fun applyAudioIntent() {
         val room = controller.state().room ?: return
-        if (micWanted) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (micWanted || systemWanted) {
+            if (micWanted &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            ) {
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
                 return
             }
             if (room.audioShare == null) runCatching { controller.startAudioShare() }
-        } else if (room.audioShare?.sharedByInstallationId == controller.identity.installationId) {
-            runCatching { controller.stopAudioShare() }
+        } else {
+            ScreenShareService.setSystemAudioWanted(false)
+            if (room.audioShare?.sharedByInstallationId == controller.identity.installationId) {
+                runCatching { controller.stopAudioShare() }
+            }
             MicCapture.stop()
+            VoiceSender.stop()
+        }
+        if (systemWanted && !ScreenShareService.active) {
+            // The system sound rides the same projection as the screen share — ask once;
+            // while the screen share is already projecting, the recorder just attaches.
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SYSTEM_AUDIO)
+        } else if (!systemWanted) {
+            ScreenShareService.setSystemAudioWanted(false)
         }
     }
 
@@ -2507,6 +2551,15 @@ class MainActivity : Activity() {
         }
         if (requestCode == REQUEST_SCREEN_SHARE) {
             onScreenShareConsent(resultCode, data)
+            return
+        }
+        if (requestCode == REQUEST_SYSTEM_AUDIO) {
+            if (resultCode == RESULT_OK && data != null) {
+                ScreenShareService.startForAudio(this, resultCode, data)
+            } else {
+                systemCheck.isChecked = false
+                Toast.makeText(this, "Без разрешения системный звук недоступен", Toast.LENGTH_LONG).show()
+            }
             return
         }
         if (requestCode != REQUEST_CHAT_IMAGES || resultCode != RESULT_OK || data == null) return
@@ -2849,7 +2902,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_MICROPHONE) {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                if (micWanted) applyMicIntent()
+                if (micWanted) applyAudioIntent()
             } else {
                 micCheck.isChecked = false
                 Toast.makeText(this, "Без доступа к микрофону показ звука невозможен", Toast.LENGTH_LONG).show()
@@ -2895,12 +2948,13 @@ class MainActivity : Activity() {
         controller.onScreenFrame = null
         controller.onScreenPreview = null
         controller.onAudioPcm = null
-        if (MicCapture.controller === controller) MicCapture.controller = null
+        if (VoiceSender.controller === controller) VoiceSender.controller = null
         closeVoiceTrack()
         if (!isChangingConfigurations) {
             // The microphone belongs to the room session, not to this activity instance —
             // but a real exit must not keep recording.
             MicCapture.stop()
+            VoiceSender.stop()
         }
         if (ScreenShareService.controller === controller) ScreenShareService.controller = null
         ScreenShareService.listener = null
@@ -2959,6 +3013,7 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCAL_FILE = 1005
         private const val REQUEST_SCREEN_SHARE = 1006
         private const val REQUEST_MICROPHONE = 1007
+        private const val REQUEST_SYSTEM_AUDIO = 1008
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
         private const val BUILD_STAMP = "22.10.14"

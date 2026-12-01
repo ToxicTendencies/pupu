@@ -14,6 +14,9 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
@@ -25,7 +28,10 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import android.widget.Toast
 import app.pupu.watch.client.RoomClientController
+import app.pupu.watch.core.playback.AudioMixer
+import app.pupu.watch.core.playback.AudioStreamSpec
 import java.io.ByteArrayOutputStream
 
 /**
@@ -48,6 +54,13 @@ class ScreenShareService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var readerThread: HandlerThread? = null
+
+    // §66 slice6б: audio-only mode (system sound without a screen share) and its recorder.
+    private var audioOnlyMode = false
+
+    @Volatile
+    private var playbackRecord: AudioRecord? = null
+    private var audioThread: Thread? = null
 
     @Volatile private var outputEnabled = false
     @Volatile private var region: Rect? = null
@@ -79,6 +92,7 @@ class ScreenShareService : Service() {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
         val output = intent?.getBooleanExtra(EXTRA_OUTPUT, true) ?: true
+        val audioOnly = intent?.getBooleanExtra(EXTRA_AUDIO_ONLY, false) ?: false
         startAsForeground()
         // A second start (surface switch) replaces the previous projection.
         cleanup()
@@ -87,6 +101,7 @@ class ScreenShareService : Service() {
         firstFrameDelivered = false
         region = null
         outputEnabled = output
+        audioOnlyMode = audioOnly
         if (code != Activity.RESULT_OK || data == null) {
             failAndStop("Не удалось получить разрешение на захват экрана")
             return START_NOT_STICKY
@@ -100,6 +115,13 @@ class ScreenShareService : Service() {
         }
         projection = created
         created.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+
+        if (audioOnly) {
+            // §66 slice6б: the projection exists only to authorize the playback capture —
+            // no display, no frames, just the system-sound recorder.
+            reconcileSystemAudio()
+            return START_NOT_STICKY
+        }
 
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -129,7 +151,86 @@ class ScreenShareService : Service() {
         if (virtualDisplay == null) {
             failAndStop("Не удалось создать поверхность показа")
         }
+        reconcileSystemAudio()
         return START_NOT_STICKY
+    }
+
+    /**
+     * §66 slice6б: create or release the playback-capture recorder so it matches the
+     * wanted flag. Safe to call from a render pass — it never asks for consent (the
+     * projection must already exist) and does nothing when the state already matches.
+     */
+    private fun reconcileSystemAudio() {
+        val wanted = wantSystemAudio && projection != null
+        if (wanted && playbackRecord == null) {
+            if (Build.VERSION.SDK_INT < 29) {
+                Toast.makeText(this, "Системный звук доступен с Android10", Toast.LENGTH_LONG).show()
+                return
+            }
+            val current = projection ?: return
+            val config = runCatching {
+                AudioPlaybackCaptureConfiguration.Builder(current).build()
+            }.getOrNull()
+            if (config == null) {
+                Toast.makeText(this, "Не удалось захватить звук системы", Toast.LENGTH_LONG).show()
+                return
+            }
+            val record = runCatching {
+                val format = AudioFormat.Builder()
+                    .setSampleRate(AudioStreamSpec.SAMPLE_RATE)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+                AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(config)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(AudioStreamSpec.FRAME_SAMPLES * 4)
+                    .build()
+            }.getOrNull()
+            if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                record?.release()
+                Toast.makeText(this, "Не удалось захватить звук системы", Toast.LENGTH_LONG).show()
+                return
+            }
+            if (record.sampleRate != AudioStreamSpec.SAMPLE_RATE) {
+                val rate = record.sampleRate
+                record.release()
+                Toast.makeText(this, "Звук системы: $rate Гц вместо ${AudioStreamSpec.SAMPLE_RATE} — не поддерживается", Toast.LENGTH_LONG).show()
+                return
+            }
+            record.startRecording()
+            playbackRecord = record
+            audioThread = Thread({ readSystemAudio(record) }, "pupu-system-audio").apply {
+                isDaemon = true
+                start()
+            }
+        } else if (!wanted && playbackRecord != null) {
+            val record = playbackRecord
+            playbackRecord = null
+            audioThread = null
+            runCatching { record?.stop() }
+            runCatching { record?.release() }
+            if (audioOnlyMode && !wantSystemAudio) stopSelf()
+        }
+    }
+
+    /** The system-sound reader: the capture's own thread, straight into the mixer. */
+    private fun readSystemAudio(record: AudioRecord) {
+        val raw = ByteArray(AudioStreamSpec.FRAME_SAMPLES * 2)
+        val pcm = ShortArray(AudioStreamSpec.FRAME_SAMPLES)
+        while (playbackRecord === record) {
+            var read = 0
+            while (read < raw.size && playbackRecord === record) {
+                val n = record.read(raw, read, raw.size - read)
+                if (n <= 0) break
+                read += n
+            }
+            if (read < raw.size) break
+            for (i in pcm.indices) {
+                pcm[i] = ((raw[i * 2 + 1].toInt() shl 8) or (raw[i * 2].toInt() and 0xFF)).toShort()
+            }
+            VoiceSender.mixer.submit(AudioMixer.SOURCE_SYSTEM, pcm)
+        }
     }
 
     /** One frame from the display: drop it unless someone is waiting, or hand the first one
@@ -203,6 +304,12 @@ class ScreenShareService : Service() {
         if (cleanedUp) return
         cleanedUp = true
         outputEnabled = false
+        playbackRecord?.let { record ->
+            playbackRecord = null
+            audioThread = null
+            runCatching { record.stop() }
+            runCatching { record.release() }
+        }
         runCatching { imageReader?.setOnImageAvailableListener(null, null) }
         runCatching { projection?.stop() }
         runCatching { virtualDisplay?.release() }
@@ -338,6 +445,34 @@ class ScreenShareService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, ScreenShareService::class.java))
+        }
+
+        private const val EXTRA_AUDIO_ONLY = "pupu.audioOnly"
+
+        /** §66: whether «Системный звук» wants the playback capture (the activity's toggles). */
+        @Volatile
+        private var wantSystemAudio = false
+
+        /** True while the system-sound recorder is actually running. */
+        val systemAudioActive: Boolean
+            get() = instance?.playbackRecord != null
+
+        /** Toggle from a render pass: reconciles an existing projection, never consents. */
+        fun setSystemAudioWanted(wanted: Boolean) {
+            wantSystemAudio = wanted
+            val current = instance ?: return
+            current.reconcileSystemAudio()
+            if (!wanted && current.audioOnlyMode && current.playbackRecord == null) current.stopSelf()
+        }
+
+        /** System sound without a screen share: the consent was already answered. */
+        fun startForAudio(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, ScreenShareService::class.java)
+                .putExtra(EXTRA_RESULT_CODE, resultCode)
+                .putExtra(EXTRA_RESULT_DATA, data)
+                .putExtra(EXTRA_OUTPUT, false)
+                .putExtra(EXTRA_AUDIO_ONLY, true)
+            context.startForegroundService(intent)
         }
     }
 

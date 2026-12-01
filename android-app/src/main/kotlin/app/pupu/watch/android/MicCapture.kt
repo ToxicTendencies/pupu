@@ -3,7 +3,7 @@ package app.pupu.watch.android
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import app.pupu.watch.client.RoomClientController
+import app.pupu.watch.core.playback.AudioMixer
 import app.pupu.watch.core.playback.AudioStreamSpec
 
 /**
@@ -17,9 +17,6 @@ import app.pupu.watch.core.playback.AudioStreamSpec
  * this object simply stays idle.
  */
 object MicCapture {
-    @Volatile
-    var controller: RoomClientController? = null
-
     @Volatile
     private var running = false
 
@@ -70,8 +67,7 @@ object MicCapture {
                     for (i in pcm.indices) {
                         pcm[i] = ((raw[i * 2 + 1].toInt() shl 8) or (raw[i * 2].toInt() and 0xFF)).toShort()
                     }
-                    val owner = controller ?: break
-                    if (owner.audioFrameDue()) owner.audioFrameReady(pcm)
+                    VoiceSender.mixer.submit(AudioMixer.SOURCE_MIC, pcm)
                 }
             } finally {
                 runCatching { record.stop() }
