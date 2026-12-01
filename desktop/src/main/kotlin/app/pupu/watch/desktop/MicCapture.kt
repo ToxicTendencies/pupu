@@ -1,6 +1,6 @@
 package app.pupu.watch.desktop
 
-import app.pupu.watch.client.RoomClientController
+import app.pupu.watch.core.playback.AudioMixer
 import app.pupu.watch.core.playback.AudioStreamSpec
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
@@ -11,11 +11,12 @@ import javax.sound.sampled.TargetDataLine
 /**
  * §66 (plan slice 6а): the microphone feeding the audio share on Windows/desktop — JVM
  * `TargetDataLine` at the stream's fixed format (48 kHz mono16-bit), read on its own
- * thread. Frames are only ENCODED when the gate allows it (somebody listens), but the
- * line is always drained while it runs so a viewer attaching later starts on fresh audio.
+ * thread. Frames go into the [AudioMixer]; the panel's sender thread mixes and gates
+ * them, so the line is always drained while it runs and a viewer attaching later starts
+ * on fresh audio.
  */
 internal class MicCapture(
-    private val controller: RoomClientController,
+    private val mixer: AudioMixer,
     private val onStatus: (String) -> Unit,
 ) {
     @Volatile
@@ -56,7 +57,7 @@ internal class MicCapture(
                     for (i in pcm.indices) {
                         pcm[i] = ((raw[i * 2 + 1].toInt() shl 8) or (raw[i * 2].toInt() and 0xFF)).toShort()
                     }
-                    if (controller.audioFrameDue()) controller.audioFrameReady(pcm)
+                    mixer.submit(AudioMixer.SOURCE_MIC, pcm)
                 }
             } finally {
                 runCatching { line.stop() }

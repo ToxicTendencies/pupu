@@ -7,6 +7,8 @@ import app.pupu.watch.client.RoomClientController
 import app.pupu.watch.client.P2pPageSink
 import app.pupu.watch.client.youtube.YouTubeStreamResolver
 import app.pupu.watch.client.youtube.YouTubeSubtitleTrack
+import app.pupu.watch.core.playback.AudioMixer
+import app.pupu.watch.core.playback.AudioStreamSpec
 import app.pupu.watch.core.playback.FileMediaSource
 import app.pupu.watch.core.playback.PlaybackProvider
 import app.pupu.watch.core.playback.PlaybackProviders
@@ -171,16 +173,34 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     // capture only runs while the room confirms we are the speaker.
     private lateinit var soundRow: JPanel
     private val micCheck = JCheckBox("Микрофон")
+    private val systemCheck = JCheckBox("Системный звук")
     private val audioStatusLabel = JLabel(" ", JLabel.LEFT).apply {
         foreground = Ui.onVideo
         font = font.deriveFont(Font.PLAIN, 13f)
     }
+    // §66 (plan slice 6а): microphone and system sound feed one mixer; the sender thread
+    // takes a mixed frame whenever the gate allows — the sources never encode or pace.
+    // The checkboxes are the intent; capture only runs while the room confirms we speak.
     @Volatile private var micWanted = false
+    @Volatile private var systemWanted = false
     private var soundRowShown = false
     private val voiceOutput = VoiceOutput()
-    private val micCapture = MicCapture(controller) { message ->
+    private val audioMixer = AudioMixer().apply {
+        addSource(AudioMixer.SOURCE_MIC)
+        addSource(AudioMixer.SOURCE_SYSTEM)
+    }
+    private val micCapture = MicCapture(audioMixer) { message ->
         SwingUtilities.invokeLater { if (!shutdownDone) audioStatusLabel.text = message }
     }
+    private val loopback = WasapiLoopback(
+        onFrame = { frame -> audioMixer.submit(AudioMixer.SOURCE_SYSTEM, frame) },
+        onStatus = { message ->
+            SwingUtilities.invokeLater { if (!shutdownDone) audioStatusLabel.text = message }
+        },
+    )
+    @Volatile private var voiceSending = false
+    private var voiceSenderThread: Thread? = null
+    private val mixFrame = ShortArray(AudioStreamSpec.FRAME_SAMPLES)
 
     init {
         // The page stays a dumb pipe: the controller owns the channel, the engine only carries
@@ -669,21 +689,25 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         shareRow.isVisible = false
         bodyPanel.add(shareRow)
 
-        // §66 (plan slice6а): the audio toggles. Only the microphone ships in this slice —
-        // «Системный звук»/«Звук приложения» arrive with their own slices and stay honest
-        // until then (§63: as far as the OS allows).
+        // §66 (plan slice6а): the audio toggles. The microphone shipped in6а, the system
+        // sound in6б (Windows WASAPI loopback); «Звук приложения» arrives with its own
+        // slice and stays honest until then (§63: as far as the OS allows).
         soundRow = JPanel(BorderLayout(6, 0)).apply {
             add(JLabel("Звук:"), BorderLayout.WEST)
             add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
                 add(micCheck)
+                add(systemCheck)
                 add(audioStatusLabel)
             }, BorderLayout.CENTER)
         }
-        micCheck.addActionListener {
+        val onAudioToggle = {
             micWanted = micCheck.isSelected
-            applyMicIntent()
+            systemWanted = systemCheck.isSelected
+            applyAudioIntent()
             renderShareState(controller.state())
         }
+        micCheck.addActionListener { onAudioToggle() }
+        systemCheck.addActionListener { onAudioToggle() }
         soundRow.isVisible = false
         bodyPanel.add(soundRow)
 
@@ -796,6 +820,8 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         runCatching { controller.onScreenPreview = null }
         runCatching { controller.onAudioPcm = null }
         micCapture.stop()
+        loopback.stop()
+        stopVoiceSender()
         voiceOutput.close()
         runCatching { screenSharer.shutdown() }
         runCatching { browserEngine.shutdown() }
@@ -1239,6 +1265,8 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             pendingShareSurface = null
             stoppingShare = false
             micCapture.stop()
+            loopback.stop()
+            stopVoiceSender()
             setShareRowVisible(false)
             setSoundRowVisible(false)
             setSharePreviewVisible(false)
@@ -1250,14 +1278,24 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
         setSharePreviewVisible(weAreSharer)
 
-        // §66 (slice6а): capture runs only while the room confirms we are the speaker and
-        // the toggle still wants the microphone; the toggle locks while someone else speaks.
+        // §66 (slice6а/6б): capture runs only while the room confirms we are the speaker
+        // and a toggle still wants the source; both toggles lock while someone else speaks.
         val weAreSpeaker = room.audioShare?.sharedByInstallationId == controller.identity.installationId
-        micCheck.isEnabled = weAreSpeaker || room.audioShare == null
-        if (weAreSpeaker && micWanted) micCapture.start() else micCapture.stop()
+        val someoneSpeaks = room.audioShare != null
+        micCheck.isEnabled = weAreSpeaker || !someoneSpeaks
+        systemCheck.isEnabled = weAreSpeaker || !someoneSpeaks
+        val wantMic = weAreSpeaker && micWanted
+        val wantSystem = weAreSpeaker && systemWanted
+        audioMixer.setEnabled(AudioMixer.SOURCE_MIC, wantMic)
+        audioMixer.setEnabled(AudioMixer.SOURCE_SYSTEM, wantSystem)
+        if (wantMic) micCapture.start() else micCapture.stop()
+        if (wantSystem) loopback.start() else loopback.stop()
+        if (wantMic || wantSystem) startVoiceSender() else stopVoiceSender()
         audioStatusLabel.text = when {
-            weAreSpeaker && micWanted -> "Идёт передача: микрофон"
-            room.audioShare != null -> "Звук: у другого участника"
+            wantMic && wantSystem -> "Идёт передача: микрофон + системный звук"
+            wantMic -> "Идёт передача: микрофон"
+            wantSystem -> "Идёт передача: системный звук"
+            someoneSpeaks -> "Звук: у другого участника"
             else -> " "
         }
         shareScreenButton.isEnabled = share == null
@@ -1380,16 +1418,44 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         soundRow.repaint()
     }
 
-    /** §66: the toggle is the intent — on starts our share (unless someone else already
-     *  speaks), off ends ours and the capture with it. */
-    private fun applyMicIntent() {
+    /** §66: the toggles are the intent — on starts our share (unless someone else already
+     *  speaks), off ends ours and the captures with it. */
+    private fun applyAudioIntent() {
         val room = controller.state().room ?: return
-        if (micWanted) {
+        if (micWanted || systemWanted) {
             if (room.audioShare == null) runCatching { controller.startAudioShare() }
         } else if (room.audioShare?.sharedByInstallationId == controller.identity.installationId) {
             runCatching { controller.stopAudioShare() }
             micCapture.stop()
+            loopback.stop()
+            stopVoiceSender()
         }
+    }
+
+    /**
+     * §66 owner side: whenever the gate allows a20 ms slot, mix one frame from every
+     * enabled source and hand it to the controller (which encodes and fans it out).
+     * Sources themselves never encode — a source nobody enabled simply stays drained.
+     */
+    private fun startVoiceSender() {
+        if (voiceSending) return
+        voiceSending = true
+        voiceSenderThread = Thread({
+            while (voiceSending) {
+                if (controller.audioFrameDue() && audioMixer.mixInto(mixFrame)) {
+                    runCatching { controller.audioFrameReady(mixFrame) }
+                }
+                Thread.sleep(5)
+            }
+        }, "pupu-voice-sender").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopVoiceSender() {
+        voiceSending = false
+        voiceSenderThread = null
     }
 
     /**

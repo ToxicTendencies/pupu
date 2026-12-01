@@ -65,6 +65,15 @@ tasks.register<JavaExec>("probeMicCapture") {
     args(providers.gradleProperty("probeSeconds").orElse("5").get())
 }
 
+// Live §66 slice-6б probe: WASAPI loopback hears a tone played through the shared mode.
+tasks.register<JavaExec>("probeLoopbackCapture") {
+    group = "verification"
+    description = "Records system sound via loopback while playing a tone; compares levels."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("app.pupu.watch.desktop.LoopbackCaptureProbeKt")
+    args(providers.gradleProperty("probeSeconds").orElse("5").get())
+}
+
 
 tasks.register<Jar>("fatJar") {
     group = "distribution"
