@@ -602,9 +602,11 @@ internal class JcefVideoEngine(
         eval("window.PupuP2P && window.PupuP2P.signal(" + jsonString(type) + "," + payloadJson + ")")
     }
 
-    /** Host → page: a window of this device's own file, ready to be framed and sent. */
-    fun p2pPut(off: Long, b64: String) {
-        eval("window.PupuP2P && window.PupuP2P.put(" + off + "," + jsonString(b64) + ")")
+    /** Host → page: a window of this device's own file, ready to be framed and sent to the
+     *  viewer that asked for it (§123 multi-peer; null = the single attached peer). */
+    fun p2pPut(off: Long, b64: String, peer: String? = null) {
+        val peerArg = if (peer == null) "null" else jsonString(peer)
+        eval("window.PupuP2P && window.PupuP2P.put(" + off + "," + jsonString(b64) + "," + peerArg + ")")
     }
 
     /** Host → page: close one named channel; without a name both channels go away (shutdown). */

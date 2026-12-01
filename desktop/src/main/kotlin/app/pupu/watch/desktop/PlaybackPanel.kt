@@ -172,7 +172,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         // the JSON in both directions.
         controller.p2pPageSink = object : P2pPageSink {
             override fun signal(type: String, payloadJson: String) = browserEngine.p2pSignal(type, payloadJson)
-            override fun put(off: Long, b64: String) = browserEngine.p2pPut(off, b64)
+            override fun put(off: Long, b64: String, peer: String?) = browserEngine.p2pPut(off, b64, peer)
             override fun want(off: Long, len: Int) = browserEngine.p2pWant(off, len)
             override fun connect(toInstallationId: String, fileId: String, channel: String) =
                 browserEngine.p2pConnect(toInstallationId, fileId, channel)

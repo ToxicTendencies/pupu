@@ -321,7 +321,7 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("frame: function")) {
         "framed messages need a host entry point"
     }
-    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("c.mode === 'page'")) {
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("st.mode === 'page'")) {
         "the page must know which binary format it parses"
     }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('page_frame'")) {
@@ -336,10 +336,27 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("outbox = []")) {
         "a reconnect must start with an empty outbox"
     }
-    // §123: the page keeps two independent peers — a screen share must not disturb an
-    // ongoing viewing and the other way round.
-    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("screen: { pc: null")) {
-        "the page must keep a separate screen channel"
+    // §123: the page keeps two independent channels, and since multi-peer each of them is a
+    // MAP of peers — one connection per remote installationId, broadcasts to all of them,
+    // point-to-point replies (put) routed by peer id, and `peer` stamped on every message
+    // the host acts on (need/open/closed/page_on/off/ack).
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("screen: { mode: 'page', peers: {}")) {
+        "the page must keep a separate screen channel with its own peer map"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("function peerOf(name, id)")) {
+        "peers must be addressed by the other side's installationId"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("m.peer = id")) {
+        "control messages must be stamped with their sender"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("peer: id })")) {
+        "need/open/closed must carry the peer they belong to"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("put: function (off, b64, peer)")) {
+        "window answers must be routable to the viewer that asked"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("eachPeer(name, function (id, c)")) {
+        "frames must fan out to every peer of the channel"
     }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("ch: chOf(name)")) {
         "signalling must name its channel so the far side routes it to the right peer"

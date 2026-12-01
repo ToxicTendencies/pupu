@@ -32,6 +32,9 @@ java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVerification
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientAdmissionIntegrationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanHostMigrationIntegrationKt
 
+# The player page's P2P module runs as real JS (extracted from PupuPlayerPage.kt).
+node "$ROOT/scripts/page-p2p.test.mjs"
+
 (cd backend && npm test)
 
 KOTLIN_TEST_JAR="$KOTLIN_TEST_JAR" ./scripts/verify-network-integration.sh

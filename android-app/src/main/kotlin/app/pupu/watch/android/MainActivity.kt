@@ -1326,8 +1326,12 @@ class MainActivity : Activity() {
                     )
                 }
 
-                override fun put(off: Long, b64: String) {
-                    this@MainActivity.evalP2p("window.PupuP2P && window.PupuP2P.put(" + off + "," + JSONObject.quote(b64) + ")")
+                override fun put(off: Long, b64: String, peer: String?) {
+                    // `peer` picks the viewer that asked — JSON null when the host has none.
+                    val peerArg = peer?.let { JSONObject.quote(it) } ?: "null"
+                    this@MainActivity.evalP2p(
+                        "window.PupuP2P && window.PupuP2P.put(" + off + "," + JSONObject.quote(b64) + "," + peerArg + ")",
+                    )
                 }
 
                 override fun want(off: Long, len: Int) {

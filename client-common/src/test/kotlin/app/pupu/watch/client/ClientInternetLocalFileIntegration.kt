@@ -98,7 +98,7 @@ private fun recordingSink(signals: MutableList<String>, connects: MutableList<St
         signals += type
     }
 
-    override fun put(off: Long, b64: String) = Unit
+    override fun put(off: Long, b64: String, peer: String?) = Unit
 
     override fun want(off: Long, len: Int) = Unit
 

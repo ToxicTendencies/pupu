@@ -1181,23 +1181,47 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   // --- Direct channels to other participants (protocol 1.7/1.8) -------------------------
   // The room socket only relays SDP/ICE between the two peers; the bytes travel on
-  // DataChannels. This page keeps TWO named channels, each with its own RTCPeerConnection,
-  // so a screen share never disturbs an ongoing viewing and the other way round:
+  // DataChannels. This page keeps TWO named channels, and since §123 (multi-peer) each
+  // channel holds a MAP of peers instead of one connection — the owner side keeps one
+  // connection per remote installationId, so several viewers can watch the same stream
+  // («много зрителей» for §121/§122/§123, and the fan-out sound §66 will need):
   //   'media'  — file windows (§121) and web-source frames (§122) of a playback source
   //   'screen' — screen-share frames (§123)
-  // Every page-to-host message goes out as a 'P:' event tagged with `ch`; room-bound
-  // signalling (offer/answer/candidate) carries `ch` over the relay so the far side applies
-  // it to the right peer. Local ones (need/deliver/page_*/open/closed) the host handles in
-  // place, also keyed by `ch`.
+  // The peer key is always THE OTHER SIDE's installationId: a viewer keys by the owner it
+  // connected to, an owner keys by each viewer that sent an offer. Broadcasts (frame,
+  // pageSend) go to every open peer of the channel; point-to-point replies (put) carry the
+  // peer they must reach. Every page-to-host message goes out as a 'P:' event tagged with
+  // `ch` and — wherever the host needs the sender — `peer`, stamped by the RECEIVING page
+  // from the connection the message arrived on (need/open/closed/page_on/off/ack). Room-
+  // bound signalling (offer/answer/candidate) carries `ch` over the relay; the relay stamps
+  // fromInstallationId, which is exactly the key that picks the peer.
   // mode 'file'  — incoming binary = 4-byte offset + window bytes (§121)
-  // mode 'page'  — incoming binary = page frame header + JPEG (§122/§123); set by the host
-  // outbox       — control strings written before the channel opened, flushed on open
+  // mode 'page'  — incoming binary = page frame header + JPEG (§122/§123); channel-level
+  // outbox       — per peer: control strings written before the channel opened, flushed on open
   var CH = {
-    media: { pc: null, dc: null, role: null, peer: null, fileId: null, mode: 'file', outbox: [] },
-    screen: { pc: null, dc: null, role: null, peer: null, fileId: null, mode: 'page', outbox: [] }
+    media: { mode: 'file', peers: {}, pending: [] },
+    screen: { mode: 'page', peers: {}, pending: [] }
   };
   function chOf(name) { return CH[name] ? name : 'media'; }
   function chState(name) { return CH[chOf(name)]; }
+  function peerOf(name, id) {
+    var st = chState(name);
+    if (!st.peers[id]) st.peers[id] = { pc: null, dc: null, role: null, fileId: null, outbox: [] };
+    return st.peers[id];
+  }
+  function eachPeer(name, fn) {
+    var st = chState(name);
+    for (var id in st.peers) fn(id, st.peers[id]);
+  }
+  // The peer to address when the host gave no id: only unambiguous with exactly one open.
+  function solePeer(name) {
+    var st = chState(name), found = null, count = 0;
+    for (var id in st.peers) {
+      var c = st.peers[id];
+      if (c.dc && c.dc.readyState === 'open') { found = c; count++; }
+    }
+    return count === 1 ? found : null;
+  }
 
   function p2pB64(u8) {
     var s = '', step = 0x8000;
@@ -1218,14 +1242,14 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     send('P', payload);
   }
 
-  function p2pPc(name) {
-    var c = chState(name);
+  function p2pPc(name, id) {
+    var c = peerOf(name, id);
     if (c.pc) return c.pc;
     var pc = new RTCPeerConnection({ iceServers: [] });
     pc.onicecandidate = function (e) {
       if (!e.candidate) return;
       p2pEmit('candidate', {
-        toInstallationId: c.peer,
+        toInstallationId: id,
         ch: chOf(name),
         candidate: { candidate: e.candidate.candidate, sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex }
       });
@@ -1234,8 +1258,8 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     return pc;
   }
 
-  function p2pQueueSend(name, text) {
-    var c = chState(name);
+  function p2pQueueSend(name, id, text) {
+    var c = peerOf(name, id);
     try {
       if (c.dc && c.dc.readyState === 'open') { c.dc.send(text); return; }
       // Keep the newest control messages: page_state/page_ack matter more than old ones.
@@ -1244,8 +1268,8 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     } catch (e) {}
   }
 
-  function p2pFlush(name) {
-    var c = chState(name);
+  function p2pFlush(name, id) {
+    var c = peerOf(name, id);
     if (!c.dc || c.dc.readyState !== 'open') return;
     var pending = c.outbox;
     c.outbox = [];
@@ -1254,26 +1278,40 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     }
   }
 
-  function p2pBind(dc, name) {
-    var c = chState(name);
+  function p2pBind(dc, name, id) {
+    var c = peerOf(name, id);
     c.dc = dc;
     dc.binaryType = 'arraybuffer';
-    dc.onopen = function () { p2pEmit('open', { fileId: c.fileId, ch: chOf(name) }); p2pFlush(name); };
-    dc.onclose = function () { p2pEmit('closed', { fileId: c.fileId, ch: chOf(name) }); };
+    dc.onopen = function () {
+      p2pEmit('open', { fileId: c.fileId, ch: chOf(name), peer: id });
+      p2pFlush(name, id);
+      // Announcements written while NOBODY was attached (page_state before the first
+      // viewer) reach this first peer — the old channel-level outbox did that implicitly.
+      var st = chState(name);
+      var pending = st.pending;
+      st.pending = [];
+      for (var i = 0; i < pending.length; i++) {
+        try { c.dc.send(pending[i]); } catch (e) {}
+      }
+    };
+    dc.onclose = function () { p2pEmit('closed', { fileId: c.fileId, ch: chOf(name), peer: id }); };
     dc.onmessage = function (ev) {
       try {
         if (typeof ev.data === 'string') {
           var m = JSON.parse(ev.data);
-          // Owner side: the viewer asks for a window; the host reads it from the file.
-          if (m && m.t === 'want') { p2pEmit('need', { off: m.off, len: m.len, ch: chOf(name) }); return; }
+          // Owner side: the viewer asks for a window; `peer` routes the host's reply back to
+          // THAT viewer — with several viewers each one requests its own windows (§123).
+          if (m && m.t === 'want') { p2pEmit('need', { off: m.off, len: m.len, ch: chOf(name), peer: id }); return; }
           // Control messages of the frame stream (page_on/off/ack/meta/state) are forwarded
-          // to the host with their own type and channel; the page never interprets them.
-          if (m && m.t) { m.ch = chOf(name); p2pEmit(m.t, m); }
+          // to the host with their own type, channel and sender; the page never interprets
+          // them — `peer` is stamped HERE, from the connection they arrived on.
+          if (m && m.t) { m.ch = chOf(name); m.peer = id; p2pEmit(m.t, m); }
           return;
         }
         var u8 = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
         if (!u8) return;
-        if (c.mode === 'page') {
+        var st = chState(name);
+        if (st.mode === 'page') {
           // Frame stream (§122/§123): hand the whole framed message to the host, which owns
           // the format (PageFrameWire) — the page only knows which parser is active.
           if (u8.length < 8) return;
@@ -1291,23 +1329,22 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
   window.PupuP2P = {
     supported: function () { return typeof RTCPeerConnection !== 'undefined'; },
 
-    // Viewer: open one named channel and put the offer on the wire.
+    // Viewer: open one named channel towards one owner and put the offer on the wire.
     connect: function (toInstallationId, fileId, channel) {
       var name = chOf(channel);
       if (!window.PupuP2P.supported()) { p2pEmit('failed', { reason: 'WebRTC недоступен', ch: name }); return false; }
       try {
-        var c = chState(name);
+        var c = peerOf(name, toInstallationId);
         // A reconnect after a dropped channel must start from a fresh peer: the previous
-        // RTCPeerConnection is closed and cannot renegotiate. Only THIS channel's peer is
-        // replaced — the other channel keeps working.
+        // RTCPeerConnection is closed and cannot renegotiate. Only THIS peer's connection
+        // is replaced — the other peers of the channel keep working (§123 multi-peer).
         if (c.pc) { try { c.pc.close(); } catch (e) {} c.pc = null; c.dc = null; }
         c.outbox = [];
         c.role = 'viewer';
-        c.peer = toInstallationId;
         c.fileId = fileId;
-        var pc = p2pPc(name);
-        pc.ondatachannel = function (e) { p2pBind(e.channel, name); };
-        p2pBind(pc.createDataChannel('pupu', { ordered: true }), name);
+        var pc = p2pPc(name, toInstallationId);
+        pc.ondatachannel = function (e) { p2pBind(e.channel, name, toInstallationId); };
+        p2pBind(pc.createDataChannel('pupu', { ordered: true }), name, toInstallationId);
         pc.createOffer().then(function (offer) {
           return pc.setLocalDescription(offer).then(function () {
             p2pEmit('offer', { toInstallationId: toInstallationId, sdp: offer.sdp, fileId: fileId, ch: name });
@@ -1320,29 +1357,35 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
       }
     },
 
-    // Everything relayed by the room arrives here; `payload.ch` names the peer it belongs to.
+    // Everything relayed by the room arrives here: `payload.ch` names the channel and
+    // `payload.fromInstallationId` (stamped by the relay) picks WHICH peer of it.
     signal: function (type, payload) {
       if (!window.PupuP2P.supported()) return;
       try {
         var name = chOf(payload && payload.ch);
-        var c = chState(name);
-        var pc = p2pPc(name);
+        var from = payload && payload.fromInstallationId;
+        if (!from) return;
+        var c = peerOf(name, from);
         if (type === 'offer') {
+          // A fresh offer means the far side rebuilt its peer (reconnect): answer on a
+          // fresh connection too — the OTHER peers of this channel stay untouched.
+          if (c.pc) { try { c.pc.close(); } catch (e) {} c.pc = null; c.dc = null; }
+          c.outbox = [];
           c.role = 'owner';
-          c.peer = payload.fromInstallationId;
           c.fileId = payload.fileId || c.fileId;
-          pc.ondatachannel = function (e) { p2pBind(e.channel, name); };
+          var pc = p2pPc(name, from);
+          pc.ondatachannel = function (e) { p2pBind(e.channel, name, from); };
           pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp }).then(function () { return pc.createAnswer(); })
             .then(function (ans) {
               return pc.setLocalDescription(ans).then(function () {
-                p2pEmit('answer', { toInstallationId: c.peer, sdp: ans.sdp, ch: name });
+                p2pEmit('answer', { toInstallationId: from, sdp: ans.sdp, ch: name });
               });
             })
             .catch(function (e) { p2pEmit('failed', { reason: String((e && e.message) || e), ch: name }); });
         } else if (type === 'answer') {
-          pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp }).catch(function () {});
-        } else if (type === 'candidate' && payload.candidate) {
-          pc.addIceCandidate(payload.candidate).catch(function () {});
+          if (c.pc) c.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp }).catch(function () {});
+        } else if (type === 'candidate' && payload.candidate && c.pc) {
+          c.pc.addIceCandidate(payload.candidate).catch(function () {});
         }
       } catch (e) {}
     },
@@ -1350,16 +1393,25 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     // Host -> page (viewer): ask the owner for a window of the media channel's file.
     want: function (off, len) {
       try {
-        var c = chState('media');
-        if (c.dc && c.dc.readyState === 'open') c.dc.send(JSON.stringify({ t: 'want', off: off, len: len }));
+        var st = chState('media');
+        for (var id in st.peers) {
+          var c = st.peers[id];
+          if (c.role === 'viewer' && c.dc && c.dc.readyState === 'open') {
+            c.dc.send(JSON.stringify({ t: 'want', off: off, len: len }));
+            return;
+          }
+        }
       } catch (e) {}
     },
 
     // Host -> page (owner): bytes just read from the local file, framed with their offset.
-    put: function (off, b64) {
+    // `peer` names the viewer that asked (§123 multi-peer): each viewer requests its own
+    // windows and must get ITS answer back — with no id only an unambiguous single peer
+    // (the classic one-viewer setup) is addressed.
+    put: function (off, b64, peer) {
       try {
-        var c = chState('media');
-        if (!c.dc || c.dc.readyState !== 'open') return;
+        var c = (peer && chState('media').peers[peer]) || solePeer('media');
+        if (!c || !c.dc || c.dc.readyState !== 'open') return;
         var body = p2pBytes(b64);
         var msg = new Uint8Array(4 + body.length);
         msg[0] = (off >>> 24) & 255;
@@ -1371,45 +1423,71 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
       } catch (e) {}
     },
 
-    // Host -> page: close one named channel; without a name both are closed (shutdown).
+    // Host -> page: close the peers of one named channel; without a name everything goes
+    // down (shutdown). Each peer closes on its own — the map comes back empty.
     close: function (channel) {
       var names = channel === undefined ? ['media', 'screen'] : [chOf(channel)];
       for (var i = 0; i < names.length; i++) {
-        var c = chState(names[i]);
-        try { if (c.dc) c.dc.close(); } catch (e) {}
-        try { if (c.pc) c.pc.close(); } catch (e) {}
-        c.pc = null;
-        c.dc = null;
-        c.role = null;
-        c.peer = null;
-        c.fileId = null;
-        c.mode = names[i] === 'screen' ? 'page' : 'file';
-        c.outbox = [];
+        var st = chState(names[i]);
+        for (var id in st.peers) {
+          var c = st.peers[id];
+          try { if (c.dc) c.dc.close(); } catch (e) {}
+          try { if (c.pc) c.pc.close(); } catch (e) {}
+        }
+        st.peers = {};
+        st.pending = [];
+        st.mode = names[i] === 'screen' ? 'page' : 'file';
       }
     },
 
     // Host -> page: which binary format incoming messages use ('page' = frame stream).
+    // Channel-level: every peer of the channel speaks the same stream format.
     pageMode: function (on, channel) { chState(channel).mode = on ? 'page' : 'file'; },
 
-    // Host -> page: an arbitrary control string for the peer (page_on/off/ack/meta/state).
-    // Queued while the channel is still opening, flushed as soon as it is up.
-    pageSend: function (json, channel) { p2pQueueSend(chOf(channel), json); },
+    // Host -> page: an arbitrary control string for the peers of that channel
+    // (page_on/off/ack/meta/state) — queued per peer while it is still opening and flushed
+    // as soon as that peer is up. With nobody attached at all the newest few wait in the
+    // channel's own list so the FIRST viewer still learns the current page_state.
+    pageSend: function (json, channel) {
+      var name = chOf(channel);
+      var st = chState(name);
+      var any = false;
+      eachPeer(name, function (id) {
+        any = true;
+        p2pQueueSend(name, id, json);
+      });
+      if (!any) {
+        if (st.pending.length >= 32) st.pending.shift();
+        st.pending.push(json);
+      }
+    },
 
-    // Host -> page (owner): one already-framed binary message (PageFrameWire) to send as-is.
+    // Host -> page (owner): one already-framed binary message (PageFrameWire) to EVERY open
+    // peer of that channel — the fan-out behind «много зрителей» (§123 multi-peer).
     frame: function (b64, channel) {
       try {
-        var c = chState(channel);
-        if (!c.dc || c.dc.readyState !== 'open') return false;
-        c.dc.send(p2pBytes(b64).buffer);
-        return true;
+        var name = chOf(channel);
+        var bytes = p2pBytes(b64);
+        var sent = false;
+        eachPeer(name, function (id, c) {
+          if (c.dc && c.dc.readyState === 'open') {
+            try { c.dc.send(bytes.buffer); sent = true; } catch (e) {}
+          }
+        });
+        return sent;
       } catch (e) { return false; }
     },
 
     state: function () {
       var out = {};
       for (var name in CH) {
-        var c = CH[name];
-        out[name] = { role: c.role, open: !!(c.dc && c.dc.readyState === 'open'), fileId: c.fileId, mode: c.mode };
+        var st = CH[name];
+        var peers = {};
+        for (var id in st.peers) {
+          var c = st.peers[id];
+          peers[id] = { role: c.role, open: !!(c.dc && c.dc.readyState === 'open'), fileId: c.fileId };
+        }
+        out[name] = { mode: st.mode, peers: peers };
       }
       return JSON.stringify(out);
     }

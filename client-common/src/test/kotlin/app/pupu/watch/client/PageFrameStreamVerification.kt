@@ -140,7 +140,7 @@ private fun endToEnd() {
 
     owner.p2pPageSink = object : P2pPageSink {
         override fun signal(type: String, payloadJson: String) = Unit
-        override fun put(off: Long, b64: String) = Unit
+        override fun put(off: Long, b64: String, peer: String?) = Unit
         override fun want(off: Long, len: Int) = Unit
         override fun connect(toInstallationId: String, fileId: String, channel: String) = Unit
         override fun closeChannel(channel: String) {
@@ -164,7 +164,7 @@ private fun endToEnd() {
 
     viewer.p2pPageSink = object : P2pPageSink {
         override fun signal(type: String, payloadJson: String) = Unit
-        override fun put(off: Long, b64: String) = Unit
+        override fun put(off: Long, b64: String, peer: String?) = Unit
         override fun want(off: Long, len: Int) = Unit
         override fun frame(messageB64: String, channel: String) = Unit
         override fun pageMode(on: Boolean, channel: String) { viewerModes += on }

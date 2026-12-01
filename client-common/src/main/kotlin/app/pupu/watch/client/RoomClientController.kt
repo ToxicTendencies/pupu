@@ -39,6 +39,7 @@ import java.io.File
 import java.net.InetAddress
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -64,8 +65,10 @@ interface P2pPageSink {
     /** A room-relayed frame (`offer`/`answer`/`candidate`) for the page to apply. */
     fun signal(type: String, payloadJson: String)
 
-    /** Bytes just read out of this device's shared file, base64-encoded. */
-    fun put(off: Long, b64: String)
+    /** Bytes just read out of this device's shared file, base64-encoded. [peer] names the
+     *  viewer that asked for this window (§123 multi-peer); null addresses the single
+     *  attached peer, which is all a one-viewer room ever needs. */
+    fun put(off: Long, b64: String, peer: String? = null)
 
     /** Ask the owner (through the page) for a window of the file being watched. */
     fun want(off: Long, len: Int)
@@ -166,6 +169,9 @@ class RoomClientController(
     // windows; the viewer reassembles them. The page stays a dumb pipe — this is where the
     // fps/ack policy and the fragmenting live, so both are testable without a browser.
     private val pagePump = PageFramePump()
+
+    /** Viewers of the media channel by installationId (§123 multi-peer) — see attachViewer. */
+    private val pageAttachedPeers = ConcurrentHashMap.newKeySet<String>()
     private val pageInbox = PageFrameInbox()
 
     /** Viewer side: the render hook for a complete frame (slice 4 wires the surface here). */
@@ -684,20 +690,23 @@ class RoomClientController(
                 val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return
                 p2pViewer?.deliver(off, bytes)
             }
-            // Owner: the viewer asked for a window of this device's own file.
+            // Owner: the viewer asked for a window of this device's own file. `peer` rides
+            // along so the answer reaches THAT viewer when several are attached (§123).
             "need" -> {
                 val off = (message["off"] as? Number)?.toLong() ?: return
                 val len = (message["len"] as? Number)?.toInt() ?: return
-                serveOwnerWindow(off, len)
+                serveOwnerWindow(off, len, message["peer"] as? String)
             }
-            // Frame stream control (§122/§123): each channel keeps its own pump.
+            // Frame stream control (§122/§123): each channel keeps its own pump, each viewer
+            // is counted once per its installationId (§123 multi-peer) — a repeated page_on
+            // or a late closed after page_off must not move the other viewers' pump.
             "page_on" -> when (channel) {
-                P2P_CHANNEL_SCREEN -> screenPump.viewerAttached() // no page_meta for a screen
-                else -> if (pagePump.viewerAttached()) sendPageMeta()
+                P2P_CHANNEL_SCREEN -> attachViewer(screenAttachedPeers, screenPump, message["peer"] as? String) // no page_meta for a screen
+                else -> if (attachViewer(pageAttachedPeers, pagePump, message["peer"] as? String)) sendPageMeta()
             }
             "page_off" -> when (channel) {
-                P2P_CHANNEL_SCREEN -> screenPump.viewerDetached()
-                else -> pagePump.viewerDetached()
+                P2P_CHANNEL_SCREEN -> detachViewer(screenAttachedPeers, screenPump, message["peer"] as? String)
+                else -> detachViewer(pageAttachedPeers, pagePump, message["peer"] as? String)
             }
             "page_ack" -> {
                 val seq = (message["seq"] as? Number)?.toInt() ?: return
@@ -717,13 +726,13 @@ class RoomClientController(
             "page_state" -> {
                 pageViewerUrl = (message["url"] as? String) ?: return
             }
-            // Channel lifecycle: a dead channel stops the owner's capture and makes an active
-            // viewer reconnect (bounded backoff, reset once the channel is open again).
+            // Channel lifecycle: a dead channel stops that peer's attachment and makes an
+            // active viewer reconnect (bounded backoff, reset once the channel is open again).
             "open" -> when (channel) {
                 P2P_CHANNEL_SCREEN -> screenViewerAttempt = 0
                 else -> pageViewerAttempt = 0
             }
-            "closed" -> handleChannelClosed(channel)
+            "closed" -> handleChannelClosed(channel, message["peer"] as? String)
             // Page-side lifecycle is informational; a failure is already visible to the viewer.
             else -> Unit
         }
@@ -751,20 +760,44 @@ class RoomClientController(
         }
     }
 
-    private fun handleChannelClosed(channel: String) {
+    /**
+     * §123 multi-peer: one dead peer must not silence the others. On the owner side the
+     * closed connection only detaches ITS installationId (page_off already did that when
+     * the viewer tore down cleanly — the set makes the second move a no-op); on the viewer
+     * side this is the channel death that triggers the reconnect.
+     */
+    private fun handleChannelClosed(channel: String, peer: String?) {
         if (channel == P2P_CHANNEL_SCREEN) {
-            screenPump.channelClosed()
+            detachViewer(screenAttachedPeers, screenPump, peer)
             if (screenViewerShare != null && screenViewerOn) {
                 screenViewerOn = false
                 scheduleScreenReconnect()
             }
             return
         }
-        pagePump.channelClosed()
+        detachViewer(pageAttachedPeers, pagePump, peer)
         if (pageViewerSource != null && pageViewerOn) {
             pageViewerOn = false
             schedulePageReconnect()
         }
+    }
+
+    /**
+     * A viewer counts once per its installationId: the pump still owns the number, the set
+     * makes repeated `page_on`s (and a `page_off` later followed by the channel's `closed`)
+     * move it exactly once. No peer id — defensive — falls back to the plain counter.
+     *
+     * @return true when this was the first viewer (the owner must announce page_meta).
+     */
+    private fun attachViewer(peers: MutableSet<String>, pump: PageFramePump, peer: String?): Boolean {
+        if (peer != null && !peers.add(peer)) return false
+        return pump.viewerAttached()
+    }
+
+    /** @return true when this moved the pump (the peer was actually attached). */
+    private fun detachViewer(peers: MutableSet<String>, pump: PageFramePump, peer: String?): Boolean {
+        if (peer != null && !peers.remove(peer)) return false
+        return pump.viewerDetached()
     }
 
     /**
@@ -831,6 +864,9 @@ class RoomClientController(
 
     private val screenPump = PageFramePump()
     private val screenInbox = PageFrameInbox()
+
+    /** Viewers of the screen channel by installationId (§123 multi-peer) — see attachViewer. */
+    private val screenAttachedPeers = ConcurrentHashMap.newKeySet<String>()
 
     /** When `stopScreenShare` last went out — dedupes the several callers of one stop (§123). */
     private val lastStopShareAtMs = AtomicLong(0)
@@ -1135,7 +1171,7 @@ class RoomClientController(
         if (System.getProperty("os.name").orEmpty().startsWith("Linux")) 256L * 1024 * 1024
         else 512L * 1024 * 1024
 
-    private fun serveOwnerWindow(off: Long, len: Int) {
+    private fun serveOwnerWindow(off: Long, len: Int, peer: String?) {
         val source = p2pOwner ?: return
         val sink = p2pPageSink ?: return
         if (off < 0 || len <= 0) return
@@ -1153,7 +1189,7 @@ class RoomClientController(
                     }
                     buffer.copyOf(read)
                 }
-                if (bytes.isNotEmpty()) sink.put(off, Base64.getEncoder().encodeToString(bytes))
+                if (bytes.isNotEmpty()) sink.put(off, Base64.getEncoder().encodeToString(bytes), peer)
             }
         }
     }

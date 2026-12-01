@@ -21,6 +21,9 @@ kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVer
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientAdmissionIntegrationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanHostMigrationIntegrationKt
 
+# The player page's P2P module runs as real JS (extracted from PupuPlayerPage.kt).
+node "$ROOT/scripts/page-p2p.test.mjs"
+
 (cd "$ROOT/backend" && npm test)
 
 KOTLIN_TEST_JAR="$KOTLIN_TEST_JAR" "$ROOT/scripts/verify-network-integration.sh"

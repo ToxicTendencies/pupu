@@ -22,17 +22,18 @@ fun main() {
     val dir = Files.createTempDirectory("pupu-p2p-page").toFile()
     val controller = RoomClientController(dir, BackendEndpoints("ws://127.0.0.1:1/ws"))
     val signals = mutableListOf<String>()
-    val puts = mutableListOf<Pair<Long, ByteArray>>()
+    val puts = mutableListOf<Triple<Long, ByteArray, String?>>()
     val wants = mutableListOf<Pair<Long, Int>>()
     val connects = mutableListOf<String>()
+    val pageSends = mutableListOf<String>()
     var closed = 0
     val sink = object : P2pPageSink {
         override fun signal(type: String, payloadJson: String) {
             signals += type
         }
 
-        override fun put(off: Long, b64: String) {
-            puts += off to Base64.getDecoder().decode(b64)
+        override fun put(off: Long, b64: String, peer: String?) {
+            puts += Triple(off, Base64.getDecoder().decode(b64), peer)
         }
 
         override fun want(off: Long, len: Int) {
@@ -49,7 +50,9 @@ fun main() {
 
         override fun frame(messageB64: String, channel: String) = Unit
 
-        override fun pageSend(json: String, channel: String) = Unit
+        override fun pageSend(json: String, channel: String) {
+            pageSends += json
+        }
 
         override fun pageMode(on: Boolean, channel: String) = Unit
     }
@@ -74,7 +77,7 @@ fun main() {
         controller.attachP2pOwner(FileMediaSource(ownerFile))
         controller.onP2pPageMessage("""{"t":"need","off":100,"len":64}""")
         waitUntil { puts.isNotEmpty() }
-        val (off, body) = puts.first()
+        val (off, body, _) = puts.first()
         check(off == 100L) { "the answer must carry the requested offset, was $off" }
         check(body.contentEquals(ByteArray(64) { ((100 + it) % 251).toByte() })) {
             "the answer must be the file bytes at that offset"
@@ -173,7 +176,34 @@ fun main() {
         Thread.sleep(200)
         check(connects.size == 1) { "the peer must be opened once per source, was $connects" }
 
-        // 10. Leaving the room closes the channel and drops the viewer source.
+        // 10. §123 multi-peer: two viewers on one channel — each installationId moves the
+        //     pump exactly once (repeats and late `closed`s are no-ops) and a window request
+        //     comes back to the viewer that asked for it.
+        controller.attachP2pOwner(FileMediaSource(ownerFile))
+        controller.onP2pPageMessage("""{"t":"page_on","ch":"media","peer":"i_v1"}""")
+        check(controller.pageStreamActive()) { "the first viewer must start the stream" }
+        val metasAfterFirst = pageSends.size
+        check(metasAfterFirst >= 1) { "the first viewer must be announced page_meta" }
+        controller.onP2pPageMessage("""{"t":"page_on","ch":"media","peer":"i_v1"}""")
+        check(pageSends.size == metasAfterFirst) { "a repeated page_on must not re-announce" }
+        controller.onP2pPageMessage("""{"t":"page_on","ch":"media","peer":"i_v2"}""")
+        check(controller.pageStreamActive()) { "the second viewer must be attached too" }
+        controller.onP2pPageMessage("""{"t":"page_off","ch":"media","peer":"i_v1"}""")
+        controller.onP2pPageMessage("""{"t":"page_off","ch":"media","peer":"i_v1"}""")
+        controller.onP2pPageMessage("""{"t":"closed","ch":"media","peer":"i_v1"}""")
+        check(controller.pageStreamActive()) {
+            "one viewer's teardown must not silence the others"
+        }
+        controller.onP2pPageMessage("""{"t":"closed","ch":"media","peer":"i_v2"}""")
+        check(!controller.pageStreamActive()) { "the last viewer leaving must stop the stream" }
+
+        controller.onP2pPageMessage("""{"t":"need","off":200,"len":32,"peer":"i_v1"}""")
+        waitUntil { puts.size >= 2 }
+        check(puts.last().third == "i_v1") {
+            "the window answer must reach the viewer that asked, was ${puts.last().third}"
+        }
+
+        // 11. Leaving the room closes the channel and drops the viewer source.
         controller.close()
         check(closed >= 1) { "leaving must close the page channel" }
         check(controller.p2pViewer == null) { "leaving must drop the viewer source" }
