@@ -22,6 +22,7 @@ import java.util.Base64
 fun main() {
     channelSeparation()
     snapshotDecisions()
+    twoViewers()
 
     println("SCREEN_SHARE_STREAM_OK")
 }
@@ -186,6 +187,120 @@ private fun channelSeparation() {
         }
     } finally {
         runCatching { viewer.close() }
+        runCatching { owner.close() }
+        runCatching { dir.deleteRecursively() }
+    }
+}
+
+/**
+ * «Много зрителей» (§123 open question): one sharer, two viewers — both attach, ONE pump
+ * slot produces ONE frame that reaches both, and one viewer's teardown leaves the other
+ * listening. The page's own fan-out is proven by `scripts/page-p2p.test.mjs`; this covers
+ * the Kotlin side: the idempotent attach sets and the shared gate. The pipes mimic the
+ * page exactly — frames broadcast, `page_on/off` and `closed` stamped with the sender.
+ */
+private fun twoViewers() {
+    val dir = Files.createTempDirectory("pupu-screen-two").toFile()
+    val owner = RoomClientController(dir, BackendEndpoints("ws://127.0.0.1:1/ws"))
+    val v1 = RoomClientController(dir.resolve("v1"), BackendEndpoints("ws://127.0.0.1:1/ws"))
+    val v2 = RoomClientController(dir.resolve("v2"), BackendEndpoints("ws://127.0.0.1:1/ws"))
+    val viewers = listOf("i_v1" to v1, "i_v2" to v2)
+
+    // The owner page's open peers: a viewer's connect adds one, its closeChannel drops it —
+    // frames only go to peers whose connection is still up (§123 multi-peer).
+    val openPeers = mutableSetOf<String>()
+
+    val received1 = mutableListOf<ByteArray>()
+    val received2 = mutableListOf<ByteArray>()
+    v1.onScreenFrame = { received1 += it }
+    v2.onScreenFrame = { received2 += it }
+
+    owner.p2pPageSink = object : P2pPageSink {
+        override fun signal(type: String, payloadJson: String) = Unit
+        override fun put(off: Long, b64: String, peer: String?) = Unit
+        override fun want(off: Long, len: Int) = Unit
+        override fun closeChannel(channel: String) = Unit
+        override fun pageMode(on: Boolean, channel: String) = Unit
+
+        override fun connect(toInstallationId: String, fileId: String, channel: String) = Unit
+
+        // The page's fan-out: every frame reaches every OPEN viewer (§123 multi-peer).
+        override fun frame(messageB64: String, channel: String) {
+            if (channel != P2P_CHANNEL_SCREEN) return
+            synchronized(openPeers) {
+                for ((viewerId, viewer) in viewers) {
+                    if (viewerId !in openPeers) continue
+                    viewer.onP2pPageMessage(Json.stringify(mapOf("t" to "page_frame", "b64" to messageB64, "ch" to channel)))
+                }
+            }
+        }
+
+        override fun pageSend(json: String, channel: String) = Unit
+    }
+
+    for ((viewerId, viewer) in viewers) {
+        viewer.p2pPageSink = object : P2pPageSink {
+            override fun signal(type: String, payloadJson: String) = Unit
+            override fun put(off: Long, b64: String, peer: String?) = Unit
+            override fun want(off: Long, len: Int) = Unit
+            override fun frame(messageB64: String, channel: String) = Unit
+            override fun pageMode(on: Boolean, channel: String) = Unit
+
+            override fun connect(toInstallationId: String, fileId: String, channel: String) {
+                if (channel == P2P_CHANNEL_SCREEN) synchronized(openPeers) { openPeers += viewerId }
+            }
+
+            override fun closeChannel(channel: String) {
+                if (channel == P2P_CHANNEL_SCREEN) synchronized(openPeers) { openPeers -= viewerId }
+                // The page stamps the closed channel with its peer (§123 multi-peer).
+                owner.onP2pPageMessage(Json.stringify(mapOf("t" to "closed", "ch" to channel, "peer" to viewerId)))
+            }
+
+            override fun pageSend(json: String, channel: String) {
+                val tagged = Json.parseObject(json).toMutableMap()
+                tagged["ch"] = channel
+                tagged["peer"] = viewerId
+                owner.onP2pPageMessage(Json.stringify(tagged))
+            }
+        }
+    }
+
+    try {
+        val share = ScreenShareInfo(
+            id = "ss-two",
+            sourceType = SourceType.FULL_SCREEN,
+            sourceId = null,
+            sharedByInstallationId = InstallationId("i_sharer"),
+        )
+        v1.startScreenViewer(share)
+        v2.startScreenViewer(share)
+        waitUntil { owner.screenStreamActive() }
+
+        // One gate slot, one frame, both viewers receive the identical bytes.
+        check(owner.screenFrameDue()) { "both viewers must arm the gate" }
+        val jpeg = ByteArray(64 * 1024) { (it % 251).toByte() }
+        check(owner.screenFrameReady(jpeg)) { "the frame must go out" }
+        waitUntil { received1.isNotEmpty() && received2.isNotEmpty() }
+        check(received1[0].contentEquals(jpeg) && received2[0].contentEquals(jpeg)) {
+            "each viewer must get the sharer's bytes"
+        }
+
+        // One viewer leaves (page_off + closed, both stamped with its peer): the other
+        // keeps the gate open and keeps receiving.
+        v1.teardownScreenViewer()
+        check(owner.screenStreamActive()) { "one viewer's teardown must not silence the rest" }
+        Thread.sleep(250)
+        val second = ByteArray(64 * 1024) { ((it + 7) % 251).toByte() }
+        check(owner.screenFrameReady(second)) { "the remaining viewer keeps the stream alive" }
+        waitUntil { received2.size >= 2 }
+        check(received2[1].contentEquals(second)) { "the second frame reaches the remaining viewer" }
+        check(received1.size == 1) { "the departed viewer must not receive more frames" }
+
+        v2.teardownScreenViewer()
+        check(!owner.screenStreamActive()) { "the last viewer leaving must stop the stream" }
+    } finally {
+        runCatching { v1.close() }
+        runCatching { v2.close() }
         runCatching { owner.close() }
         runCatching { dir.deleteRecursively() }
     }
