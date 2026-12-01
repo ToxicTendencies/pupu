@@ -15,3 +15,7 @@ local.properties
 # JVM crash dumps and Layero deploy material (may hold a token)
 hs_err_pid*.log
 **/.layero/
+
+# Kotlin compiler session files (local state)
+.kotlin/
+
