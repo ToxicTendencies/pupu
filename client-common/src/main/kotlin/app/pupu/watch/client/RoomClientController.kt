@@ -42,6 +42,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 fun interface ClientStateListener { fun onState(state: ClientUiState) }
@@ -831,8 +832,18 @@ class RoomClientController(
     private val screenPump = PageFramePump()
     private val screenInbox = PageFrameInbox()
 
+    /** When `stopScreenShare` last went out — dedupes the several callers of one stop (§123). */
+    private val lastStopShareAtMs = AtomicLong(0)
+
     /** Screen-share frames arrive here for the UI to draw (§123). */
     @Volatile var onScreenFrame: ((ByteArray) -> Unit)? = null
+
+    /**
+     * The local capture hands its own frames here — the sharer's preview (Discord-style:
+     * you see what you are showing even when nobody has attached yet). The pump still sends
+     * to viewers on its own rules; this callback is local-only.
+     */
+    @Volatile var onScreenPreview: ((ByteArray) -> Unit)? = null
 
     @Volatile private var screenViewerShare: ScreenShareInfo? = null
     @Volatile private var screenViewerOn = false
@@ -899,6 +910,13 @@ class RoomClientController(
 
     /** Owner (sharer): true while at least one viewer wants screen frames. */
     fun screenStreamActive(): Boolean = screenPump.viewers > 0
+
+    /**
+     * Owner (sharer): true when the next capture tick should grab a frame — a viewer is
+     * waiting, or the local preview is on. Without a viewer the pump never claims a frame,
+     * so this is what keeps the sharer's own preview alive (§123, Discord-style).
+     */
+    fun screenCaptureWanted(): Boolean = screenFrameDue() || onScreenPreview != null
 
     /** Owner (sharer): true when a frame would go out right now. */
     fun screenFrameDue(): Boolean = screenPump.isDue(System.currentTimeMillis())
@@ -1274,12 +1292,22 @@ class RoomClientController(
      * with `page_on` on the 'screen' channel.
      */
     fun startScreenShare(sourceType: String, sourceId: String? = null) {
+        lastStopShareAtMs.set(0)
         val screenShareId = "ss_${UUID.randomUUID()}"
         shareScreen(identity.installationId, screenShareId, sourceType, sourceId)
     }
 
-    /** Stops this device's screen share (or throws — only the active sharer may stop it). */
+    /**
+     * Stops this device's screen share. Idempotent on purpose (§123 «корректное завершение»):
+     * the UI, the projection callback and the leave path can all ask for the same stop, and a
+     * second command once the share is gone is a rule violation — do nothing instead, and do
+     * nothing when we are not the sharer at all.
+     */
     fun stopScreenShare() {
+        if (state().room?.screenShare?.sharedByInstallationId != identity.installationId) return
+        val now = System.currentTimeMillis()
+        val previous = lastStopShareAtMs.get()
+        if (now - previous < STOP_SHARE_DEDUPE_MS || !lastStopShareAtMs.compareAndSet(previous, now)) return
         stopShareScreen(identity.installationId)
     }
 
@@ -1341,25 +1369,30 @@ class RoomClientController(
 
     private fun sendRoomCommand(command: Map<String, Any?>) {
         runAsync("Применяем изменение…", keepRoom = true) {
-            when (state().activeTransport) {
-                ActiveTransport.INTERNET -> internet?.roomCommand(command, state().room?.revision) ?: error("Нет интернет-комнаты")
-                ActiveTransport.LAN_HOST -> {
-                    val decoded = RoomCommandWireCodec.decode(command, identity.installationId, System.currentTimeMillis())
-                    lanHost?.executeLocal(decoded) ?: error("Нет LAN-хоста")
-                }
-                ActiveTransport.LAN_CLIENT -> {
-                    val session = lanSession
-                    if (session != null) session.roomCommand(command, state().room?.revision)
-                    else {
-                        val room = requireNotNull(state().room)
-                        val participant = requireNotNull(lanClientParticipantId)
-                        lanClient?.roomCommand(room.id, participant, command, room.revision) ?: error("Нет LAN-соединения")
-                    }
-                }
-                ActiveTransport.NONE -> error("Нет активной комнаты")
-            }
+            sendRoomCommandNow(command)
             Thread.sleep(50)
             refreshActiveRoom()
+        }
+    }
+
+    /** Synchronous command path: the leave/close sequence stops a share before it goes. */
+    private fun sendRoomCommandNow(command: Map<String, Any?>) {
+        when (state().activeTransport) {
+            ActiveTransport.INTERNET -> internet?.roomCommand(command, state().room?.revision) ?: error("Нет интернет-комнаты")
+            ActiveTransport.LAN_HOST -> {
+                val decoded = RoomCommandWireCodec.decode(command, identity.installationId, System.currentTimeMillis())
+                lanHost?.executeLocal(decoded) ?: error("Нет LAN-хоста")
+            }
+            ActiveTransport.LAN_CLIENT -> {
+                val session = lanSession
+                if (session != null) session.roomCommand(command, state().room?.revision)
+                else {
+                    val room = requireNotNull(state().room)
+                    val participant = requireNotNull(lanClientParticipantId)
+                    lanClient?.roomCommand(room.id, participant, command, room.revision) ?: error("Нет LAN-соединения")
+                }
+            }
+            ActiveTransport.NONE -> error("Нет активной комнаты")
         }
     }
 
@@ -1621,6 +1654,10 @@ class RoomClientController(
     }
 
     private fun leaveCurrentInternal() {
+        // §123: end our own screen share ourselves — the room must not keep announcing a
+        // share nobody produces while the participant-left cleanup catches up (or never
+        // arrives because the connection died with us).
+        runCatching { stopScreenShare() }
         shutdownLocalMedia()
         runCatching { internet?.leave() }
         runCatching { lanSession?.leave() }
@@ -1689,6 +1726,9 @@ const val P2P_CHANNEL_SCREEN = Protocol.P2P_CHANNEL_SCREEN
 /** §122: control strings of the frame stream, sent verbatim over the direct channel. */
 private const val PAGE_ON_JSON = """{"t":"page_on"}"""
 private const val PAGE_OFF_JSON = """{"t":"page_off"}"""
+
+/** One screen-share stop goes out at most this often — several callers ask for the same one. */
+private const val STOP_SHARE_DEDUPE_MS = 3_000L
 
 /** What `page_meta` announces until the capture reports its real size (plan slice 2). */
 private const val DEFAULT_PAGE_STREAM_WIDTH = 1280

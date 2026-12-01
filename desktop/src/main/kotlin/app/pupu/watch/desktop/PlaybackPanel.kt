@@ -57,6 +57,7 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import javax.imageio.ImageIO
 import javax.swing.AbstractAction
+import javax.swing.BorderFactory
 import javax.swing.DefaultListCellRenderer
 import javax.swing.DefaultListModel
 import javax.swing.BoxLayout
@@ -213,6 +214,14 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
                 SwingUtilities.invokeLater { if (!shutdownDone) renderScreenFrame(image) }
             }
         }
+        // §123 preview: the sharer draws their own frames — with no viewer attached the
+        // pump sends nothing, so this local copy is the only live picture of the share.
+        controller.onScreenPreview = { jpeg ->
+            val image = runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) }.getOrNull()
+            if (image != null) {
+                SwingUtilities.invokeLater { if (!shutdownDone) renderSharePreview(image) }
+            }
+        }
     }
     private val videoCards = CardLayout()
     /** Viewer of a foreign page: the received frames are drawn here (§122, plan slice 4). */
@@ -240,6 +249,17 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     private val screenStatusLabel = JLabel(" ", JLabel.CENTER).apply {
         foreground = Ui.onVideo
         font = font.deriveFont(Font.PLAIN, 13f)
+    }
+    /** Sharer's own preview (§123, Discord-style): the JPEG that goes out to the viewers. */
+    private val sharePreviewView = JLabel().apply {
+        horizontalAlignment = SwingConstants.CENTER
+        verticalAlignment = SwingConstants.CENTER
+        preferredSize = Dimension(176, 99)
+        minimumSize = Dimension(176, 99)
+        background = Ui.videoBg
+        isOpaque = true
+        border = BorderFactory.createLineBorder(Color(74, 158, 255))
+        isVisible = false
     }
     private var currentCard = "EMPTY"
     private var cardBeforeScreen: String? = null
@@ -599,7 +619,8 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         // Transport controls (play/seek/time/speed/quality/sound/cinema) live in the strip under
         // the video; the panel below keeps the URL, subtitle settings, queue and suggestions.
 
-        // §123 screen share: what to share (screen / region / one window) and the live state.
+        // §123 screen share: what to share (screen / region / one window), the live state
+        // and — while we are the sharer — the preview of what actually goes out.
         shareRow = JPanel(BorderLayout(6, 0)).apply {
             add(JLabel("Показ:"), BorderLayout.WEST)
             add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
@@ -609,6 +630,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
                 add(shareStopButton)
                 add(shareStatusLabel)
             }, BorderLayout.CENTER)
+            add(sharePreviewView, BorderLayout.EAST)
         }
         shareScreenButton.addActionListener { startShare(ShareSurface.Screen, "FULL_SCREEN") }
         shareRegionButton.addActionListener {
@@ -735,6 +757,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         runCatching { controller.p2pPageSink = null }
         runCatching { controller.onPageFrame = null }
         runCatching { controller.onScreenFrame = null }
+        runCatching { controller.onScreenPreview = null }
         runCatching { screenSharer.shutdown() }
         runCatching { browserEngine.shutdown() }
         runCatching { youtubeResolverExecutor.shutdownNow() }
@@ -1177,11 +1200,13 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             pendingShareSurface = null
             stoppingShare = false
             setShareRowVisible(false)
+            setSharePreviewVisible(false)
             return
         }
         setShareRowVisible(true)
         val share = room.screenShare
         val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
+        setSharePreviewVisible(weAreSharer)
         shareScreenButton.isEnabled = share == null
         shareRegionButton.isEnabled = share == null
         shareAppButton.isEnabled = share == null
@@ -1205,12 +1230,13 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             shareStatusLabel.text = captureProblem ?: "Идёт показ: ${screenShareTypeLabel(share.sourceType)}"
         } else {
             stoppingShare = false
-            captureProblem = null
             if (screenSharer.activeSurface != null || pendingShareSurface != null) {
                 screenSharer.stop()
                 pendingShareSurface = null
             }
-            shareStatusLabel.text = share?.let { screenShareStatusText(it, room) } ?: " "
+            // captureProblem deliberately survives: after an auto-stop (§123 «корректное
+            // завершение») the owner must still see WHY the share ended.
+            shareStatusLabel.text = share?.let { screenShareStatusText(it, room) } ?: captureProblem ?: " "
         }
 
         val showScreenCard = share != null && !weAreSharer
@@ -1274,6 +1300,23 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         val maxW = if (bounds.width > 8) bounds.width else image.width
         val maxH = if (bounds.height > 8) bounds.height else image.height
         screenFrameView.icon = ImageIcon(fitImage(image, maxW, maxH))
+    }
+
+    /** Sharer: the preview thumbnail — the very JPEG the viewers receive (§123). */
+    private fun renderSharePreview(image: BufferedImage) {
+        if (!sharePreviewView.isVisible) return
+        val maxW = sharePreviewView.width.takeIf { it > 8 } ?: sharePreviewView.preferredSize.width
+        val maxH = sharePreviewView.height.takeIf { it > 8 } ?: sharePreviewView.preferredSize.height
+        sharePreviewView.icon = ImageIcon(fitImage(image, maxW, maxH))
+    }
+
+    /** The preview exists exactly while we are the sharer; hiding it also drops the last frame. */
+    private fun setSharePreviewVisible(visible: Boolean) {
+        if (sharePreviewView.isVisible == visible) return
+        sharePreviewView.isVisible = visible
+        if (!visible) sharePreviewView.icon = null
+        shareRow.revalidate()
+        shareRow.repaint()
     }
 
     /**

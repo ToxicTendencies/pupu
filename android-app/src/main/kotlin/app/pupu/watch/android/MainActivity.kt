@@ -275,6 +275,9 @@ class MainActivity : Activity() {
         controller.onPageFrame = { jpeg -> handleIncomingPageFrame(jpeg) }
         // §123 (plan slice 3): same for the sharer's frames.
         controller.onScreenFrame = { jpeg -> handleIncomingScreenFrame(jpeg) }
+        // §123 preview: the sharer sees their own output (Discord-style) — same draw path,
+        // the frames come from the local capture instead of the channel.
+        controller.onScreenPreview = { jpeg -> handleIncomingScreenFrame(jpeg) }
         ScreenShareService.controller = controller
         // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
         // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
@@ -2183,8 +2186,20 @@ class MainActivity : Activity() {
         shareStopButton.visibility = if (weAreSharer) View.VISIBLE else View.GONE
 
         if (weAreSharer) {
-            pendingShareAtMs = null
             shareStatusLabel.text = shareStatusText(share!!, room)
+            if (ScreenShareService.active || pickingRegion) {
+                pendingShareAtMs = null
+            } else {
+                // The room announces our share but no projection is running: either the
+                // start is still in flight (a few ms after the consent) or it never came
+                // up — the second case must not leave viewers frozen (§123 «корректное
+                // завершение», same rule as the desktop's no-surface recovery).
+                val pending = pendingShareAtMs
+                if (pending == null || System.currentTimeMillis() - pending > 3_000) {
+                    pendingShareAtMs = null
+                    runCatching { controller.stopScreenShare() }
+                }
+            }
         } else {
             shareStatusLabel.text = share?.let { shareStatusText(it, room) } ?: " "
             // A refused command or an ended share must not leave the projection running; the
@@ -2196,22 +2211,51 @@ class MainActivity : Activity() {
                     pendingShareAtMs = null
                 }
             }
-            if (!ScreenShareService.active) pendingShareAtMs = null
+            if (!ScreenShareService.active) {
+                // The projection is gone (denied, revoked, killed): the picking state with it.
+                pendingShareAtMs = null
+                pickingRegion = false
+                ScreenShareService.listener = null
+            }
         }
 
-        val showScreenCard = share != null && !weAreSharer
+        val showScreenCard = share != null
         if (showScreenCard) {
-            ensureScreenFrameView().visibility = View.VISIBLE
-            val status = ensureScreenStatus()
-            status.text = when (state.activeTransport) {
-                ActiveTransport.INTERNET -> shareStatusText(share!!, room)
-                else -> "Screen share доступен только в интернет-комнате"
+            val frame = ensureScreenFrameView()
+            applyScreenFrameLayout(frame, weAreSharer)
+            frame.visibility = View.VISIBLE
+            if (weAreSharer) {
+                // Our own preview: a corner thumbnail; the share row already has the status.
+                screenStatusView?.visibility = View.GONE
+            } else {
+                val status = ensureScreenStatus()
+                status.text = when (state.activeTransport) {
+                    ActiveTransport.INTERNET -> shareStatusText(share!!, room)
+                    else -> "Screen share доступен только в интернет-комнате"
+                }
+                status.visibility = View.VISIBLE
             }
-            status.visibility = View.VISIBLE
             screenCardShown = true
         } else {
             hideScreenCard()
         }
+    }
+
+    /** Viewer: the card fills the video area; sharer: a corner thumbnail of our own output. */
+    private fun applyScreenFrameLayout(view: ImageView, weAreSharer: Boolean) {
+        val params = view.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (weAreSharer) {
+            params.width = dp(110)
+            params.height = dp(196)
+            params.gravity = Gravity.TOP or Gravity.END
+            params.setMargins(0, dp(8), dp(8), dp(8))
+        } else {
+            params.width = FrameLayout.LayoutParams.MATCH_PARENT
+            params.height = FrameLayout.LayoutParams.MATCH_PARENT
+            params.gravity = Gravity.CENTER
+            params.setMargins(0, 0, 0, 0)
+        }
+        view.layoutParams = params
     }
 
     private fun hideScreenCard() {
@@ -2234,7 +2278,8 @@ class MainActivity : Activity() {
         return "Показывает $nickname · $type"
     }
 
-    /** Viewer: one frame of the shared screen — decode here, swap on the UI thread. */
+    /** Sharer's preview or viewer's card: one frame of the shared screen — decode here,
+     *  swap on the UI thread (the card exists for both roles since §123 preview). */
     private fun handleIncomingScreenFrame(jpeg: ByteArray) {
         val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
         runOnUiThread {
@@ -2717,6 +2762,7 @@ class MainActivity : Activity() {
         playbackWebView = null
         controller.onPageFrame = null
         controller.onScreenFrame = null
+        controller.onScreenPreview = null
         if (ScreenShareService.controller === controller) ScreenShareService.controller = null
         ScreenShareService.listener = null
         siteWebView?.let { web ->

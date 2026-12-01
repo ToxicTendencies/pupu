@@ -20,6 +20,12 @@ private const val LOW_SCREEN_JPEG_QUALITY = 0.35f
  */
 private const val MAX_SCREEN_FRAME_BYTES = 96 * 1024
 
+/** Grab failures before the share ends itself instead of freezing the viewers (§123). */
+private const val MAX_CONSECUTIVE_GRAB_FAILURES = 10
+
+/** At most one grab-failure hint per this interval — not one per 200 ms tick. */
+private const val FAILURE_NOTICE_INTERVAL_MS = 5_000L
+
 /**
  * One screen frame as it leaves the device (§123): the raw 1080p+ desktop at JPEG q70 is
  * ~450 KB — far beyond the 0.2–0.8 Mbit/s corridor the plan keeps for a viewer at 5 fps —
@@ -71,12 +77,17 @@ internal class ScreenSharer(
     @Volatile private var surface: ShareSurface? = null
     @Volatile private var warnedAboutBlack = false
 
+    // Ticks run on this class' single scheduler thread, so plain fields are enough.
+    private var consecutiveFailures = 0
+    private var lastFailureNoticeAt = 0L
+
     val activeSurface: ShareSurface? get() = surface
 
     /** Remembers the surface and starts ticking; frames only go out once a viewer attaches. */
     fun start(surface: ShareSurface) {
         this.surface = surface
         warnedAboutBlack = false
+        consecutiveFailures = 0
         schedule(50L)
     }
 
@@ -101,11 +112,12 @@ internal class ScreenSharer(
 
     private fun tick() {
         val surface = surface ?: return
-        if (!controller.screenFrameDue()) return
+        if (!controller.screenCaptureWanted()) return
         val frame = runCatching { grab(surface) }.getOrElse { failure ->
-            onStatus("Не удалось захватить изображение: ${failure.message}")
+            onGrabFailure(failure)
             return
         }
+        consecutiveFailures = 0
         if (looksUniformlyBlack(frame)) {
             // §65: no bypass attempts — say what is happening instead.
             if (!warnedAboutBlack) {
@@ -115,7 +127,30 @@ internal class ScreenSharer(
             return
         }
         val jpeg = encodeScreenFrame(frame)
+        // The sharer sees the very JPEG the viewers get — even with nobody attached (the
+        // pump sends nothing without a viewer, so the preview is the only live picture).
+        runCatching { controller.onScreenPreview?.invoke(jpeg) }
         controller.screenFrameReady(jpeg)
+    }
+
+    /**
+     * §123 «корректное завершение»: a grab that keeps failing ends the share instead of
+     * freezing viewers on stale frames — the room snapshot then tells everyone why. Between
+     * failures the owner sees a rate-limited hint, not one message per tick.
+     */
+    private fun onGrabFailure(failure: Throwable) {
+        consecutiveFailures++
+        if (consecutiveFailures >= MAX_CONSECUTIVE_GRAB_FAILURES) {
+            onStatus("Не удалось захватить изображение — показ остановлен.")
+            surface = null
+            runCatching { controller.stopScreenShare() }
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastFailureNoticeAt >= FAILURE_NOTICE_INTERVAL_MS) {
+            lastFailureNoticeAt = now
+            onStatus("Не удалось захватить изображение: ${failure.message}")
+        }
     }
 
     private fun grab(surface: ShareSurface): BufferedImage = when (surface) {

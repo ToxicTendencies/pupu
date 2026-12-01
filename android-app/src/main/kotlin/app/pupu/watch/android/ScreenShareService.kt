@@ -146,11 +146,14 @@ class ScreenShareService : Service() {
                 return
             }
             val owner = controller ?: return
-            if (!owner.screenFrameDue()) return
+            if (!owner.screenCaptureWanted()) return
             val bitmap = runCatching { it.toBitmap() }.getOrNull() ?: return
             val cropped = runCatching { crop(bitmap) }.getOrDefault(bitmap)
             try {
-                owner.screenFrameReady(encodeFrame(cropped))
+                val jpeg = encodeFrame(cropped)
+                // The sharer's own preview: the same bytes the viewers would receive (§123).
+                runCatching { owner.onScreenPreview?.invoke(jpeg) }
+                owner.screenFrameReady(jpeg)
             } finally {
                 if (cropped !== bitmap) cropped.recycle()
                 bitmap.recycle()
@@ -180,7 +183,18 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
+        val owner = controller
+        val callbackHandled = cleanedUp
         cleanup()
+        // §123 «корректное завершение»: a service destroyed without the projection callback
+        // (stopService from the UI, the system reclaiming it) must not leave the room
+        // announcing a share nobody produces. The callback path sent its own stop before
+        // stopSelf(), so it does not double the command here.
+        if (!callbackHandled) {
+            val weAreSharer = owner != null &&
+                owner.state().room?.screenShare?.sharedByInstallationId == owner.identity.installationId
+            if (weAreSharer) runCatching { owner.stopScreenShare() }
+        }
         if (instance === this) instance = null
         super.onDestroy()
     }
