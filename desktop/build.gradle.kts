@@ -18,7 +18,32 @@ dependencies {
     // Windows L&F before any component is built; bundled automatically by fatJar.
     implementation("com.formdev:flatlaf:3.8")
 }
-application { mainClass.set("app.pupu.watch.desktop.MainKt") }
+application {
+    mainClass.set("app.pupu.watch.desktop.MainKt")
+    // Required for the §122 site browser: JOGL's OSR renderer needs sun.awt internals
+    // (JDK 16+ blocks the reflection without this export — the page then never paints).
+    applicationDefaultJvmArgs = listOf("--add-exports=java.desktop/sun.awt=ALL-UNNAMED")
+}
+
+// Live §122 slice-3 probe: real page in JCEF, capture cadence and JPEG sizes (docs/WEB-SOURCE-PLAN.md).
+tasks.register<JavaExec>("probePageCapture") {
+    group = "verification"
+    description = "Captures a real page in the embedded browser and reports fps/JPEG size."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("app.pupu.watch.desktop.PageCaptureProbeKt")
+    // JOGL (JCEF's OSR renderer) reflectively reaches into sun.awt to match the pixel format;
+    // JDK 16+ refuses that without an explicit export, and the site browser never paints.
+    jvmArgs("--add-exports=java.desktop/sun.awt=ALL-UNNAMED")
+    args(
+        providers.gradleProperty("probeUrl").orElse("https://example.com").get(),
+        providers.gradleProperty("probeSeconds").orElse("10").get(),
+    )
+    if (providers.gradleProperty("probeDebug").isPresent) {
+        systemProperty("jogamp.debug.awt", "true")
+        systemProperty("nativewindow.debug", "true")
+        systemProperty("jogamp.debug.gl", "true")
+    }
+}
 
 
 tasks.register<Jar>("fatJar") {

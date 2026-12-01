@@ -128,16 +128,25 @@ class PageFramePump(
     /** Reserves the next sequence number, or null when this moment forbids a frame. */
     @Synchronized
     fun claim(nowMs: Long): Int? {
-        if (viewerCount <= 0) return null
-        val outstanding = outstandingSeq
-        if (outstanding != null && nowMs - outstandingAtMs < ackTimeoutMs) return null
-        if (lastSentAtMs != 0L && nowMs - lastSentAtMs < intervalMs) return null
+        if (!mayClaim(nowMs)) return null
         val seq = if (lastSeq < 0) 0 else (lastSeq + 1) % PageFrameWire.SEQ_MODULO
         lastSeq = seq
         lastSentAtMs = nowMs
         outstandingSeq = seq
         outstandingAtMs = nowMs
         return seq
+    }
+
+    /** True when [claim] would succeed right now — the capture can skip its tick entirely. */
+    @Synchronized
+    fun isDue(nowMs: Long): Boolean = mayClaim(nowMs)
+
+    private fun mayClaim(nowMs: Long): Boolean {
+        if (viewerCount <= 0) return false
+        val outstanding = outstandingSeq
+        if (outstanding != null && nowMs - outstandingAtMs < ackTimeoutMs) return false
+        if (lastSentAtMs != 0L && nowMs - lastSentAtMs < intervalMs) return false
+        return true
     }
 
     /** The viewer confirmed frame [seq]; older duplicates are ignored on the wrapping timeline. */

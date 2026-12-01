@@ -38,6 +38,9 @@ EXPECTED="$TMP/output/PupuWatch/bin/data"
 grep -q 'Software\\Classes\\pupuwatch' "$ROOT/packaging/windows/PupuWatch.iss"
 grep -q -- '--arguments "--portable"' "$ROOT/scripts/package-windows.ps1"
 grep -q 'Release Windows packages require a wss://' "$ROOT/scripts/package-windows.ps1"
+# JOGL renders the §122 site browser off-screen; without this export the page never paints.
+grep -q 'add-exports=java.desktop/sun.awt' "$ROOT/scripts/package-windows.ps1"
+grep -q 'add-exports=java.desktop/sun.awt' "$ROOT/scripts/run-desktop-dev.sh"
 grep -q 'workflow_dispatch' "$ROOT/.github/workflows/package-windows.yml"
 
 echo "DESKTOP_PACKAGING_PREFLIGHT_OK"

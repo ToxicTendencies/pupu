@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -51,6 +52,7 @@ import app.pupu.watch.core.playback.HlsRelay
 import app.pupu.watch.core.playback.PlaybackProvider
 import app.pupu.watch.core.playback.PlaybackProviders
 import app.pupu.watch.core.playback.PlaybackQueueItem
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.playback.PlaybackSource
 import app.pupu.watch.core.playback.PlaybackState
 import app.pupu.watch.core.playback.PlaybackSuggestion
@@ -202,6 +204,22 @@ class MainActivity : Activity() {
             playbackUiHandler.postDelayed(this, 250)
         }
     }
+    // §122 (plan slice 3): the owner's site browser and the page capture loop.
+    private var siteWebView: WebView? = null
+    private var sitePlaceholder: TextView? = null
+    private var loadedSiteUrl: String? = null
+    private var siteSourceOwned = false
+    private var lastCaptureWidth = 0
+    private var lastCaptureHeight = 0
+    private val pageEncodeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pupu-page-jpeg").apply { isDaemon = true }
+    }
+    private val pageCaptureTick = object : Runnable {
+        override fun run() {
+            captureSiteFrame()
+            playbackUiHandler.postDelayed(this, controller.pageStreamIntervalMs())
+        }
+    }
     private var multicastLock: WifiManager.MulticastLock? = null
     private var lanActionAfterPermission: (() -> Unit)? = null
     // Held as a field so onDestroy can unregister it: the controller outlives configuration
@@ -222,6 +240,7 @@ class MainActivity : Activity() {
         intent?.dataString?.let { locator -> window.decorView.post { showJoinDialog(locator) } }
         render(controller.state())
         playbackUiHandler.post(playbackPositionTick)
+        playbackUiHandler.post(pageCaptureTick)
         // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
         // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
         window.decorView.post { runCatching { ensurePlayerWebView().visibility = View.GONE } }
@@ -404,6 +423,14 @@ class MainActivity : Activity() {
         playbackUrlRow.addView(smallButton("Играть") {
             val url = playbackUrlInput.text.toString().trim()
             if (url.isNotEmpty()) controller.startPlayback(url)
+        })
+        // §58 «Открыть сайт»: publish the URL as a PAGE source — viewers watch this device's
+        // page as frames over the direct channel instead of loading it themselves.
+        playbackUrlRow.addView(smallButton("Сайт") {
+            val raw = playbackUrlInput.text.toString().trim()
+            if (raw.isEmpty()) return@smallButton
+            val url = if (raw.contains("://")) raw else "https://$raw"
+            controller.startPlayback(url, render = PlaybackRender.PAGE)
         })
         playbackUrlRow.addView(smallButton("Стоп") { controller.stopPlayback() })
         playbackClaim = smallButton("Забрать") { controller.claimPlayback() }.apply { visibility = View.GONE }
@@ -788,7 +815,10 @@ class MainActivity : Activity() {
                 playbackVideoContainer?.requestLayout()
             }
         }
-        if (playback == null) return
+        if (playback == null) {
+            closePageSource()
+            return
+        }
         if (playback !== playbackServerOffsetState) {
             playbackServerOffsetState = playback
             playbackServerOffsetMs = System.currentTimeMillis() - playback.serverTimeMs
@@ -801,6 +831,7 @@ class MainActivity : Activity() {
             playbackClaim.visibility = View.GONE
             subtitleView.visibility = View.GONE
             playbackYtCaptions.visibility = View.GONE
+            closePageSource()
             if (playbackLoadedUrl != null) {
                 hideWebPlayback()
                 stopNativePlayback()
@@ -826,6 +857,14 @@ class MainActivity : Activity() {
             PlaybackProvider.VK -> " · vk"
         }
         playbackSourceLabel.text = "Ведёт: ${source.ownerNickname}$orphanSuffix$providerSuffix · ${source.title ?: source.url}"
+        // §122: a page source is shown, not played — the owner opens the site in its own
+        // WebView (the player WebView must survive: it owns the direct channel), the viewer
+        // gets frames over that channel (rendered from slice 4).
+        if (source.render == PlaybackRender.PAGE) {
+            renderPageSource(source)
+            return
+        }
+        closePageSource()
         // A local file plays from this device's own loopback server: the owner reads its own
         // file, the viewer reads the cache fed by the direct channel (internet rooms only; LAN
         // keeps the published URL because the peers already reach each other).
@@ -1788,6 +1827,122 @@ class MainActivity : Activity() {
         controller.startLocalFilePlayback(source, name, source.contentType)
     }
 
+    // --- Web source (§122): the owner's site browser and page capture (plan slice 3) ------
+
+    /** Owner/viewer of a PAGE source: opens the site or shows the viewer's frame placeholder. */
+    private fun renderPageSource(source: PlaybackSource) {
+        val weAreOwner = source.ownerInstallationId == controller.identity.installationId
+        if (loadedSiteUrl == source.url && siteSourceOwned == weAreOwner) return
+        // Media stops being the picture: the page is now what the room watches.
+        if (playbackLoadedUrl != null) {
+            hideWebPlayback()
+            stopNativePlayback()
+            playbackLoadedUrl = null
+            playbackProvider = null
+            PlaybackService.stop(this)
+        }
+        subtitleView.visibility = View.GONE
+        loadedSiteUrl = source.url
+        siteSourceOwned = weAreOwner
+        if (weAreOwner) {
+            sitePlaceholder?.visibility = View.GONE
+            val web = ensureSiteWebView()
+            web.visibility = View.VISIBLE
+            web.loadUrl(source.url)
+        } else {
+            siteWebView?.stopLoading()
+            siteWebView?.visibility = View.GONE
+            ensureSitePlaceholder().visibility = View.VISIBLE
+        }
+    }
+
+    /** The source stopped being a page (or went away): hide the site browser. */
+    private fun closePageSource() {
+        if (loadedSiteUrl == null) return
+        loadedSiteUrl = null
+        siteSourceOwned = false
+        siteWebView?.let { it.stopLoading(); it.visibility = View.GONE }
+        sitePlaceholder?.visibility = View.GONE
+    }
+
+    /**
+     * The owner's site browser. Deliberately a **second** WebView: the player WebView hosts the
+     * shared page and with it the direct channel — navigating it to the site would kill the
+     * stream. Unlike the player WebView, main-frame navigation is the whole point here (§61).
+     */
+    private fun ensureSiteWebView(): WebView {
+        siteWebView?.let { return it }
+        val web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            webViewClient = object : WebViewClient() {
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    url?.let { controller.publishPageState(it) }
+                }
+            }
+        }
+        // Topmost child: while the site is up it covers the player surfaces (all GONE by then).
+        playbackVideoContainer?.let { container -> container.addView(web) }
+        siteWebView = web
+        return web
+    }
+
+    /** Viewer's placeholder card until slice 4 draws the received frames. */
+    private fun ensureSitePlaceholder(): TextView {
+        sitePlaceholder?.let { return it }
+        val label = TextView(this).apply {
+            text = "Страница владельца · кадры идут по прямому каналу"
+            setTextColor(Color.parseColor(Ui.TEXT))
+            textSize = 16f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        playbackVideoContainer?.let { container -> container.addView(label) }
+        sitePlaceholder = label
+        return label
+    }
+
+    /**
+     * One capture opportunity (runs on the UI thread — `View.draw` demands it): skip unless a
+     * viewer is actually waiting for a frame, draw the site into a bitmap and JPEG it on the
+     * background executor. The bitmap is handed over whole, so the UI thread never waits for
+     * the encoder and the encoder never touches a view.
+     */
+    private fun captureSiteFrame() {
+        val web = siteWebView ?: return
+        if (web.visibility != View.VISIBLE) return
+        if (!controller.pageFrameDue()) return
+        val width = web.width
+        val height = web.height
+        if (width <= 0 || height <= 0) return
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val drawn = runCatching { web.draw(canvas) }.isSuccess
+        if (!drawn) {
+            bitmap.recycle()
+            return
+        }
+        pageEncodeExecutor.execute {
+            try {
+                val out = ByteArrayOutputStream()
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)) return@execute
+                val bytes = out.toByteArray()
+                if (bytes.isEmpty()) return@execute
+                if (width != lastCaptureWidth || height != lastCaptureHeight) {
+                    lastCaptureWidth = width
+                    lastCaptureHeight = height
+                    controller.configurePageStream(width, height, controller.pageStreamFps())
+                }
+                controller.pageFrameReady(bytes)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_SUBTITLES) {
@@ -2164,6 +2319,8 @@ class MainActivity : Activity() {
         controller.p2pPageSink = null
         controller.removeListener(stateListener)
         playbackUiHandler.removeCallbacks(playbackPositionTick)
+        playbackUiHandler.removeCallbacks(pageCaptureTick)
+        pageEncodeExecutor.shutdownNow()
         // The player is process-scoped (§95): a destroyed activity must not stop the playback
         // the foreground service is keeping alive. It idles without media items and decoder.
         NativePlayer.onError = null
@@ -2175,6 +2332,15 @@ class MainActivity : Activity() {
             }
         }
         playbackWebView = null
+        siteWebView?.let { web ->
+            runCatching {
+                (web.parent as? android.view.ViewGroup)?.removeView(web)
+                web.destroy()
+            }
+        }
+        siteWebView = null
+        sitePlaceholder = null
+        loadedSiteUrl = null
         if (!isChangingConfigurations) controller.close()
         multicastLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
@@ -2215,7 +2381,7 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCAL_FILE = 1005
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
-        private const val BUILD_STAMP = "22.10.13"
+        private const val BUILD_STAMP = "22.10.14"
 
         /**
          * After a local user action (pause/play/seek) the next authoritative playback_state may

@@ -11,6 +11,7 @@ import app.pupu.watch.core.playback.FileMediaSource
 import app.pupu.watch.core.playback.PlaybackProvider
 import app.pupu.watch.core.playback.PlaybackProviders
 import app.pupu.watch.core.playback.PlaybackQueueItem
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.playback.PlaybackState
 import app.pupu.watch.core.playback.PlaybackSource
 import app.pupu.watch.core.playback.PlaybackSuggestion
@@ -132,8 +133,20 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             override fun pageSend(json: String) = browserEngine.p2pPageSend(json)
             override fun pageMode(on: Boolean) = browserEngine.p2pPageMode(on)
         }
+        // §122 (plan slice 3): the capture loop asks the controller whether a frame is due and
+        // pushes the JPEG straight back; size and navigation keep page_meta/page_state honest.
+        browserEngine.captureDue = { controller.pageFrameDue() }
+        browserEngine.onPageFrame = { jpeg -> controller.pageFrameReady(jpeg) }
+        browserEngine.onCaptureSize = { w, h -> controller.configurePageStream(w, h, controller.pageStreamFps()) }
+        browserEngine.onSiteState = { url -> controller.publishPageState(url) }
+        browserEngine.captureIntervalMs = { controller.pageStreamIntervalMs() }
     }
     private val videoCards = CardLayout()
+    /** Viewer of a foreign page: placeholder until the received frames are drawn (slice 4). */
+    private val pageCardLabel = JLabel("Страница владельца · кадры идут по прямому каналу", JLabel.CENTER).apply {
+        foreground = Ui.onVideo
+        font = font.deriveFont(Font.PLAIN, 16f)
+    }
     private val videoContainer = JPanel(videoCards).apply {
         preferredSize = Dimension(880, 495)
         // BoxLayout does not stretch children beyond preferredSize unless maximumSize allows it;
@@ -156,11 +169,27 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             add(browserEngine.container, BorderLayout.CENTER)
             add(browserStatusLabel, BorderLayout.SOUTH)
         }
+        // §122: the owner's site lives in its own browser so the player page (and with it the
+        // direct channel) survives; the viewer's card shows the frames once slice 4 renders them.
+        val siteCard = JPanel(BorderLayout()).apply {
+            background = Ui.videoBg
+            add(browserEngine.siteContainer, BorderLayout.CENTER)
+        }
+        val pageCard = JPanel(BorderLayout()).apply {
+            background = Ui.videoBg
+            add(pageCardLabel, BorderLayout.CENTER)
+        }
         add(fxPanel, "FX")
         add(browserCard, "BROWSER")
+        add(siteCard, "SITE")
+        add(pageCard, "PAGE")
         add(emptyCard, "EMPTY")
     }
     private var activeEngine: PlaybackProvider? = null
+
+    /** §122: the PAGE source currently on screen (null = no page open) and whether we own it. */
+    private var loadedSiteUrl: String? = null
+    private var siteSourceOwned = false
 
     /** YouTube extraction state: [youtubeResolving] — the stream is being extracted on this
      *  device (the picture is empty meanwhile); [nativeYoutube] — extraction succeeded and the
@@ -457,6 +486,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         urlRow.add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
             add(JButton("Файл…").apply { addActionListener { pickLocalFile() } })
             add(JButton("Играть").apply { addActionListener { startFromUrlField() } })
+            add(JButton("Сайт").apply { addActionListener { openSiteFromUrlField() } })
             add(JButton("Стоп").apply { addActionListener { controller.stopPlayback() } })
             add(claimButton)
         }, BorderLayout.EAST)
@@ -879,6 +909,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             sourceLabel.text = "Нет активного источника"
             claimButton.isVisible = false
             playPauseButton.isEnabled = false
+            closePageSource()
             if (loadedUrl != null) unloadMedia()
             syncQualityUi()
             return
@@ -891,8 +922,9 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             else -> ""
         }
         val provider = PlaybackProviders.detect(source.url)
-        val providerText = when (provider) {
-            PlaybackProvider.DIRECT -> ""
+        val providerText = when {
+            source.render == PlaybackRender.PAGE -> " · сайт"
+            provider == PlaybackProvider.DIRECT -> ""
             else -> " · ${provider.name.lowercase()}"
         }
         sourceLabel.text = if (youtubeResolving && provider == PlaybackProvider.YOUTUBE) {
@@ -900,6 +932,14 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         } else {
             "Ведёт: ${source.ownerNickname}$stateText$providerText · ${source.title ?: source.url}"
         }
+        // §122: a page source is shown, not played — the owner opens the site in its own
+        // browser (the player page must survive: it owns the direct channel), the viewer gets
+        // frames over that channel (rendered from slice 4).
+        if (source.render == PlaybackRender.PAGE) {
+            renderPageSource(source)
+            return
+        }
+        closePageSource()
         // A local file always plays from this machine's own loopback server: the owner reads its
         // own file, the viewer reads the cache fed by the direct channel. LAN rooms keep the
         // published URL — there the peers already reach each other.
@@ -909,6 +949,33 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         } else {
             syncMedia(source)
         }
+    }
+
+    /** Owner/viewer of a PAGE source: opens the site or shows the viewer's frame card. */
+    private fun renderPageSource(source: PlaybackSource) {
+        val weAreOwner = source.ownerInstallationId == controller.identity.installationId
+        if (loadedSiteUrl == source.url && siteSourceOwned == weAreOwner) return
+        // Any media stops being the picture: the page is now what the room watches.
+        if (loadedUrl != null) unloadMedia()
+        loadedSiteUrl = source.url
+        siteSourceOwned = weAreOwner
+        if (weAreOwner) {
+            browserEngine.openSite(source.url)
+            showVideoCard("SITE")
+        } else {
+            browserEngine.closeSite()
+            pageCardLabel.text = "Страница владельца · кадры идут по прямому каналу"
+            showVideoCard("PAGE")
+        }
+    }
+
+    /** The source stopped being a page (or went away): drop the site browser. */
+    private fun closePageSource() {
+        if (loadedSiteUrl == null) return
+        loadedSiteUrl = null
+        siteSourceOwned = false
+        browserEngine.closeSite()
+        videoCards.show(videoContainer, "EMPTY")
     }
 
     private fun renderQueue(items: List<PlaybackQueueItem>) {
@@ -930,6 +997,17 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     private fun startFromUrlField() {
         val url = urlField.text.trim()
         if (url.isNotEmpty()) controller.startPlayback(url)
+    }
+
+    /**
+     * §58 «Открыть сайт»: publish the URL as a PAGE source — viewers then watch this device's
+     * page as frames over the direct channel instead of loading it themselves.
+     */
+    private fun openSiteFromUrlField() {
+        val raw = urlField.text.trim()
+        if (raw.isEmpty()) return
+        val url = if (raw.contains("://")) raw else "https://$raw"
+        controller.startPlayback(url, render = PlaybackRender.PAGE)
     }
 
     /**
@@ -1029,6 +1107,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
      */
     private fun showVideoCard(card: String) {
         videoCards.show(videoContainer, card)
+        if (card == "SITE") browserEngine.onSiteCardShown()
         nudgeVideoSurface(0)
     }
 

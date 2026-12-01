@@ -14,9 +14,14 @@ import org.cef.browser.CefMessageRouter
 import org.cef.callback.CefQueryCallback
 import org.cef.handler.CefMessageRouterHandlerAdapter
 import java.awt.BorderLayout
+import java.awt.image.BufferedImage
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import javax.imageio.IIOImage
+import javax.imageio.ImageIO
+import javax.imageio.ImageWriteParam
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
@@ -276,9 +281,18 @@ internal class JcefVideoEngine(
         runCatching { shutdownNow() }
     }
 
+    /** CEF tears down natively once; a second call (panel shutdown + JVM hook) is a crash. */
+    private val shutdownRan = java.util.concurrent.atomic.AtomicBoolean()
+
     private fun shutdownNow() {
+        if (!shutdownRan.compareAndSet(false, true)) return
         runCatching { navRetryTimer.cancel() }
-        runCatching { disposeBrowser() }
+        runCatching { captureScheduler.shutdownNow() }
+        runCatching { jpegExecutor.shutdownNow() }
+        // The client is disposed by CefApp.dispose() below — disposing it here as well made
+        // CefClient.dispose() (not idempotent) fire clientWasDisposed twice and CEF crash in
+        // a second N_Shutdown.
+        runCatching { disposeBrowser(disposeClient = false) }
         runCatching { pageServer?.stop(0) }
         pageServer = null
         pageUrl = null
@@ -379,6 +393,16 @@ internal class JcefVideoEngine(
                     val expr = pendingEval.poll() ?: break
                     runCatching { evalNow(expr) }
                 }
+            }
+        })
+        // §122: the site browser's main-frame navigations become `page_state` for the viewers.
+        // The player page reports nothing here — it never navigates away from its loopback URL
+        // in a way the viewers care about.
+        newClient.addDisplayHandler(object : org.cef.handler.CefDisplayHandlerAdapter() {
+            override fun onAddressChange(browser: CefBrowser?, frame: org.cef.browser.CefFrame?, url: String?) {
+                if (browser == null || browser !== siteBrowser || url == null) return
+                if (frame?.isMain != true) return
+                runCatching { onSiteState?.invoke(url) }
             }
         })
         var newBrowser: CefBrowser? = null
@@ -602,17 +626,260 @@ internal class JcefVideoEngine(
         eval("window.PupuP2P && window.PupuP2P.pageMode(" + (if (on) "true" else "false") + ")")
     }
 
+    // --- Web source (§122): the owner's site browser and page capture (plan slice 3) -----
+
+    /** Component hosting the owner's site; PlaybackPanel places it into the SITE card. */
+    val siteContainer = JPanel(BorderLayout()).apply { background = Ui.videoBg }
+
+    /** Asks the controller whether a frame is due right now — no viewer waiting, no snapshot. */
+    @Volatile var captureDue: (() -> Boolean)? = null
+
+    /** One JPEG straight from the capture; the controller owns the send/no-send decision. */
+    @Volatile var onPageFrame: ((ByteArray) -> Unit)? = null
+
+    /** Reports the real capture size (once, and whenever it changes) so `page_meta` stays honest. */
+    @Volatile var onCaptureSize: ((Int, Int) -> Unit)? = null
+
+    /** Every main-frame navigation of the site becomes `page_state` for the viewers. */
+    @Volatile var onSiteState: ((String) -> Unit)? = null
+
+    /** Capture cadence from the owner's `fps`; the pump still has the final say per frame. */
+    @Volatile var captureIntervalMs: (() -> Long)? = null
+
+    @Volatile private var siteBrowser: CefBrowser? = null
+    @Volatile private var siteUrl: String? = null
+    private val captureScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "pupu-page-capture").apply { isDaemon = true }
+    }
+    private val jpegExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pupu-page-jpeg").apply { isDaemon = true }
+    }
+    /** Touched only on the capture paths (self-rescheduling task → jpegExecutor). */
+    private var captureWidth = 0
+    private var captureHeight = 0
+    @Volatile private var captureArmed = false
+
+    /**
+     * Owner: opens the shared site (§58 «Открыть сайт») in a **second** browser. The player
+     * page keeps running in the first one — it owns the direct channel, and navigating it to
+     * the site would silently kill the stream (the page would no longer exist).
+     */
+    fun openSite(url: String) {
+        executor.execute {
+            if (disposed) return@execute
+            if (siteUrl == url && siteBrowser != null) return@execute
+            try {
+                ensureStarted()
+            } catch (t: Throwable) {
+                if (!disposed) onStatus("Не удалось открыть браузер: ${t.message}")
+                return@execute
+            }
+            siteUrl = url
+            val existing = siteBrowser
+            if (existing != null) {
+                navigateSite(existing, url)
+                return@execute
+            }
+            val cefClient = client ?: return@execute
+            var created: CefBrowser? = null
+            // Off-screen rendering, same creation rule as the player page: navigating at
+            // creation time is the one moment CEF never drops, even before the card is on
+            // screen. OSR is not a detail — `createScreenshot` refuses windowed browsers, and
+            // the GLCanvas that JCEF returns renders and forwards input like any component.
+            SwingUtilities.invokeAndWait { created = cefClient.createBrowser(url, true, false) }
+            val site = created ?: return@execute
+            siteBrowser = site
+            SwingUtilities.invokeLater {
+                if (disposed || siteBrowser !== site) {
+                    runCatching { site.close(true) }
+                    return@invokeLater
+                }
+                // A broken JOGL setup (missing sun.awt export on JDK 16+) throws here; without
+                // this guard the exception would kill the EDT task silently and the site would
+                // simply never appear.
+                val added = runCatching {
+                    siteContainer.removeAll()
+                    siteContainer.add(site.uiComponent, BorderLayout.CENTER)
+                    siteContainer.revalidate()
+                    siteContainer.repaint()
+                }.isSuccess
+                if (!added) {
+                    siteBrowser = null
+                    runCatching { siteContainer.remove(site.uiComponent) }
+                    runCatching { site.close(true) }
+                    onStatus(
+                        "Не удалось показать сайт: не инициализировался рендер браузера — " +
+                            "запускайте приложение с --add-exports=java.desktop/sun.awt=ALL-UNNAMED",
+                    )
+                    return@invokeLater
+                }
+                nudgeSiteBounds()
+            }
+            armCapture()
+        }
+    }
+
+    /** Re-issues the navigation until the SITE card is on screen (CEF drops hidden loadURL). */
+    private fun navigateSite(site: CefBrowser, url: String) {
+        fun issue() {
+            if (disposed || siteBrowser !== site) return
+            val shown = siteContainer.isShowing && siteContainer.width > 0 && siteContainer.height > 0
+            if (!shown) {
+                navRetryTimer.schedule(object : java.util.TimerTask() {
+                    override fun run() { if (!disposed) SwingUtilities.invokeLater { issue() } }
+                }, 200)
+                return
+            }
+            SwingUtilities.invokeLater { runCatching { site.loadURL(url) } }
+        }
+        issue()
+    }
+
+    /** Owner: the source went away (or stopped being a page) — drop the site browser. */
+    fun closeSite() {
+        siteUrl = null
+        executor.execute {
+            val site = siteBrowser ?: return@execute
+            siteBrowser = null
+            SwingUtilities.invokeLater {
+                runCatching { siteContainer.remove(site.uiComponent) }
+                runCatching { site.close(true) }
+                siteContainer.revalidate()
+                siteContainer.repaint()
+            }
+        }
+    }
+
+    /** Must be called on the EDT once the SITE card is visible: the native widget starts 0×0. */
+    fun onSiteCardShown() {
+        SwingUtilities.invokeLater { nudgeSiteBounds() }
+        retrySiteNudge(300, 10)
+    }
+
+    private fun nudgeSiteBounds(): Boolean {
+        val ui = siteBrowser?.uiComponent ?: return false
+        val parent = ui.parent ?: return false
+        if (parent.width <= 0 || parent.height <= 0) return false
+        ui.setSize(parent.width, parent.height)
+        parent.revalidate()
+        parent.repaint()
+        return true
+    }
+
+    private fun retrySiteNudge(delayMs: Long, attemptsLeft: Int) {
+        if (attemptsLeft <= 0 || disposed) return
+        navRetryTimer.schedule(object : java.util.TimerTask() {
+            override fun run() {
+                if (disposed) return
+                SwingUtilities.invokeLater {
+                    if (!disposed && !nudgeSiteBounds()) retrySiteNudge(delayMs, attemptsLeft - 1)
+                }
+            }
+        }, delayMs)
+    }
+
+    /** Starts the self-rescheduling capture loop (once); it no-ops while no frame is due. */
+    private fun armCapture() {
+        if (captureArmed) return
+        captureArmed = true
+        scheduleCapture(200L)
+    }
+
+    private fun scheduleCapture(delayMs: Long) {
+        if (disposed) return
+        captureScheduler.schedule({
+            runCatching { captureTick() }
+            val next = runCatching { captureIntervalMs?.invoke() }.getOrNull()
+                ?.coerceIn(50L, 5_000L) ?: 200L
+            scheduleCapture(next)
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    /**
+     * One capture opportunity: skip unless a viewer is actually waiting for a frame (§122 —
+     * capture nobody needs is pure CPU), then take a page screenshot and JPEG it off the CEF
+     * callback thread. The screenshot is at the browser's *logical* resolution (`false` = not
+     * the physical HiDPI pixels) — exactly the pixels the owner sees, and a quarter of the
+     * data on a scaled display.
+     */
+    private fun captureTick() {
+        if (disposed) return
+        val site = siteBrowser ?: return
+        val due = runCatching { captureDue?.invoke() }.getOrNull() == true
+        if (!due) return
+        val shot = runCatching { site.createScreenshot(false) }.getOrElse { t ->
+            onStatus("Захват страницы недоступен: ${t.message}")
+            return
+        }
+        // The screenshot future completes on the canvas's next GL pass; a page that never
+        // repaints would otherwise leave a listener behind on every tick.
+        shot.orTimeout(3, TimeUnit.SECONDS)
+        shot.whenComplete { image, failure ->
+            if (failure != null) {
+                onStatus("Захват страницы не удался: ${failure.message}")
+                return@whenComplete
+            }
+            if (image == null || disposed) return@whenComplete
+            jpegExecutor.execute {
+                if (disposed || siteBrowser !== site) return@execute
+                val jpeg = runCatching { jpegBytes(image) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@execute
+                if (image.width != captureWidth || image.height != captureHeight) {
+                    captureWidth = image.width
+                    captureHeight = image.height
+                    runCatching { onCaptureSize?.invoke(image.width, image.height) }
+                }
+                runCatching { onPageFrame?.invoke(jpeg) }
+            }
+        }
+    }
+
+    /**
+     * JPEG at the plan's quality (~70): small enough for 5 fps over a home link, sharp enough
+     * for text. The screenshot is ARGB and JPEG has no alpha channel — the JDK writer refuses
+     * such images outright, so the frame is composited onto black (the page's own backdrop).
+     */
+    private fun jpegBytes(image: BufferedImage): ByteArray {
+        val rgb = if (image.type == BufferedImage.TYPE_INT_RGB) {
+            image
+        } else {
+            val flattened = BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_RGB)
+            val g = flattened.createGraphics()
+            try {
+                g.color = java.awt.Color.BLACK
+                g.fillRect(0, 0, image.width, image.height)
+                g.drawImage(image, 0, 0, null)
+            } finally {
+                g.dispose()
+            }
+            flattened
+        }
+        val out = java.io.ByteArrayOutputStream(64 * 1024)
+        val writer = ImageIO.getImageWritersByFormatName("jpg").next()
+        try {
+            writer.output = ImageIO.createImageOutputStream(out)
+            val params = writer.defaultWriteParam
+            params.compressionMode = ImageWriteParam.MODE_EXPLICIT
+            params.compressionQuality = JPEG_QUALITY
+            writer.write(null, IIOImage(rgb, null, null), params)
+        } finally {
+            writer.dispose()
+        }
+        return out.toByteArray()
+    }
+
     private fun evalNow(expr: String) {
         val b = browser ?: return
         val url = pageUrl ?: "about:blank"
         SwingUtilities.invokeLater { b.executeJavaScript(expr, url, 0) }
     }
 
-    private fun disposeBrowser() {
+    private fun disposeBrowser(disposeClient: Boolean = true) {
         val b = browser
         val c = client
+        val site = siteBrowser
         browser = null
         client = null
+        siteBrowser = null
         started = false
         pageLoaded = false
         navigationRequested = false
@@ -623,7 +890,13 @@ internal class JcefVideoEngine(
                 runCatching { b.close(true) }
             }
         }
-        if (c != null) {
+        if (site != null) {
+            SwingUtilities.invokeLater {
+                runCatching { siteContainer.remove(site.uiComponent) }
+                runCatching { site.close(true) }
+            }
+        }
+        if (c != null && disposeClient) {
             SwingUtilities.invokeLater { runCatching { c.dispose() } }
         }
     }
@@ -647,7 +920,11 @@ internal class JcefVideoEngine(
             builder.addJcefArgs("--autoplay-policy=no-user-gesture-required")
             val settings = builder.getCefSettings()
             settings.root_cache_path = cache
-            settings.windowless_rendering_enabled = false
+            // Required for the site browser (§122): `CefBrowser.createScreenshot` only exists
+            // for off-screen rendering — a windowed browser answers "Unsupported for windowed
+            // rendering". Windowed browsers (the player page) keep working with this enabled;
+            // CEF only warns against turning it on when OSR is never used.
+            settings.windowless_rendering_enabled = true
             val app = builder.build()
             existingApp = app
             return app
@@ -672,5 +949,8 @@ internal class JcefVideoEngine(
     companion object {
         private val companionLock = Any()
         @Volatile private var existingApp: CefApp? = null
+
+        /** Plan slice 2/3: JPEG quality of a captured page frame (~70). */
+        private const val JPEG_QUALITY = 0.70f
     }
 }

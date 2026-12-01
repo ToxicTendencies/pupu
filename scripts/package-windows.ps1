@@ -50,7 +50,9 @@ try {
     New-Item -ItemType Directory -Path $Input -Force | Out-Null
     Copy-Item $Jar.FullName (Join-Path $Input "pupu-watch.jar")
 
-    $JvmBackend = "-Dpupu.backend.url=$BackendUrl"
+    # --add-exports: JOGL renders the §122 site browser off-screen and reflectively reaches
+    # into sun.awt; JDK 16+ refuses that without an explicit export (the page never paints).
+    $JvmBackend = "-Dpupu.backend.url=$BackendUrl --add-exports=java.desktop/sun.awt=ALL-UNNAMED"
 
     $InstalledDest = Join-Path $Work "installed"
     New-Item -ItemType Directory -Path $InstalledDest -Force | Out-Null

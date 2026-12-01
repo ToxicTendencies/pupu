@@ -794,6 +794,15 @@ class RoomClientController(
     /** Owner: true while at least one viewer wants frames — the capture runs only then. */
     fun pageStreamActive(): Boolean = pagePump.viewers > 0
 
+    /** Owner: true when a frame would go out right now; the capture skips its tick otherwise. */
+    fun pageFrameDue(): Boolean = pagePump.isDue(System.currentTimeMillis())
+
+    /** Owner: current stream fps (what `page_meta` announces to the viewers). */
+    fun pageStreamFps(): Int = pagePump.fps
+
+    /** Owner: how long the platform capture loop waits between ticks. */
+    fun pageStreamIntervalMs(): Long = pagePump.intervalMs
+
     /**
      * Owner: what `page_meta` announces (real size once the capture knows it, fps of the
      * pump). Re-sent immediately when viewers are already waiting for the first frame.
