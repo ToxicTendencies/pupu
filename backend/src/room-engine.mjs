@@ -27,6 +27,8 @@ export function createRoomState({ roomId, owner, atMs, settings = defaultRoomSet
     revision: 1,
     // §123: the active screen share (null = nobody shares); travels in every room snapshot.
     screenShare: null,
+    // §66: the active audio share (null = silent room); same snapshot contract.
+    audioShare: null,
   };
 }
 
@@ -89,6 +91,8 @@ export function decideRoomCommand(state, command, { gracePeriodMs = GRACE_PERIOD
       }];
     case 'share_screen': return decideShareScreen(state, command);
     case 'stop_share_screen': return decideStopShareScreen(state, command);
+    case 'share_audio': return decideShareAudio(state, command);
+    case 'stop_share_audio': return decideStopShareAudio(state, command);
     case 'tick': return decideTick(state, command.atMs, gracePeriodMs);
     default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
   }
@@ -128,6 +132,37 @@ function decideStopShareScreen(state, command) {
     throw new RoomRuleViolation('NOT_ACTIVE_SCREEN_SHARER', 'Not active screen sharer');
   }
   return [{ type: 'screen_share_stopped', participantId: participant.id, atMs: command.atMs }];
+}
+
+/**
+ * §66 audio screen share: the same contract as screen share — the SCREEN_SHARE right (audio
+ * is part of showing, §66 is titled «Аудио screen share»), one active audio share per room,
+ * stop only by its owner. Which sources feed the stream stays the owner's local state.
+ */
+function decideShareAudio(state, command) {
+  const participant = Object.values(state.participants)
+    .find((p) => p.installationId === command.actorInstallationId);
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (!permissionAllowed(state, participant.installationId, 'SCREEN_SHARE')) {
+    throw new RoomRuleViolation('SCREEN_SHARE_REQUIRED', 'Permission denied: SCREEN_SHARE');
+  }
+  if (state.audioShare) throw new RoomRuleViolation('AUDIO_SHARE_ACTIVE', 'Audio share already active');
+  return [{
+    type: 'audio_share_started',
+    participantId: participant.id,
+    audioShareId: command.audioShareId,
+    atMs: command.atMs,
+  }];
+}
+
+function decideStopShareAudio(state, command) {
+  const participant = Object.values(state.participants)
+    .find((p) => p.installationId === command.actorInstallationId);
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  if (state.audioShare?.sharedByInstallationId !== command.actorInstallationId) {
+    throw new RoomRuleViolation('NOT_ACTIVE_AUDIO_SHARER', 'Not active audio sharer');
+  }
+  return [{ type: 'audio_share_stopped', participantId: participant.id, atMs: command.atMs }];
 }
 
 function permissionAllowed(state, installationId, permission) {
@@ -302,11 +337,14 @@ export function applyRoomEvent(state, event) {
       const left = participants[event.participantId];
       delete participants[event.participantId];
       // §123: a sharer taking their device away ends the share — viewers must not wait on a
-      // stream whose owner is gone.
+      // stream whose owner is gone. §66: the same for the audio share.
       const screenShare = left && state.screenShare?.sharedByInstallationId === left.installationId
         ? null
         : state.screenShare;
-      next = { ...state, participants, screenShare };
+      const audioShare = left && state.audioShare?.sharedByInstallationId === left.installationId
+        ? null
+        : state.audioShare;
+      next = { ...state, participants, screenShare, audioShare };
       break;
     }
     case 'participant_reconnecting': {
@@ -326,7 +364,10 @@ export function applyRoomEvent(state, event) {
       const screenShare = banned && state.screenShare?.sharedByInstallationId === banned.installationId
         ? null
         : state.screenShare;
-      next = { ...state, participants, screenShare, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
+      const audioShare = banned && state.audioShare?.sharedByInstallationId === banned.installationId
+        ? null
+        : state.audioShare;
+      next = { ...state, participants, screenShare, audioShare, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
       break;
     }
     case 'installation_unbanned':
@@ -375,6 +416,20 @@ export function applyRoomEvent(state, event) {
     }
     case 'screen_share_stopped':
       next = { ...state, screenShare: null };
+      break;
+    case 'audio_share_started': {
+      const participant = state.participants[event.participantId];
+      next = {
+        ...state,
+        audioShare: {
+          id: event.audioShareId,
+          sharedByInstallationId: participant?.installationId ?? null,
+        },
+      };
+      break;
+    }
+    case 'audio_share_stopped':
+      next = { ...state, audioShare: null };
       break;
     default: throw new Error(`Unknown room event: ${event.type}`);
   }

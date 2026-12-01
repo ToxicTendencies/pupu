@@ -58,6 +58,15 @@ sealed interface RoomCommand {
 
     data class StopShareScreen(val actorInstallationId: InstallationId, val atMs: Long) : RoomCommand
 
+    // §66 audio screen share: same shape as the screen commands, no source type.
+    data class ShareAudio(
+        val actorInstallationId: InstallationId,
+        val audioShareId: String,
+        val atMs: Long,
+    ) : RoomCommand
+
+    data class StopShareAudio(val actorInstallationId: InstallationId, val atMs: Long) : RoomCommand
+
     // Remote control commands
     data class CursorPosition(
         val participantId: ParticipantId,

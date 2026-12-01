@@ -1187,6 +1187,7 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
   // («много зрителей» for §121/§122/§123, and the fan-out sound §66 will need):
   //   'media'  — file windows (§121) and web-source frames (§122) of a playback source
   //   'screen' — screen-share frames (§123)
+  //   'audio'  — the audio-share stream (§66)
   // The peer key is always THE OTHER SIDE's installationId: a viewer keys by the owner it
   // connected to, an owner keys by each viewer that sent an offer. Broadcasts (frame,
   // pageSend) go to every open peer of the channel; point-to-point replies (put) carry the
@@ -1200,7 +1201,8 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
   // outbox       — per peer: control strings written before the channel opened, flushed on open
   var CH = {
     media: { mode: 'file', peers: {}, pending: [] },
-    screen: { mode: 'page', peers: {}, pending: [] }
+    screen: { mode: 'page', peers: {}, pending: [] },
+    audio: { mode: 'page', peers: {}, pending: [] }
   };
   function chOf(name) { return CH[name] ? name : 'media'; }
   function chState(name) { return CH[chOf(name)]; }
@@ -1436,7 +1438,7 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
         }
         st.peers = {};
         st.pending = [];
-        st.mode = names[i] === 'screen' ? 'page' : 'file';
+        st.mode = names[i] === 'media' ? 'file' : 'page';
       }
     },
 

@@ -17,7 +17,9 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -53,6 +55,7 @@ import app.pupu.watch.core.chat.ChatLimits
 import app.pupu.watch.core.chat.ChatMessage
 import app.pupu.watch.core.chat.ChatMessageKind
 import app.pupu.watch.core.invite.RoomLocator
+import app.pupu.watch.core.playback.AudioStreamSpec
 import app.pupu.watch.core.playback.HlsRelay
 import app.pupu.watch.core.playback.PageMask
 import app.pupu.watch.core.playback.PageMaskState
@@ -240,6 +243,15 @@ class MainActivity : Activity() {
     private var pendingShareAtMs: Long? = null
     private var pickingRegion = false
     private var pendingRegionPick = false
+
+    // §66 (plan slice6а): the audio toggles — the microphone now, the other sources with
+    // their own slices. Capture is process-scoped (MicCapture), playback dies with the activity.
+    private lateinit var soundRow: LinearLayout
+    private lateinit var micCheck: CheckBox
+    private lateinit var audioStatusLabel: TextView
+    @Volatile private var micWanted = false
+    private var voiceTrack: AudioTrack? = null
+    private val voiceTrackLock = Any()
     private val pageEncodeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "pupu-page-jpeg").apply { isDaemon = true }
     }
@@ -278,6 +290,10 @@ class MainActivity : Activity() {
         // §123 preview: the sharer sees their own output (Discord-style) — same draw path,
         // the frames come from the local capture instead of the channel.
         controller.onScreenPreview = { jpeg -> handleIncomingScreenFrame(jpeg) }
+        // §66 (slice6а): decoded shared voice goes to the sound track; the microphone
+        // capture lives in MicCapture (process scope, survives rotations).
+        controller.onAudioPcm = { pcm -> playSharedVoice(pcm) }
+        MicCapture.controller = controller
         ScreenShareService.controller = controller
         // Prewarm the shared player WebView (page + YouTube IFrame API) so the first
         // YouTube/RuTube/VK video does not wait for WebView init on the critical path.
@@ -551,6 +567,35 @@ class MainActivity : Activity() {
         root.addView(playbackControlRow)
         root.addView(playbackUrlRow)
         root.addView(shareRow)
+
+        // §66 (plan slice6а): the audio toggles — only the microphone ships in this slice;
+        // «Системный звук»/«Звук приложения» arrive with their own slices and stay honest
+        // until then (§63: as far as the OS allows).
+        soundRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+            addView(TextView(this@MainActivity).apply {
+                text = "Звук:"
+                setTextColor(Color.parseColor(Ui.TEXT))
+            })
+            micCheck = CheckBox(this@MainActivity).apply {
+                text = "Микрофон"
+                setOnCheckedChangeListener { _, checked ->
+                    micWanted = checked
+                    applyMicIntent()
+                    render(controller.state())
+                }
+            }
+            addView(micCheck)
+            audioStatusLabel = TextView(this@MainActivity).apply {
+                setTextColor(Color.parseColor(Ui.TEXT))
+                textSize = 13f
+            }
+            addView(audioStatusLabel)
+        }
+        root.addView(soundRow)
         // Chat sits right under the player (bounded 140dp list + input): messages must be
         // visible without digging through the settings/sections scroll below.
         val chatBlock = LinearLayout(this).apply {
@@ -2174,6 +2219,8 @@ class MainActivity : Activity() {
         val room = state.room
         if (room == null) {
             shareRow.visibility = View.GONE
+            soundRow.visibility = View.GONE
+            MicCapture.stop()
             if (ScreenShareService.active) ScreenShareService.stop(this)
             pendingShareAtMs = null
             pickingRegion = false
@@ -2182,12 +2229,24 @@ class MainActivity : Activity() {
             return
         }
         shareRow.visibility = View.VISIBLE
+        soundRow.visibility = View.VISIBLE
         val share = room.screenShare
         val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
         shareStartButton.isEnabled = share == null
         shareRegionButton.isEnabled = share == null
         shareAppButton.isEnabled = share == null
         shareStopButton.visibility = if (weAreSharer) View.VISIBLE else View.GONE
+
+        // §66 (slice6а): capture only while the room confirms we are the speaker and the
+        // toggle wants the microphone; the toggle locks while someone else speaks.
+        val weAreSpeaker = room.audioShare?.sharedByInstallationId == controller.identity.installationId
+        micCheck.isEnabled = weAreSpeaker || room.audioShare == null
+        if (weAreSpeaker && micWanted) MicCapture.start() else MicCapture.stop()
+        audioStatusLabel.text = when {
+            weAreSpeaker && micWanted -> "Идёт передача: микрофон"
+            room.audioShare != null -> "Звук: у другого участника"
+            else -> " "
+        }
 
         if (weAreSharer) {
             shareStatusLabel.text = shareStatusText(share!!, room)
@@ -2267,6 +2326,65 @@ class MainActivity : Activity() {
         screenCardShown = false
         screenFrameView?.let { it.setImageDrawable(null); it.visibility = View.GONE }
         screenStatusView?.visibility = View.GONE
+    }
+
+    /** §66: the toggle is the intent — on starts our share (unless someone else already
+     *  speaks), off ends ours and the capture with it. The microphone needs its grant first. */
+    private fun applyMicIntent() {
+        val room = controller.state().room ?: return
+        if (micWanted) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
+                return
+            }
+            if (room.audioShare == null) runCatching { controller.startAudioShare() }
+        } else if (room.audioShare?.sharedByInstallationId == controller.identity.installationId) {
+            runCatching { controller.stopAudioShare() }
+            MicCapture.stop()
+        }
+    }
+
+    /** §66 viewer side: decoded PCM into an AudioTrack — created lazily, closed on exit;
+     *  the track's own buffer paces the writes, so the pull chain never carries a clock. */
+    private fun playSharedVoice(pcm: ShortArray) {
+        try {
+            val track = synchronized(voiceTrackLock) {
+                voiceTrack ?: run {
+                    val rate = AudioStreamSpec.SAMPLE_RATE
+                    val channel = AudioFormat.CHANNEL_OUT_MONO
+                    val encoding = AudioFormat.ENCODING_PCM_16BIT
+                    val minBuffer = AudioTrack.getMinBufferSize(rate, channel, encoding)
+                    @Suppress("DEPRECATION")
+                    val opened = AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        rate,
+                        channel,
+                        encoding,
+                        maxOf(minBuffer, pcm.size * 2 * 5),
+                        AudioTrack.MODE_STREAM,
+                    )
+                    opened.play()
+                    voiceTrack = opened
+                    opened
+                }
+            }
+            val bytes = ByteArray(pcm.size * 2)
+            for (i in pcm.indices) {
+                bytes[i * 2] = (pcm[i].toInt() and 0xFF).toByte()
+                bytes[i * 2 + 1] = (pcm[i].toInt() shr 8).toByte()
+            }
+            track.write(bytes, 0, bytes.size)
+        } catch (_: Throwable) {
+            // A device that disappeared must not kill the pull chain; the next frame retries.
+        }
+    }
+
+    private fun closeVoiceTrack() {
+        synchronized(voiceTrackLock) {
+            runCatching { voiceTrack?.stop() }
+            runCatching { voiceTrack?.release() }
+            voiceTrack = null
+        }
     }
 
     private fun shareStatusText(share: app.pupu.watch.core.room.ScreenShareInfo, room: RoomState): String {
@@ -2729,6 +2847,15 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_MICROPHONE) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                if (micWanted) applyMicIntent()
+            } else {
+                micCheck.isChecked = false
+                Toast.makeText(this, "Без доступа к микрофону показ звука невозможен", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         if (requestCode != REQUEST_LAN) return
         val action = lanActionAfterPermission
         lanActionAfterPermission = null
@@ -2767,6 +2894,14 @@ class MainActivity : Activity() {
         controller.onPageFrame = null
         controller.onScreenFrame = null
         controller.onScreenPreview = null
+        controller.onAudioPcm = null
+        if (MicCapture.controller === controller) MicCapture.controller = null
+        closeVoiceTrack()
+        if (!isChangingConfigurations) {
+            // The microphone belongs to the room session, not to this activity instance —
+            // but a real exit must not keep recording.
+            MicCapture.stop()
+        }
         if (ScreenShareService.controller === controller) ScreenShareService.controller = null
         ScreenShareService.listener = null
         siteWebView?.let { web ->
@@ -2823,6 +2958,7 @@ class MainActivity : Activity() {
         private const val REQUEST_NOTIFICATIONS = 1004
         private const val REQUEST_LOCAL_FILE = 1005
         private const val REQUEST_SCREEN_SHARE = 1006
+        private const val REQUEST_MICROPHONE = 1007
 
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
         private const val BUILD_STAMP = "22.10.14"

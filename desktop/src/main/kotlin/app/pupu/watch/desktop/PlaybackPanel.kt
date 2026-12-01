@@ -167,6 +167,21 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     private val shareAppButton = JButton("Приложение")
     private val shareStopButton = JButton("Стоп показа").apply { isVisible = false }
 
+    // §66 (plan slice6а): microphone in, shared voice out. The checkbox is the intent;
+    // capture only runs while the room confirms we are the speaker.
+    private lateinit var soundRow: JPanel
+    private val micCheck = JCheckBox("Микрофон")
+    private val audioStatusLabel = JLabel(" ", JLabel.LEFT).apply {
+        foreground = Ui.onVideo
+        font = font.deriveFont(Font.PLAIN, 13f)
+    }
+    @Volatile private var micWanted = false
+    private var soundRowShown = false
+    private val voiceOutput = VoiceOutput()
+    private val micCapture = MicCapture(controller) { message ->
+        SwingUtilities.invokeLater { if (!shutdownDone) audioStatusLabel.text = message }
+    }
+
     init {
         // The page stays a dumb pipe: the controller owns the channel, the engine only carries
         // the JSON in both directions.
@@ -222,6 +237,9 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
                 SwingUtilities.invokeLater { if (!shutdownDone) renderSharePreview(image) }
             }
         }
+        // §66 (slice6а): decoded shared voice straight to the sound line; the line's own
+        // buffer paces the writes, so the pull chain never carries a clock.
+        controller.onAudioPcm = { pcm -> voiceOutput.write(pcm) }
     }
     private val videoCards = CardLayout()
     /** Viewer of a foreign page: the received frames are drawn here (§122, plan slice 4). */
@@ -651,6 +669,24 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         shareRow.isVisible = false
         bodyPanel.add(shareRow)
 
+        // §66 (plan slice6а): the audio toggles. Only the microphone ships in this slice —
+        // «Системный звук»/«Звук приложения» arrive with their own slices and stay honest
+        // until then (§63: as far as the OS allows).
+        soundRow = JPanel(BorderLayout(6, 0)).apply {
+            add(JLabel("Звук:"), BorderLayout.WEST)
+            add(JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
+                add(micCheck)
+                add(audioStatusLabel)
+            }, BorderLayout.CENTER)
+        }
+        micCheck.addActionListener {
+            micWanted = micCheck.isSelected
+            applyMicIntent()
+            renderShareState(controller.state())
+        }
+        soundRow.isVisible = false
+        bodyPanel.add(soundRow)
+
         // Viewer-local player settings (§119): subtitles and their look.
         bodyPanel.add(JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
             add(subtitlesButton)
@@ -758,6 +794,9 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         runCatching { controller.onPageFrame = null }
         runCatching { controller.onScreenFrame = null }
         runCatching { controller.onScreenPreview = null }
+        runCatching { controller.onAudioPcm = null }
+        micCapture.stop()
+        voiceOutput.close()
         runCatching { screenSharer.shutdown() }
         runCatching { browserEngine.shutdown() }
         runCatching { youtubeResolverExecutor.shutdownNow() }
@@ -1199,14 +1238,28 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             screenSharer.stop()
             pendingShareSurface = null
             stoppingShare = false
+            micCapture.stop()
             setShareRowVisible(false)
+            setSoundRowVisible(false)
             setSharePreviewVisible(false)
             return
         }
         setShareRowVisible(true)
+        setSoundRowVisible(true)
         val share = room.screenShare
         val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
         setSharePreviewVisible(weAreSharer)
+
+        // §66 (slice6а): capture runs only while the room confirms we are the speaker and
+        // the toggle still wants the microphone; the toggle locks while someone else speaks.
+        val weAreSpeaker = room.audioShare?.sharedByInstallationId == controller.identity.installationId
+        micCheck.isEnabled = weAreSpeaker || room.audioShare == null
+        if (weAreSpeaker && micWanted) micCapture.start() else micCapture.stop()
+        audioStatusLabel.text = when {
+            weAreSpeaker && micWanted -> "Идёт передача: микрофон"
+            room.audioShare != null -> "Звук: у другого участника"
+            else -> " "
+        }
         shareScreenButton.isEnabled = share == null
         shareRegionButton.isEnabled = share == null
         shareAppButton.isEnabled = share == null
@@ -1317,6 +1370,26 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         if (!visible) sharePreviewView.icon = null
         shareRow.revalidate()
         shareRow.repaint()
+    }
+
+    private fun setSoundRowVisible(visible: Boolean) {
+        if (soundRowShown == visible) return
+        soundRowShown = visible
+        soundRow.isVisible = visible
+        soundRow.revalidate()
+        soundRow.repaint()
+    }
+
+    /** §66: the toggle is the intent — on starts our share (unless someone else already
+     *  speaks), off ends ours and the capture with it. */
+    private fun applyMicIntent() {
+        val room = controller.state().room ?: return
+        if (micWanted) {
+            if (room.audioShare == null) runCatching { controller.startAudioShare() }
+        } else if (room.audioShare?.sharedByInstallationId == controller.identity.installationId) {
+            runCatching { controller.stopAudioShare() }
+            micCapture.stop()
+        }
     }
 
     /**

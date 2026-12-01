@@ -12,6 +12,12 @@ import app.pupu.watch.core.invite.RoomLocator
 import app.pupu.watch.core.network.*
 import app.pupu.watch.core.network.lan.*
 import app.pupu.watch.core.network.json.Json
+import app.pupu.watch.core.playback.AudioDecoder
+import app.pupu.watch.core.playback.AudioEncoder
+import app.pupu.watch.core.playback.AudioFrameWire
+import app.pupu.watch.core.playback.AudioJitter
+import app.pupu.watch.core.playback.AudioStreamGate
+import app.pupu.watch.core.playback.AudioStreamSpec
 import app.pupu.watch.core.playback.LocalFileShare
 import app.pupu.watch.core.playback.LOCAL_FILE_PATH_PREFIX
 import app.pupu.watch.core.playback.LocalMediaServer
@@ -110,6 +116,7 @@ data class ClientUiState(
     val chatMessages: List<ChatMessage> = emptyList(),
     val playback: PlaybackState? = null,
     val screenShareActive: Boolean = false,
+    val audioShareActive: Boolean = false,
     val remoteControllerId: String? = null,
     val remoteControlsLocal: Boolean = false,
     val error: String? = null,
@@ -602,6 +609,7 @@ class RoomClientController(
         teardownP2pViewer()
         teardownPageViewer()
         teardownScreenViewer()
+        teardownAudioViewer()
         runCatching { p2pViewerCache?.clear() }
         p2pViewerCache = null
         synchronized(localMediaLock) {
@@ -702,10 +710,12 @@ class RoomClientController(
             // or a late closed after page_off must not move the other viewers' pump.
             "page_on" -> when (channel) {
                 P2P_CHANNEL_SCREEN -> attachViewer(screenAttachedPeers, screenPump, message["peer"] as? String) // no page_meta for a screen
+                P2P_CHANNEL_AUDIO -> attachViewer(audioAttachedPeers, audioGate, message["peer"] as? String) // no page_meta for audio
                 else -> if (attachViewer(pageAttachedPeers, pagePump, message["peer"] as? String)) sendPageMeta()
             }
             "page_off" -> when (channel) {
                 P2P_CHANNEL_SCREEN -> detachViewer(screenAttachedPeers, screenPump, message["peer"] as? String)
+                P2P_CHANNEL_AUDIO -> detachViewer(audioAttachedPeers, audioGate, message["peer"] as? String)
                 else -> detachViewer(pageAttachedPeers, pagePump, message["peer"] as? String)
             }
             "page_ack" -> {
@@ -730,6 +740,7 @@ class RoomClientController(
             // active viewer reconnect (bounded backoff, reset once the channel is open again).
             "open" -> when (channel) {
                 P2P_CHANNEL_SCREEN -> screenViewerAttempt = 0
+                P2P_CHANNEL_AUDIO -> audioViewerAttempt = 0
                 else -> pageViewerAttempt = 0
             }
             "closed" -> handleChannelClosed(channel, message["peer"] as? String)
@@ -741,6 +752,12 @@ class RoomClientController(
     /** Viewer: decode one wire message, reassemble it and confirm receipt on the same channel. */
     private fun handleFrame(channel: String, b64: String) {
         val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return
+        // §66: audio packets share the channel plumbing but carry their own type byte —
+        // they go to the jitter buffer, never through the frame-stream reassembly.
+        if (bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == AudioFrameWire.TYPE_AUDIO) {
+            AudioFrameWire.decode(bytes)?.let { audioJitter.accept(it.seq, it.packet) }
+            return
+        }
         val chunk = PageFrameWire.decode(bytes) ?: return
         val inbox = if (channel == P2P_CHANNEL_SCREEN) screenInbox else pageInbox
         val result = inbox.accept(chunk)
@@ -767,6 +784,14 @@ class RoomClientController(
      * side this is the channel death that triggers the reconnect.
      */
     private fun handleChannelClosed(channel: String, peer: String?) {
+        if (channel == P2P_CHANNEL_AUDIO) {
+            detachViewer(audioAttachedPeers, audioGate, peer)
+            if (audioViewerShare != null && audioViewerOn) {
+                audioViewerOn = false
+                scheduleAudioReconnect()
+            }
+            return
+        }
         if (channel == P2P_CHANNEL_SCREEN) {
             detachViewer(screenAttachedPeers, screenPump, peer)
             if (screenViewerShare != null && screenViewerOn) {
@@ -798,6 +823,17 @@ class RoomClientController(
     private fun detachViewer(peers: MutableSet<String>, pump: PageFramePump, peer: String?): Boolean {
         if (peer != null && !peers.remove(peer)) return false
         return pump.viewerDetached()
+    }
+
+    /** §66: the audio gate counts exactly like the pumps — same idempotency rules. */
+    private fun attachViewer(peers: MutableSet<String>, gate: AudioStreamGate, peer: String?): Boolean {
+        if (peer != null && !peers.add(peer)) return false
+        return gate.viewerAttached()
+    }
+
+    private fun detachViewer(peers: MutableSet<String>, gate: AudioStreamGate, peer: String?): Boolean {
+        if (peer != null && !peers.remove(peer)) return false
+        return gate.viewerDetached()
     }
 
     /**
@@ -942,6 +978,162 @@ class RoomClientController(
         pageScheduler.schedule({
             if (screenViewerShare?.id == share.id && !screenViewerOn) startScreenViewer(share)
         }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    // --- audio share (§66) --------------------------------------------------------------
+    // Same snapshot-driven attach as the screen stream, on its own 'audio' channel, but a
+    // clock-paced stream instead of an acked one: packets are tiny, ordered and late audio
+    // is worthless — a lost acknowledgement must never stall playback (see AudioFrameWire).
+
+    private val audioGate = AudioStreamGate()
+    private val audioJitter = AudioJitter()
+    private val audioEncoder = AudioEncoder()
+    private val audioDecoder = AudioDecoder()
+    private val audioAttachedPeers = ConcurrentHashMap.newKeySet<String>()
+    private val audioPullLock = Any()
+    private var audioPullRunning = false
+
+    /** Decoded PCM (20 ms, mono48 kHz) for the platform to play — viewer side. */
+    @Volatile var onAudioPcm: ((ShortArray) -> Unit)? = null
+
+    @Volatile private var audioViewerShare: AudioShareInfo? = null
+    @Volatile private var audioViewerOn = false
+    @Volatile private var audioViewerAttempt = 0
+    @Volatile private var audioSeq = 0
+
+    /** When `stopAudioShare` last went out — dedupes the several callers of one stop. */
+    private val lastStopAudioShareAtMs = AtomicLong(0)
+
+    /**
+     * Called for every room snapshot: opens the audio channel when someone else speaks and
+     * closes it when the share ends (stop, the speaker left, the room went away). Only
+     * internet rooms get a channel — the `p2p_*` signalling exists only there.
+     */
+    internal fun onRoomAudioShareChanged(room: RoomState) {
+        val share = room.audioShare
+        publish { it.copy(audioShareActive = share != null) }
+        val weAreSpeaker = share?.sharedByInstallationId == identity.installationId
+        if (share != null && !weAreSpeaker && state().activeTransport == ActiveTransport.INTERNET) {
+            startAudioViewer(share)
+        } else if (audioViewerShare != null) {
+            teardownAudioViewer()
+        }
+    }
+
+    internal fun startAudioViewer(share: AudioShareInfo) {
+        if (audioViewerShare?.id == share.id && audioViewerOn) return
+        if (audioViewerShare?.id != share.id) {
+            teardownAudioViewer()
+            audioViewerShare = share
+            audioViewerAttempt = 0
+            audioJitter.reset()
+        }
+        val sink = p2pPageSink
+        sink?.pageMode(true, P2P_CHANNEL_AUDIO)
+        sink?.connect(share.sharedByInstallationId.value, share.id, P2P_CHANNEL_AUDIO)
+        // The relay resolves the id against the room's active audio share (§66).
+        if (state().activeTransport == ActiveTransport.INTERNET) runCatching { sendP2pWant(share.id) }
+        sink?.pageSend(PAGE_ON_JSON, P2P_CHANNEL_AUDIO)
+        audioViewerOn = true
+        startAudioPullChain()
+    }
+
+    internal fun teardownAudioViewer() {
+        if (audioViewerShare == null) return
+        audioViewerShare = null
+        audioViewerOn = false
+        audioViewerAttempt = 0
+        audioJitter.reset()
+        val sink = p2pPageSink ?: return
+        runCatching { sink.pageSend(PAGE_OFF_JSON, P2P_CHANNEL_AUDIO) }
+        runCatching { sink.pageMode(false, P2P_CHANNEL_AUDIO) }
+        runCatching { sink.closeChannel(P2P_CHANNEL_AUDIO) }
+    }
+
+    /** Re-open an audio channel that died under us; backoff grows until `open` resets it. */
+    private fun scheduleAudioReconnect() {
+        val share = audioViewerShare ?: return
+        val attempt = audioViewerAttempt++
+        val delayMs = when (attempt) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 4_000L
+            3 -> 8_000L
+            else -> 15_000L
+        }
+        pageScheduler.schedule({
+            if (audioViewerShare?.id == share.id && !audioViewerOn) startAudioViewer(share)
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    /** The20 ms playback timeline: one chain per attachment, started by [startAudioViewer]. */
+    private fun startAudioPullChain() {
+        synchronized(audioPullLock) {
+            if (audioPullRunning) return
+            audioPullRunning = true
+        }
+        scheduleAudioPull()
+    }
+
+    private fun scheduleAudioPull(delayMs: Long = AudioStreamSpec.INTERVAL_MS) {
+        pageScheduler.schedule({
+            runCatching { pullAudioFrame() }
+            if (audioViewerShare != null && audioViewerOn) {
+                scheduleAudioPull()
+            } else {
+                synchronized(audioPullLock) { audioPullRunning = false }
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    /** One slot of the timeline: the next packet, or concealment when it never arrived. */
+    private fun pullAudioFrame() {
+        if (audioViewerShare == null) return
+        val packet = audioJitter.pull()
+        // Before the buffer starts there is nothing to say — no silence-padding either.
+        if (packet == null && !audioJitter.isStarted) return
+        onAudioPcm?.invoke(audioDecoder.decode(packet))
+    }
+
+    /** Owner: true while at least one viewer wants audio. */
+    fun audioStreamActive(): Boolean = audioGate.viewers > 0
+
+    /** Owner: true when the next captured frame may go out right now. */
+    fun audioFrameDue(): Boolean = audioGate.isDue(System.currentTimeMillis())
+
+    /**
+     * Owner: one captured frame (960 mono samples) → Opus → every attached audio peer
+     * (§66). Returns false when nobody listens or the20 ms slot is not ripe.
+     */
+    fun audioFrameReady(pcm: ShortArray): Boolean {
+        val sink = p2pPageSink ?: return false
+        if (!audioGate.claim(System.currentTimeMillis())) return false
+        val packet = audioEncoder.encode(pcm) ?: return false
+        val seq = audioSeq
+        audioSeq = (audioSeq + 1) % AudioFrameWire.SEQ_MODULO
+        val message = AudioFrameWire.encode(seq, packet)
+        runCatching { sink.frame(Base64.getEncoder().encodeToString(message), P2P_CHANNEL_AUDIO) }
+        return true
+    }
+
+    /** Publishes this device's microphone/sources to the room (§66). */
+    fun startAudioShare() {
+        lastStopAudioShareAtMs.set(0)
+        val audioShareId = "as_${UUID.randomUUID()}"
+        sendRoomCommand(mapOf(
+            "type" to "share_audio",
+            "installationId" to identity.installationId.value,
+            "audioShareId" to audioShareId,
+        ))
+    }
+
+    /** Stops this device's audio share — idempotent like [stopScreenShare] (§66). */
+    fun stopAudioShare() {
+        if (state().room?.audioShare?.sharedByInstallationId != identity.installationId) return
+        val now = System.currentTimeMillis()
+        val previous = lastStopAudioShareAtMs.get()
+        if (now - previous < STOP_SHARE_DEDUPE_MS || !lastStopAudioShareAtMs.compareAndSet(previous, now)) return
+        sendRoomCommand(mapOf("type" to "stop_share_audio", "installationId" to identity.installationId.value))
     }
 
     /** Owner (sharer): true while at least one viewer wants screen frames. */
@@ -1632,8 +1824,9 @@ class RoomClientController(
         refreshPendingIfAdmin(room)
         // The snapshot is the single source of truth for §123: every mutation and every
         // join/resume re-runs the screen-share attach/detach decision (and publishes the
-        // derived screenShareActive flag).
+        // derived screenShareActive flag). §66 rides the same rule for the audio share.
         onRoomScreenShareChanged(room)
+        onRoomAudioShareChanged(room)
     }
 
     private fun publishPlayback(playback: PlaybackState?) {
@@ -1758,6 +1951,7 @@ private const val MAX_P2P_WINDOW_BYTES = 128L * 1024
 /** Direct channels of the player page: playback media (§121/§122) and screen share (§123). */
 const val P2P_CHANNEL_MEDIA = Protocol.P2P_CHANNEL_MEDIA
 const val P2P_CHANNEL_SCREEN = Protocol.P2P_CHANNEL_SCREEN
+const val P2P_CHANNEL_AUDIO = Protocol.P2P_CHANNEL_AUDIO
 
 /** §122: control strings of the frame stream, sent verbatim over the direct channel. */
 private const val PAGE_ON_JSON = """{"t":"page_on"}"""

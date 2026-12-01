@@ -586,8 +586,9 @@ export class ConnectionHub {
       if (!fileId) throw new RoomRuleViolation('BAD_REQUEST', 'fileId is required');
       const source = this.#playbackFor(roomId).snapshot().source;
       // A local file streams under its descriptor id, a page source under its source id
-      // (master-spec §122) and a screen share under its screenShareId (§123) — all three
-      // are served directly by the owner, never by the server.
+      // (master-spec §122), a screen share under its screenShareId (§123) and an audio
+      // share under its audioShareId (§66) — all four are served directly by the owner,
+      // never by the server.
       const playbackMatch = source !== null && (
         (source.localFile !== null && source.localFile !== undefined && source.localFile.fileId === fileId) ||
         source.id === fileId
@@ -595,10 +596,15 @@ export class ConnectionHub {
       const screenShare = state.screenShare;
       const screenMatch = Boolean(screenShare?.id) && screenShare.id === fileId &&
         Boolean(screenShare.sharedByInstallationId);
-      if (!playbackMatch && !screenMatch) {
+      const audioShare = state.audioShare;
+      const audioMatch = Boolean(audioShare?.id) && audioShare.id === fileId &&
+        Boolean(audioShare.sharedByInstallationId);
+      if (!playbackMatch && !screenMatch && !audioMatch) {
         throw new RoomRuleViolation('SOURCE_REQUIRED', 'No such local file source in this room');
       }
-      targetInstallationId = playbackMatch ? source.ownerInstallationId : screenShare.sharedByInstallationId;
+      targetInstallationId = playbackMatch
+        ? source.ownerInstallationId
+        : (screenMatch ? screenShare.sharedByInstallationId : audioShare.sharedByInstallationId);
     } else {
       targetInstallationId = typeof payload.toInstallationId === 'string' ? payload.toInstallationId.trim() : '';
       if (!targetInstallationId) throw new RoomRuleViolation('BAD_REQUEST', 'toInstallationId is required');

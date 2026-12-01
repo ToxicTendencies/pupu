@@ -82,6 +82,8 @@ class RoomEngine(
             is RoomCommand.Tick -> decideTick(state, command.atMs)
             is RoomCommand.ShareScreen -> decideShareScreen(state, command)
             is RoomCommand.StopShareScreen -> decideStopShareScreen(state, command)
+            is RoomCommand.ShareAudio -> decideShareAudio(state, command)
+            is RoomCommand.StopShareAudio -> decideStopShareAudio(state, command)
             is RoomCommand.CursorPosition -> decideCursor(state, command)
             is RoomCommand.MouseClick -> decideMouseClick(state, command)
             is RoomCommand.KeyboardInput -> decideKeyboardInput(state, command)
@@ -114,6 +116,32 @@ class RoomEngine(
             throw RoomRuleViolation("Not active screen sharer")
         }
         return listOf(RoomEvent.ScreenShareStopped(participant.id))
+    }
+
+    /**
+     * §66 audio screen share: the same contract as screen share — the SCREEN_SHARE right
+     * (audio is part of showing), one active audio share per room, stop only by its owner.
+     * Which sources feed the stream stays the owner's local state.
+     */
+    private fun decideShareAudio(state: RoomState, command: RoomCommand.ShareAudio): List<RoomEvent> {
+        val participant = state.participants.values.firstOrNull { it.installationId == command.actorInstallationId }
+            ?: throw RoomRuleViolation("Participant not found")
+        if (!state.permissions.isAllowed(participant.installationId, app.pupu.watch.core.rights.Permission.SCREEN_SHARE)) {
+            throw RoomRuleViolation("Permission denied: SCREEN_SHARE")
+        }
+        if (state.audioShare != null) {
+            throw RoomRuleViolation("Audio share already active")
+        }
+        return listOf(RoomEvent.AudioShareStarted(participant.id, command.audioShareId))
+    }
+
+    private fun decideStopShareAudio(state: RoomState, command: RoomCommand.StopShareAudio): List<RoomEvent> {
+        val participant = state.participants.values.firstOrNull { it.installationId == command.actorInstallationId }
+            ?: throw RoomRuleViolation("Participant not found")
+        if (state.audioShare?.sharedByInstallationId != command.actorInstallationId) {
+            throw RoomRuleViolation("Not active audio sharer")
+        }
+        return listOf(RoomEvent.AudioShareStopped(participant.id))
     }
 
     private fun decideCursor(state: RoomState, command: RoomCommand.CursorPosition): List<RoomEvent> {
@@ -327,11 +355,17 @@ class RoomEngine(
                 state.copy(
                     participants = state.participants - event.participantId,
                     // A sharer taking their device away ends the share: viewers must not wait
-                    // on a stream whose owner is gone (§123 «корректное завершение»).
+                    // on a stream whose owner is gone (§123 «корректное завершение»). §66:
+                    // the same for the audio share.
                     screenShare = if (left != null && state.screenShare?.sharedByInstallationId == left.installationId) {
                         null
                     } else {
                         state.screenShare
+                    },
+                    audioShare = if (left != null && state.audioShare?.sharedByInstallationId == left.installationId) {
+                        null
+                    } else {
+                        state.audioShare
                     },
                 )
             }
@@ -393,6 +427,15 @@ class RoomEngine(
             is RoomEvent.ScreenShareStopped -> state.copy(
                 screenShare = null,
                 remoteControlParticipantId = null,
+            )
+            is RoomEvent.AudioShareStarted -> state.copy(
+                audioShare = AudioShareInfo(
+                    id = event.audioShareId,
+                    sharedByInstallationId = state.participants.getValue(event.participantId).installationId,
+                ),
+            )
+            is RoomEvent.AudioShareStopped -> state.copy(
+                audioShare = null,
             )
             is RoomEvent.CursorPositionChanged -> state.copy()
             is RoomEvent.MouseClickEvent -> state.copy()

@@ -14,6 +14,7 @@ import app.pupu.watch.core.room.RoomSettings
 import app.pupu.watch.core.room.RoomVisibility
 import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.room.RoomState
+import app.pupu.watch.core.room.AudioShareInfo
 import app.pupu.watch.core.room.ScreenShareInfo
 import app.pupu.watch.core.source.ContentSource
 import app.pupu.watch.core.source.SourceState
@@ -66,6 +67,13 @@ object RoomWireCodec {
                 "id" to share.id,
                 "sourceType" to share.sourceType.name,
                 "sourceId" to share.sourceId?.value,
+                "sharedByInstallationId" to share.sharedByInstallationId.value,
+            )
+        },
+        // §66: who is speaking right now; null (or absent, for older peers) means silent.
+        "audioShare" to value.audioShare?.let { share ->
+            linkedMapOf(
+                "id" to share.id,
                 "sharedByInstallationId" to share.sharedByInstallationId.value,
             )
         },
@@ -142,6 +150,13 @@ object RoomWireCodec {
                     id = share.string("id"),
                     sourceType = SourceType.valueOf(share.string("sourceType")),
                     sourceId = share.optionalString("sourceId")?.let(::SourceId),
+                    sharedByInstallationId = InstallationId(share.string("sharedByInstallationId")),
+                )
+            },
+            audioShare = value["audioShare"]?.let { raw ->
+                val share = raw.asObject("audioShare")
+                AudioShareInfo(
+                    id = share.string("id"),
                     sharedByInstallationId = InstallationId(share.string("sharedByInstallationId")),
                 )
             },

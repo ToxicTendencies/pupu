@@ -44,6 +44,16 @@ object RoomCommandWireCodec {
             actorInstallationId = InstallationId(command.string("installationId")),
             atMs = atMs,
         )
+        // §66: audio screen share — same wire shape as the screen commands, no source type.
+        "share_audio" -> RoomCommand.ShareAudio(
+            actorInstallationId = InstallationId(command.string("installationId")),
+            audioShareId = command.string("audioShareId"),
+            atMs = atMs,
+        )
+        "stop_share_audio" -> RoomCommand.StopShareAudio(
+            actorInstallationId = InstallationId(command.string("installationId")),
+            atMs = atMs,
+        )
         else -> throw WireFormatException("Unsupported room command: $type")
     }
 }

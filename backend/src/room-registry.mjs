@@ -422,6 +422,15 @@ function normalizeClientCommand(command, actorInstallationId, atMs) {
       atMs,
     };
     case 'stop_share_screen': return { type: 'stop_share_screen', actorInstallationId, atMs };
+    // §66: audio screen share — same shape as screen share, no source type: which sources
+    // are live (microphone / system / application) is the owner's local concern.
+    case 'share_audio': return {
+      type: 'share_audio',
+      actorInstallationId,
+      audioShareId: requireString(command.audioShareId),
+      atMs,
+    };
+    case 'stop_share_audio': return { type: 'stop_share_audio', actorInstallationId, atMs };
     default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
   }
 }

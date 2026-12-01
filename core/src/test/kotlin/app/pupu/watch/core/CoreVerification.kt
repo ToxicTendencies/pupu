@@ -343,6 +343,9 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("screen: { mode: 'page', peers: {}")) {
         "the page must keep a separate screen channel with its own peer map"
     }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("audio: { mode: 'page', peers: {}")) {
+        "the page must keep the audio channel (§66) with its own peer map"
+    }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("function peerOf(name, id)")) {
         "peers must be addressed by the other side's installationId"
     }

@@ -37,10 +37,12 @@ object Protocol {
     const val FEATURE_WEB_SOURCE = "web-source-v1"
 
     /**
-     * Named DataChannels of the player page (§121–§123): `media` carries file windows and
-     * web-source frames, `screen` carries screen-share frames. Signalling messages tag their
-     * channel with `ch` so the receiving page applies them to the right peer.
+     * Named DataChannels of the player page (§121–§123, §66): `media` carries file windows
+     * and web-source frames, `screen` carries screen-share frames, `audio` carries the
+     * audio-share stream. Signalling messages tag their channel with `ch` so the receiving
+     * page applies them to the right peer.
      */
     const val P2P_CHANNEL_MEDIA = "media"
     const val P2P_CHANNEL_SCREEN = "screen"
+    const val P2P_CHANNEL_AUDIO = "audio"
 }

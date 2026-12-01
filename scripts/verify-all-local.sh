@@ -28,6 +28,7 @@ java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientPreferencesVerificationK
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.P2pPageRoutingVerificationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.PageFrameStreamVerificationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.ScreenShareStreamVerificationKt
+java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.AudioStreamVerificationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVerificationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientAdmissionIntegrationKt
 java -cp "$KOTLIN_TEST_JAR" app.pupu.watch.core.LanHostMigrationIntegrationKt

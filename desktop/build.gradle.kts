@@ -56,6 +56,15 @@ tasks.register<JavaExec>("probeScreenCapture") {
     args(providers.gradleProperty("probeSeconds").orElse("8").get())
 }
 
+// Live §66 probe: microphone cadence, level and encoded packet size (docs/SCREEN-SHARE-PLAN.md).
+tasks.register<JavaExec>("probeMicCapture") {
+    group = "verification"
+    description = "Reads the microphone for N seconds; reports fps, RMS level and Opus packet size."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("app.pupu.watch.desktop.MicCaptureProbeKt")
+    args(providers.gradleProperty("probeSeconds").orElse("5").get())
+}
+
 
 tasks.register<Jar>("fatJar") {
     group = "distribution"

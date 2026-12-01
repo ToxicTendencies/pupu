@@ -31,6 +31,13 @@ data class ScreenShareInfo(
     val sharedByInstallationId: InstallationId,
 )
 
+/** An active audio share (master-spec §66): same contract as [ScreenShareInfo] without a
+ *  source type — which sources feed the stream is the owner's local concern. */
+data class AudioShareInfo(
+    val id: String,
+    val sharedByInstallationId: InstallationId,
+)
+
 data class RoomState(
     val id: RoomId,
     val lifecycle: RoomLifecycle,
@@ -45,6 +52,8 @@ data class RoomState(
     val createdAtMs: Long,
     val revision: Long = 0,
     val screenShare: ScreenShareInfo? = null,
+    /** §66: the active audio share (null = silent room); same snapshot contract. */
+    val audioShare: AudioShareInfo? = null,
     val remoteControlParticipantId: ParticipantId? = null,
 ) {
     /** Derived from [screenShare] — one source of truth for the active sharer. */

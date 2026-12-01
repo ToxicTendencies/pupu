@@ -333,6 +333,26 @@ assert.equal(only(v2, 'page_frame').length, 1, 'v2 must keep receiving after v1 
 const state = JSON.parse(owner.PupuP2P.state());
 assert(state.screen && state.screen.peers && state.screen.peers.i_v2,
     'owner state must list its screen peers, got ' + owner.PupuP2P.state());
+
+// 8. The audio channel (§66) rides the same map: one viewer attaches on 'audio' and its
+//    frames arrive there — and only there (v2 never attached to audio).
+v1.PupuP2P.pageMode(true, 'audio');
+assert.equal(v1.PupuP2P.connect('i_owner', 'as-1', 'audio'), true);
+await settle();
+owner.host.length = 0;
+v1.host.length = 0;
+v2.host.length = 0;
+const audioPacket = Buffer.from('opus-packet-bytes').toString('base64');
+assert.equal(owner.PupuP2P.frame(audioPacket, 'audio'), true, 'the audio channel must accept frames');
+await settle();
+const audioFrames = v1.host.filter((e) => e.t === 'page_frame' && e.ch === 'audio');
+assert.equal(audioFrames.length, 1, 'the audio frame must reach the audio viewer');
+assert.equal(audioFrames[0].b64, audioPacket, 'the audio bytes must arrive intact');
+assert.equal(v2.host.filter((e) => e.t === 'page_frame' && e.ch === 'audio').length, 0,
+    'audio must not leak to a viewer that never attached to it');
+assert.equal(v2.host.filter((e) => e.t === 'page_frame').length, 0,
+    'nor to any other channel of v2');
+
 for (const device of [owner, v1, v2]) {
     assert.equal(device.failed.length, 0,
         device.id + ' must not report failures: ' + JSON.stringify(device.failed));

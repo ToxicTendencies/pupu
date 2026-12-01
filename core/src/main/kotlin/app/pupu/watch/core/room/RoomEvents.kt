@@ -47,6 +47,14 @@ sealed interface RoomEvent {
 
     data class ScreenShareStopped(val participantId: ParticipantId) : RoomEvent
 
+    // §66 audio share events
+    data class AudioShareStarted(
+        val participantId: ParticipantId,
+        val audioShareId: String,
+    ) : RoomEvent
+
+    data class AudioShareStopped(val participantId: ParticipantId) : RoomEvent
+
     // Remote control events
     data class CursorPositionChanged(
         val participantId: ParticipantId,
