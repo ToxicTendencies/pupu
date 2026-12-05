@@ -143,6 +143,11 @@ class LanRoomClient(
         "roomId" to roomId.value, "kind" to "text", "text" to text,
     ))
 
+    /** §126 (разрез 2): the LAN host validates and echoes it — never stored (§77). */
+    fun sendReaction(roomId: RoomId, emoji: String) = send("reaction", mapOf(
+        "roomId" to roomId.value, "emoji" to emoji,
+    ))
+
     fun sendChatImage(roomId: RoomId, imageUrl: String, width: Int? = null, height: Int? = null) = send("chat_send", buildMap {
         put("roomId", roomId.value)
         put("kind", "image")

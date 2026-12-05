@@ -15,7 +15,11 @@ import app.pupu.watch.core.room.RoomVisibility
 import app.pupu.watch.core.room.RoomAccessMode
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.AudioShareInfo
+import app.pupu.watch.core.room.PlaybackStreamInfo
+import app.pupu.watch.core.room.PlaybackStreamSource
 import app.pupu.watch.core.room.ScreenShareInfo
+import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRules
 import app.pupu.watch.core.source.ContentSource
 import app.pupu.watch.core.source.SourceState
 import app.pupu.watch.core.source.SourceType
@@ -75,6 +79,27 @@ object RoomWireCodec {
             linkedMapOf(
                 "id" to share.id,
                 "sharedByInstallationId" to share.sharedByInstallationId.value,
+            )
+        },
+        // §124 multi-view: secondary playback streams; absent (older peers) means none.
+        "playbackStreams" to value.playbackStreams.mapValues { (_, stream) ->
+            linkedMapOf(
+                "source" to linkedMapOf(
+                    "url" to stream.source.url,
+                    "title" to stream.source.title,
+                    "render" to stream.source.render.name,
+                    "localFile" to stream.source.localFile?.let { share ->
+                        linkedMapOf<String, Any?>(
+                            "fileId" to share.fileId,
+                            "name" to share.name,
+                            "sizeBytes" to share.sizeBytes,
+                            "mime" to share.mime,
+                        )
+                    },
+                ),
+                "playing" to stream.playing,
+                "positionMs" to stream.positionMs,
+                "ownerInstallationId" to stream.ownerInstallationId.value,
             )
         },
     )
@@ -160,6 +185,32 @@ object RoomWireCodec {
                     sharedByInstallationId = InstallationId(share.string("sharedByInstallationId")),
                 )
             },
+            // §124: absent key (older backend) reads as an empty map — no streams.
+            playbackStreams = value["playbackStreams"]?.let { raw ->
+                raw.asObject("playbackStreams").map { (sourceId, rawStream) ->
+                    val stream = rawStream.asObject("playback stream")
+                    val source = stream.obj("source")
+                    sourceId to PlaybackStreamInfo(
+                        source = PlaybackStreamSource(
+                            url = source.string("url"),
+                            title = source.optionalString("title"),
+                            render = PlaybackRules.validateRender(source["render"]),
+                            localFile = source["localFile"]?.let { rawFile ->
+                                val file = rawFile.asObject("localFile")
+                                LocalFileShare(
+                                    fileId = file.string("fileId"),
+                                    name = file.string("name"),
+                                    sizeBytes = file.long("sizeBytes"),
+                                    mime = file.string("mime"),
+                                )
+                            },
+                        ),
+                        playing = stream.boolean("playing"),
+                        positionMs = stream.long("positionMs"),
+                        ownerInstallationId = InstallationId(stream.string("ownerInstallationId")),
+                    )
+                }.toMap()
+            } ?: emptyMap(),
         )
     }
 }

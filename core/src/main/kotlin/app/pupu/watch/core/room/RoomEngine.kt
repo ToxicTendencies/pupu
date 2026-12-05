@@ -3,6 +3,11 @@ package app.pupu.watch.core.room
 import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.RoomId
+import app.pupu.watch.core.playback.PlaybackLimits
+import app.pupu.watch.core.playback.PlaybackRuleViolation
+import app.pupu.watch.core.playback.PlaybackRules
+import app.pupu.watch.core.rights.Permission
+import java.util.UUID
 
 class RoomRuleViolation(message: String) : IllegalStateException(message)
 
@@ -84,6 +89,8 @@ class RoomEngine(
             is RoomCommand.StopShareScreen -> decideStopShareScreen(state, command)
             is RoomCommand.ShareAudio -> decideShareAudio(state, command)
             is RoomCommand.StopShareAudio -> decideStopShareAudio(state, command)
+            is RoomCommand.PlaybackStreamStart -> decidePlaybackStreamStart(state, command)
+            is RoomCommand.PlaybackStreamStop -> decidePlaybackStreamStop(state, command)
             is RoomCommand.CursorPosition -> decideCursor(state, command)
             is RoomCommand.MouseClick -> decideMouseClick(state, command)
             is RoomCommand.KeyboardInput -> decideKeyboardInput(state, command)
@@ -142,6 +149,60 @@ class RoomEngine(
             throw RoomRuleViolation("Not active audio sharer")
         }
         return listOf(RoomEvent.AudioShareStopped(participant.id))
+    }
+
+    /**
+     * §124 multi-view: publish a stream next to the room's primary playback (queue and
+     * synced position stay there). The sourceId is minted here — exactly like the backend's
+     * `crypto.randomUUID()` — so no client can pick an id that shadows someone else's
+     * stream. Violations are [PlaybackRuleViolation] so a LAN client receives the same codes
+     * the internet backend sends (a [RoomRuleViolation] would surface on LAN as `ROOM_RULE`).
+     */
+    private fun decidePlaybackStreamStart(state: RoomState, command: RoomCommand.PlaybackStreamStart): List<RoomEvent> {
+        val participant = state.participants.values.firstOrNull { it.installationId == command.actorInstallationId }
+            ?: throw PlaybackRuleViolation("PARTICIPANT_NOT_FOUND", "Participant not found")
+        PlaybackRules.requirePermission(state, command.actorInstallationId, Permission.SERVICE_VIDEO)
+        val url = PlaybackRules.validateUrl(command.url)
+        val title = PlaybackRules.validateTitle(command.title)
+        val localFile = PlaybackRules.validateLocalFile(command.localFile)
+        PlaybackRules.requireLocalFileDescriptor(url, localFile)
+        val positionMs = if (command.positionMs != null) PlaybackRules.validatePosition(command.positionMs) else 0L
+        if (state.playbackStreams.size >= PlaybackLimits.MAX_PLAYBACK_STREAMS) {
+            throw PlaybackRuleViolation(
+                "PLAYBACK_STREAMS_FULL",
+                "A room may hold at most ${PlaybackLimits.MAX_PLAYBACK_STREAMS} playback streams",
+            )
+        }
+        return listOf(
+            RoomEvent.PlaybackStreamStarted(
+                sourceId = UUID.randomUUID().toString(),
+                participantId = participant.id,
+                url = url,
+                title = title,
+                render = command.render,
+                localFile = localFile,
+                positionMs = positionMs,
+            ),
+        )
+    }
+
+    /** Only the stream's own owner — or the room owner, who answers for the whole room —
+     *  may stop it; an unknown id is `STREAM_REQUIRED` ("gone" vs "not yours"). */
+    private fun decidePlaybackStreamStop(state: RoomState, command: RoomCommand.PlaybackStreamStop): List<RoomEvent> {
+        if (state.participants.values.none { it.installationId == command.actorInstallationId }) {
+            throw PlaybackRuleViolation("PARTICIPANT_NOT_FOUND", "Participant not found")
+        }
+        val stream = state.playbackStreams[command.sourceId]
+            ?: throw PlaybackRuleViolation("STREAM_REQUIRED", "Playback stream not found")
+        val isRoomOwner = command.actorInstallationId == state.primaryOwnerInstallationId ||
+            command.actorInstallationId == state.temporaryOwnerInstallationId
+        if (stream.ownerInstallationId != command.actorInstallationId && !isRoomOwner) {
+            throw PlaybackRuleViolation(
+                "SOURCE_OWNER_REQUIRED",
+                "Only the stream owner or room owner can stop the stream",
+            )
+        }
+        return listOf(RoomEvent.PlaybackStreamStopped(command.sourceId))
     }
 
     private fun decideCursor(state: RoomState, command: RoomCommand.CursorPosition): List<RoomEvent> {
@@ -367,6 +428,13 @@ class RoomEngine(
                     } else {
                         state.audioShare
                     },
+                    // §124: streams whose owner is gone go with them — a viewer must not
+                    // keep a tile pointed at a source nobody can pump any more.
+                    playbackStreams = if (left != null) {
+                        state.playbackStreams.filterValues { it.ownerInstallationId != left.installationId }
+                    } else {
+                        state.playbackStreams
+                    },
                 )
             }
             is RoomEvent.ParticipantReconnecting -> {
@@ -384,10 +452,30 @@ class RoomEngine(
                     )
                 ))
             }
-            is RoomEvent.ParticipantBanned -> state.copy(
-                participants = state.participants - event.participantId,
-                bannedInstallations = state.bannedInstallations + event.installationId,
-            )
+            is RoomEvent.ParticipantBanned -> {
+                val banned = state.participants[event.participantId]
+                state.copy(
+                    participants = state.participants - event.participantId,
+                    // Mirror of the backend's participant_banned: a ban takes the sharer's
+                    // screen/audio shares and streams with them too.
+                    screenShare = if (banned != null && state.screenShare?.sharedByInstallationId == banned.installationId) {
+                        null
+                    } else {
+                        state.screenShare
+                    },
+                    audioShare = if (banned != null && state.audioShare?.sharedByInstallationId == banned.installationId) {
+                        null
+                    } else {
+                        state.audioShare
+                    },
+                    playbackStreams = if (banned != null) {
+                        state.playbackStreams.filterValues { it.ownerInstallationId != banned.installationId }
+                    } else {
+                        state.playbackStreams
+                    },
+                    bannedInstallations = state.bannedInstallations + event.installationId,
+                )
+            }
             is RoomEvent.InstallationUnbanned -> state.copy(
                 bannedInstallations = state.bannedInstallations - event.installationId,
             )
@@ -436,6 +524,24 @@ class RoomEngine(
             )
             is RoomEvent.AudioShareStopped -> state.copy(
                 audioShare = null,
+            )
+            is RoomEvent.PlaybackStreamStarted -> state.copy(
+                playbackStreams = state.playbackStreams + (event.sourceId to PlaybackStreamInfo(
+                    source = PlaybackStreamSource(
+                        url = event.url,
+                        title = event.title,
+                        render = event.render,
+                        localFile = event.localFile,
+                    ),
+                    // Slice 1 has no per-stream command: a stream starts playing and its
+                    // position is write-once until §124 gains per-stream control.
+                    playing = true,
+                    positionMs = event.positionMs,
+                    ownerInstallationId = state.participants.getValue(event.participantId).installationId,
+                )),
+            )
+            is RoomEvent.PlaybackStreamStopped -> state.copy(
+                playbackStreams = state.playbackStreams - event.sourceId,
             )
             is RoomEvent.CursorPositionChanged -> state.copy()
             is RoomEvent.MouseClickEvent -> state.copy()

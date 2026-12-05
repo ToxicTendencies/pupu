@@ -115,6 +115,8 @@ export class ConnectionHub {
         case 'room_command': this.#roomCommand(connection, message); break;
         case 'room_snapshot_request': this.#snapshot(connection, message); break;
         case 'chat_send': this.#chatSend(connection, message); break;
+        // §126 (разрез 1): ephemeral reactions — validated, echoed, never stored.
+        case 'reaction': this.#reactionSend(connection, message); break;
         case 'chat_history_request': this.#chatHistoryRequest(connection, message); break;
         case 'playback_start': this.#playbackStart(connection, message); break;
         case 'playback_stop': this.#playbackStop(connection, message); break;
@@ -204,6 +206,7 @@ export class ConnectionHub {
         'room-core-v1', 'reconnect-v1', 'room-replication-v1', 'installation-proof-v1',
         'room-privacy-v1', 'room-admission-v1', 'room-invite-v1', 'room-template-permissions-v1',
         'client-carried-room-recovery-v1', 'chat-v1', 'playback-v1', 'screen-share-v1', 'local-file-v1', 'p2p-v1', 'web-source-v1',
+        'multi-view-v1',
       ],
     }, message.messageId));
   }
@@ -440,6 +443,38 @@ export class ConnectionHub {
     this.#sendChatHistory(connection, payload.roomId);
   }
 
+  /**
+   * §126 (разрез 1): a reaction is EPHEMERAL — validated like a chat message but never
+   * appended to the history, just echoed to everyone in the room (nickname is stamped by
+   * the server; the position of an emoji is chosen by each client locally). §77 «ограничить
+   * частоту» starts here: one reaction per second per connection — the owner-facing knob
+   * can narrow it later without touching the wire.
+   */
+  #reactionSend(connection, message) {
+    const payload = message.payload ?? {};
+    requireId(payload.roomId, 'roomId');
+    if (!connection.rooms.has(payload.roomId)) throw new RoomRuleViolation('NOT_IN_ROOM', 'Connection is not in room');
+    const state = this.#rooms.snapshotFor(payload.roomId);
+    requireChatPermission(state, connection.installationId, 'REACTIONS');
+    const emoji = typeof payload.emoji === 'string' ? payload.emoji.trim() : '';
+    if (!emoji || emoji.length > 16) {
+      throw new RoomRuleViolation('REACTIONS_INVALID', 'Reaction emoji is invalid');
+    }
+    const now = Date.now();
+    if (now - (connection.reactionAtMs ?? 0) < 1_000) {
+      throw new RoomRuleViolation('REACTIONS_RATE', 'Too many reactions — one per second');
+    }
+    connection.reactionAtMs = now;
+    const nickname = state.participants[connection.rooms.get(payload.roomId)]?.nickname ?? 'Участник';
+    let connections;
+    try { connections = this.#rooms.connectionsFor(payload.roomId); } catch { return; }
+    for (const target of connections) {
+      target.peer.sendJson(envelope('reaction', {
+        roomId: payload.roomId, emoji, nickname, installationId: connection.installationId,
+      }));
+    }
+  }
+
   #sendChatHistory(connection, roomId) {
     connection.peer.sendJson(envelope('chat_history', {
       roomId,
@@ -586,25 +621,35 @@ export class ConnectionHub {
       if (!fileId) throw new RoomRuleViolation('BAD_REQUEST', 'fileId is required');
       const source = this.#playbackFor(roomId).snapshot().source;
       // A local file streams under its descriptor id, a page source under its source id
-      // (master-spec §122), a screen share under its screenShareId (§123) and an audio
-      // share under its audioShareId (§66) — all four are served directly by the owner,
-      // never by the server.
+      // (master-spec §122), a screen share under its screenShareId (§123), an audio share
+      // under its audioShareId (§66) and a multi-view stream under its sourceId or its
+      // local file's descriptor id (§124) — all are served directly by the owner, never
+      // by the server.
       const playbackMatch = source !== null && (
         (source.localFile !== null && source.localFile !== undefined && source.localFile.fileId === fileId) ||
         source.id === fileId
       );
+      // §124: a multi-view stream resolves by sourceId (the page channel `src:<sourceId>`
+      // opens on it) or by the descriptor of the local file it plays.
+      const streamEntry = Object.entries(state.playbackStreams ?? {}).find(([streamId, stream]) =>
+        streamId === fileId ||
+        (stream.source?.localFile != null && stream.source.localFile.fileId === fileId),
+      );
+      const streamMatch = streamEntry !== undefined;
       const screenShare = state.screenShare;
       const screenMatch = Boolean(screenShare?.id) && screenShare.id === fileId &&
         Boolean(screenShare.sharedByInstallationId);
       const audioShare = state.audioShare;
       const audioMatch = Boolean(audioShare?.id) && audioShare.id === fileId &&
         Boolean(audioShare.sharedByInstallationId);
-      if (!playbackMatch && !screenMatch && !audioMatch) {
+      if (!playbackMatch && !streamMatch && !screenMatch && !audioMatch) {
         throw new RoomRuleViolation('SOURCE_REQUIRED', 'No such local file source in this room');
       }
       targetInstallationId = playbackMatch
         ? source.ownerInstallationId
-        : (screenMatch ? screenShare.sharedByInstallationId : audioShare.sharedByInstallationId);
+        : (streamMatch
+          ? streamEntry[1].ownerInstallationId
+          : (screenMatch ? screenShare.sharedByInstallationId : audioShare.sharedByInstallationId));
     } else {
       targetInstallationId = typeof payload.toInstallationId === 'string' ? payload.toInstallationId.trim() : '';
       if (!targetInstallationId) throw new RoomRuleViolation('BAD_REQUEST', 'toInstallationId is required');

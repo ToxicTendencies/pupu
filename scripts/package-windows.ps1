@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)][string]$BackendUrl,
     [string]$Version = "0.1.0",
     [string]$OutputDir = "",
+    [string]$FfmpegPath = "",
     [switch]$Development
 )
 
@@ -49,6 +50,22 @@ try {
     $Input = Join-Path $Work "input"
     New-Item -ItemType Directory -Path $Input -Force | Out-Null
     Copy-Item $Jar.FullName (Join-Path $Input "pupu-watch.jar")
+
+    # «Запустил и пользуйся» (как Rave): транскодер едет ВНУТРИ пакета — на чужой машине
+    # ничего не ставится (без ffmpeg реле отвечает 501, и RuTube/VK/YouTube не играют).
+    # Файл кладётся в --input → jpackage кладёт его в app/ рядом с pupu-watch.jar, а
+    # WebmTranscoder ищет его именно рядом с джаром/лаунчером до PATH.
+    $Ffmpeg = @(
+        $FfmpegPath
+        $env:PUPU_FFMPEG
+        (Join-Path $Root "packaging\windows\ffmpeg\ffmpeg.exe")
+        (Get-Command ffmpeg -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $Ffmpeg) {
+        throw "ffmpeg.exe not found. Unpack it from https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-lgpl.zip into packaging\windows\ffmpeg\ffmpeg.exe (or pass -FfmpegPath / set PUPU_FFMPEG)."
+    }
+    Copy-Item $Ffmpeg (Join-Path $Input "ffmpeg.exe") -Force
+    Write-Host "FFMPEG_BUNDLED: $Ffmpeg ($([Math]::Round((Get-Item $Ffmpeg).Length / 1MB, 1)) MB)"
 
     # --add-exports: JOGL renders the §122 site browser off-screen and reflectively reaches
     # into sun.awt; JDK 16+ refuses that without an explicit export (the page never paints).

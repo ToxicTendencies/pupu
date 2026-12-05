@@ -191,6 +191,10 @@ class InternetRoomClient(
     fun sendChatText(roomId: RoomId, text: String): String =
         sendEnvelope("chat_send", mapOf("roomId" to roomId.value, "kind" to "text", "text" to text))
 
+    /** §126 (разрез 2): ephemeral reaction — the backend validates and echoes it, never stores. */
+    fun sendReaction(roomId: RoomId, emoji: String): String =
+        sendEnvelope("reaction", mapOf("roomId" to roomId.value, "emoji" to emoji))
+
     fun sendChatImage(roomId: RoomId, imageUrl: String, width: Int? = null, height: Int? = null): String =
         sendEnvelope("chat_send", buildMap {
             put("roomId", roomId.value)

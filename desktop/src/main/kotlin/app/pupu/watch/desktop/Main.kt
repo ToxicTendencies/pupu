@@ -17,6 +17,8 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
+import java.awt.event.MouseEvent
+import java.awt.event.MouseAdapter
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.awt.image.BufferedImage
@@ -102,11 +104,24 @@ private data class DesktopPaths(val dataDirectory: File, val portable: Boolean) 
     }
 }
 
+/** §80 (разрез 1а): what the floating window shows — chosen by HIDING, never by moving. */
+private enum class FloatingMode { VIDEO, CHAT, VIDEO_CHAT }
+
+/** The normal window insists on its size; the floating one must go small (§80 «компактный»). */
+private const val NORMAL_MIN_WIDTH = 900
+private const val NORMAL_MIN_HEIGHT = 620
+private const val FLOATING_MIN_WIDTH = 320
+private const val FLOATING_MIN_HEIGHT = 240
+private const val FLOATING_DEFAULT_WIDTH = 520
+private const val FLOATING_DEFAULT_HEIGHT = 380
+
 private class PupuWindow(
     private val controller: RoomClientController,
     private val paths: DesktopPaths,
-) : JFrame("Pupu Watch — Stage 1 · b22.10.14"), CinemaHost {
+) : JFrame("Pupu Watch — Stage 1 · b22.10.24"), CinemaHost {
     private val content = JPanel(CardLayout())
+    /** Switches back to the lobby once after leaving — the emptied room card looked «невышедшим». */
+    private var hadRoom = false
     private var normalExtendedState = 0
     private var cinemaActive = false
     /** Card shown before cinema started; restored on exit (cinema always shows the player). */
@@ -122,6 +137,45 @@ private class PupuWindow(
     private val refreshConnectionButton = JButton("Обновить подключение").apply {
         toolTipText = "Проверить связь с сервером и обновить состояние комнаты, не выходя из неё"
         addActionListener { controller.refreshConnection() }
+    }
+    /** §80 (разрез 1а): floating mode — the SAME JFrame with another chrome: always on top,
+     *  compact, content chosen by hiding. Never a new window: native peers (CEF/JavaFX) die
+     *  on reparent (the cinema lesson). */
+    private var floatingActive = false
+    private var floatingMode = FloatingMode.VIDEO
+    private var boundsBeforeFloating: Rectangle? = null
+    /** §80 (разрез 1б): native chrome flips — frame hiding and «hold Alt → clicks pass
+     *  through» — without ever recreating the window (native video peers would die). */
+    private val chrome = FloatingChrome(this)
+    private val floatingTitle = JLabel("Плавающее:")
+    private val frameCheck = JCheckBox("Без рамки", true).apply {
+        toolTipText = "§80: спрятать заголовок окна без его пересоздания (видео-поверхности не двигаются)"
+        addActionListener { if (floatingActive) applyFrameless() }
+    }
+    private val opacitySlider = JSlider(40, 100, 100).apply {
+        toolTipText = "§80: прозрачность плавающего окна (зажмите Alt — клики пройдут сквозь него)"
+        addChangeListener { if (floatingActive) applyOpacity() }
+    }
+    private val floatingButton = JButton("Плавающее (F12)").apply {
+        toolTipText = "§80: компактное окно поверх остальных — Always on Top, режимы «Видео»/«Чат»/«Видео+чат»"
+        addActionListener { setFloatingMode(!floatingActive) }
+    }
+    /** The only chrome visible while floating (hiding the title bar is разрез 1б). */
+    private val floatingBar = JPanel(FlowLayout(FlowLayout.LEFT, 6, 4)).apply {
+        isVisible = false
+        add(floatingTitle)
+        fun modeButton(label: String, mode: FloatingMode) = JButton(label).apply {
+            addActionListener { setFloatingContent(mode) }
+        }
+        add(modeButton("Видео", FloatingMode.VIDEO))
+        add(modeButton("Чат", FloatingMode.CHAT))
+        add(modeButton("Видео+чат", FloatingMode.VIDEO_CHAT))
+        add(Box.createHorizontalStrut(10))
+        add(frameCheck)
+        add(JLabel("Прозрачность"))
+        add(opacitySlider)
+        add(Box.createHorizontalStrut(10))
+        add(JButton("В обычное окно").apply { addActionListener { setFloatingMode(false) } })
     }
     private val status = JPanel(FlowLayout(FlowLayout.LEFT, 6, 4)).apply {
         add(statusDot); add(statusText); add(Box.createHorizontalStrut(12)); add(refreshConnectionButton)
@@ -186,6 +240,13 @@ private class PupuWindow(
         add(nav, BorderLayout.WEST)
         add(content, BorderLayout.CENTER)
         add(status, BorderLayout.SOUTH)
+        // §80: the floating bar is the only chrome that survives the mode (no title bar yet).
+        add(floatingBar, BorderLayout.NORTH)
+        status.add(Box.createHorizontalStrut(12))
+        status.add(floatingButton)
+        // §80 (разрез 1б): without a caption the bar IS the drag handle.
+        makeDraggable(floatingBar)
+        makeDraggable(floatingTitle)
         status.border = EmptyBorder(4, 12, 4, 12)
 
         controller.addListener { state ->
@@ -210,6 +271,8 @@ private class PupuWindow(
                 // блокирует portable-папку. Останавливаем локальные ресурсы и выходим сами.
                 runCatching { roomPanel.shutdown() }
                 runCatching { renderCoalescer.stop() }
+                // §80: quitting while floating must not lose the window's position.
+                if (floatingActive) runCatching { persistFloatingBounds() }
                 runCatching { controller.close() }
                 dispose()
                 System.exit(0)
@@ -234,7 +297,15 @@ private class PupuWindow(
         roomPanel.render(state)
         profilePanel.render(state)
         newRoomSettingsPanel.render(state)
-        if (state.room != null || state.awaitingApproval) show("room")
+        if (state.room != null || state.awaitingApproval) {
+            show("room")
+            hadRoom = true
+        } else if (hadRoom) {
+            // Leaving must land on the lobby: without this the emptied room card stayed on
+            // screen and «Выйти» looked broken (live report 2026-12-02).
+            hadRoom = false
+            show("home")
+        }
         if (state.error != null) statusText.toolTipText = state.error
     }
 
@@ -253,7 +324,16 @@ private class PupuWindow(
             })
         }
         bind("F11", "pupuCinemaToggle") { roomPanel.toggleCinema() }
-        bind("ESCAPE", "pupuCinemaExit") { if (cinemaActive) roomPanel.toggleCinema() }
+        bind("F12", "pupuFloatingToggle") { setFloatingMode(!floatingActive) }
+        bind("ESCAPE", "pupuCinemaExit") {
+            // Priority: the tile view first (grid ⇄ focus ⇄ main card), then floating, then cinema.
+            val tiles = roomPanel.backFromTileFocus()
+            when {
+                tiles -> Unit
+                floatingActive -> setFloatingMode(false)
+                cinemaActive -> roomPanel.toggleCinema()
+            }
+        }
     }
 
     /**
@@ -267,6 +347,8 @@ private class PupuWindow(
      */
     override fun setCinemaMode(on: Boolean) {
         if (cinemaActive == on) return
+        // §80: cinema supersedes floating — one extra chrome at a time, always from scratch.
+        if (on && floatingActive) setFloatingMode(false)
         cinemaActive = on
         if (on) {
             normalExtendedState = extendedState
@@ -292,6 +374,142 @@ private class PupuWindow(
         maximumSize = Dimension(Int.MAX_VALUE, 40)
         horizontalAlignment = SwingConstants.LEFT
         addActionListener { action() }
+    }
+
+    /**
+     * §80 (разрез 1а): the floating mode — always on top, compact, chrome-free — runs on the
+     * SAME JFrame: native peers (CEF browser, JavaFX video, off-screen site browsers) die on
+     * reparent/peer recreation, the lesson cinema mode already paid for. Content is chosen by
+     * HIDING (RoomPanel), the bounds persist per install (§80 «сохранение позиции»).
+     */
+    private fun setFloatingMode(on: Boolean) {
+        if (floatingActive == on) return
+        if (on) {
+            if (cinemaActive) roomPanel.toggleCinema() // one chrome at a time
+            opacitySlider.value = controller.playerPreferences().floatingOpacity
+            boundsBeforeFloating = bounds
+            floatingActive = true
+            floatingBar.isVisible = true
+            floatingButton.text = "Обычное окно (F12)"
+            nav.isVisible = false
+            status.isVisible = false
+            if (currentCard != "room") show("room")
+            isAlwaysOnTop = true
+            // The normal minimum (900×620) is the whole point of a compact mode — release it.
+            minimumSize = Dimension(FLOATING_MIN_WIDTH, FLOATING_MIN_HEIGHT)
+            roomPanel.setFloatingMode(floatingMode)
+            restoreFloatingBounds()
+            // §80 (разрез 1б): chrome lives on the window itself — frame hiding and opacity…
+            applyOpacity()
+            applyFrameless()
+            // …and «hold Alt → clicks pass through», watched SYSTEM-wide: while another app
+            // has the focus our own key bindings would never see Alt going up.
+            chrome.startAltWatcher { held ->
+                chrome.setClickThrough(held && floatingActive)
+            }
+        } else {
+            floatingActive = false
+            floatingBar.isVisible = false
+            floatingButton.text = "Плавающее (F12)"
+            isAlwaysOnTop = false
+            // §80: the normal window must come back intact whatever happened to the chrome.
+            chrome.stopAltWatcher()
+            chrome.setClickThrough(false)
+            chrome.setFrameless(false)
+            runCatching { opacity = 1.0f }
+            roomPanel.setFloatingMode(null)
+            persistFloatingBounds()
+            boundsBeforeFloating?.let { bounds = it }
+            boundsBeforeFloating = null
+            nav.isVisible = true
+            status.isVisible = true
+            minimumSize = Dimension(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)
+        }
+        revalidate()
+        repaint()
+    }
+
+    /** The floating bar's mode buttons — apply only when the mode is actually on. */
+    private fun setFloatingContent(mode: FloatingMode) {
+        floatingMode = mode
+        if (floatingActive) roomPanel.setFloatingMode(mode)
+    }
+
+    /** §80: restore the last floating bounds, or park a compact window in the corner. */
+    private fun restoreFloatingBounds() {
+        val persisted = controller.playerPreferences().floatingBounds
+            ?.split(',')
+            ?.takeIf { it.size == 4 }
+            ?.map { it.trim().toIntOrNull() }
+            ?.takeIf { parts -> parts.all { it != null } }
+            ?.let { Rectangle(it[0]!!, it[1]!!, it[2]!!, it[3]!!) }
+        val screen = GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+        val target = if (persisted != null && persisted.width > 0 && persisted.height > 0 &&
+            screen.intersects(persisted)
+        ) {
+            persisted
+        } else {
+            Rectangle(
+                screen.x + screen.width - FLOATING_DEFAULT_WIDTH - 24,
+                screen.y + screen.height - FLOATING_DEFAULT_HEIGHT - 24,
+                FLOATING_DEFAULT_WIDTH,
+                FLOATING_DEFAULT_HEIGHT,
+            )
+        }
+        bounds = target
+    }
+
+    private fun persistFloatingBounds() {
+        val current = bounds
+        runCatching {
+            controller.updatePlayerPreferences {
+                it.copy(
+                    floatingBounds = "${current.x},${current.y},${current.width},${current.height}",
+                    floatingOpacity = opacitySlider.value,
+                )
+            }
+        }
+    }
+
+    /** §80 (разрез 1б): hide/show the title bar on the live window — user32, never a re-peer. */
+    private fun applyFrameless() {
+        chrome.setFrameless(frameCheck.isSelected)
+    }
+
+    private fun applyOpacity() {
+        try {
+            opacity = opacitySlider.value / 100f
+        } catch (_: UnsupportedOperationException) {
+            opacitySlider.isEnabled = false
+            opacitySlider.toolTipText = "Система не поддерживает прозрачность окна"
+        }
+    }
+
+    /**
+     * §80 «свободное перемещение»: with the title bar gone there is no native drag handle
+     * left — the floating bar (and its label) become it. Gated by [floatingActive], so the
+     * normal window keeps using its own caption drag.
+     */
+    private fun makeDraggable(handle: Component) {
+        var offset: Point? = null
+        handle.addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) {
+                if (!floatingActive) return
+                val screen = e.locationOnScreen
+                offset = Point(screen.x - x, screen.y - y)
+            }
+
+            override fun mouseReleased(e: MouseEvent) {
+                offset = null
+            }
+        })
+        handle.addMouseMotionListener(object : MouseAdapter() {
+            override fun mouseDragged(e: MouseEvent) {
+                val current = offset ?: return
+                val screen = e.locationOnScreen
+                location = Point(screen.x - current.x, screen.y - current.y)
+            }
+        })
     }
 
     private fun navButtonDisabled(label: String, reason: String) = JButton(label).apply {
@@ -557,7 +775,7 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
     }
     private val chatInput = JTextField()
     private var renderedChatIds: List<String> = emptyList()
-    private val playbackPanel = PlaybackPanel(controller)
+    private val playbackPanel = PlaybackPanel(controller) { showDefaultPermission() }
 
     // Cinema mode hides the room chrome around the player instead of moving the player:
     // reparenting the video subtree would destroy the native JavaFX/CEF peers (gray screen).
@@ -566,6 +784,8 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
     private lateinit var chatBox: JPanel
     private lateinit var split: JSplitPane
     private var cinemaMode = false
+    /** §80 (разрез 1а): null = the normal room screen; otherwise the floating content mode. */
+    private var floatingMode: FloatingMode? = null
     private var savedDividerSize = 10
     private var savedBorder: Border? = null
 
@@ -586,7 +806,12 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
             add(JLabel("Участники"), BorderLayout.NORTH)
             add(JScrollPane(participants), BorderLayout.CENTER)
             add(noParticipantsHint, BorderLayout.SOUTH)
-            val admin = JPanel(FlowLayout(FlowLayout.LEFT))
+            // GridLayout, not FlowLayout: while the window is still sizing, a wrapped
+            // FlowLayout reports a ONE-row preferred height — lines 2–3 of the row
+            // («Общие права», «Блокировки», «Передать владение») were clipped out of the
+            // fixed-height box, so the buttons existed but nobody could see them (live
+            // report 2026-12-02). A grid's preferred height is rows × cell, any width.
+            val admin = JPanel(java.awt.GridLayout(0, 2, 4, 4))
             admin.add(JButton("Кик").apply { addActionListener { participants.selectedValue?.let { controller.kick(it.id) } } })
             admin.add(JButton("Бан").apply { addActionListener { participants.selectedValue?.let { controller.ban(it.id) } } })
             admin.add(JButton("Права участника").apply { addActionListener { showIndividualPermission() } })
@@ -704,6 +929,9 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
      */
     fun toggleCinema() = playbackPanel.toggleCinema()
 
+    /** §124: Esc leaves the tile view first (grid ⇄ focus ⇄ main card); true = consumed. */
+    fun backFromTileFocus(): Boolean = playbackPanel.backFromTileFocus()
+
     /**
      * Cinema mode hides everything around the player (header, participant column, chat) instead of
      * moving the player itself: the video card holds native peers (JavaFX JFXPanel, CEF browser
@@ -714,8 +942,7 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
     fun setCinemaMode(on: Boolean) {
         if (cinemaMode == on) return
         cinemaMode = on
-        top.isVisible = !on
-        right.isVisible = !on
+        refreshChrome()
         if (on) {
             savedBorder = border
             border = EmptyBorder(0, 0, 0, 0)
@@ -732,6 +959,48 @@ private class RoomPanel(private val controller: RoomClientController) : JPanel(B
             split.setDividerLocation((split.height - 240).coerceAtLeast(0))
         }
         playbackPanel.setCinemaMode(on)
+        revalidate()
+        repaint()
+    }
+
+    /** Cinema and floating both take the room chrome away — one place decides. */
+    private fun refreshChrome() {
+        val chrome = !cinemaMode && floatingMode == null
+        top.isVisible = chrome
+        right.isVisible = chrome
+    }
+
+    /**
+     * §80 (разрез 1а): content of the floating window — `Видео` / `Чат` / `Видео + чат`,
+     * picked by HIDING (same rule as cinema: native peers are never moved). Leaving restores
+     * the normal room screen; chrome itself is decided by [refreshChrome].
+     */
+    fun setFloatingMode(mode: FloatingMode?) {
+        floatingMode = mode
+        refreshChrome()
+        if (mode == null) {
+            playbackPanel.isVisible = true
+            chatBox.isVisible = true
+            savedBorder?.let { border = it }
+            split.dividerSize = savedDividerSize
+            split.setDividerLocation((split.height - 240).coerceAtLeast(0))
+        } else {
+            savedBorder = savedBorder ?: border
+            border = EmptyBorder(0, 0, 0, 0)
+            savedDividerSize = split.dividerSize
+            split.dividerSize = 0
+            playbackPanel.isVisible = true
+            chatBox.isVisible = mode != FloatingMode.VIDEO
+            when (mode) {
+                FloatingMode.VIDEO -> split.setDividerLocation(split.height)
+                FloatingMode.CHAT -> {
+                    // Чат-only: the player keeps playing (sound over the chat) but is hidden.
+                    playbackPanel.isVisible = false
+                    split.setDividerLocation(0)
+                }
+                FloatingMode.VIDEO_CHAT -> split.setDividerLocation((split.height - 240).coerceAtLeast(0))
+            }
+        }
         revalidate()
         repaint()
     }

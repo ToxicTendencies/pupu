@@ -4,6 +4,8 @@ import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.SessionId
 import app.pupu.watch.core.SourceId
+import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.source.SourceType
 
@@ -66,6 +68,25 @@ sealed interface RoomCommand {
     ) : RoomCommand
 
     data class StopShareAudio(val actorInstallationId: InstallationId, val atMs: Long) : RoomCommand
+
+    // §124 multi-view: publish one more stream next to the primary playback. The wire codec
+    // decodes the source description (render/localFile like `playback_start`); url, title
+    // and position are validated in the engine, exactly like the backend's decide.
+    data class PlaybackStreamStart(
+        val actorInstallationId: InstallationId,
+        val url: String,
+        val title: String?,
+        val localFile: LocalFileShare?,
+        val render: PlaybackRender,
+        val positionMs: Long?,
+        val atMs: Long,
+    ) : RoomCommand
+
+    data class PlaybackStreamStop(
+        val actorInstallationId: InstallationId,
+        val sourceId: String,
+        val atMs: Long,
+    ) : RoomCommand
 
     // Remote control commands
     data class CursorPosition(

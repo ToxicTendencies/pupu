@@ -16,6 +16,10 @@ kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientControllerInteg
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ClientPreferencesVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.P2pPageRoutingVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.PageFrameStreamVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.MultiStreamPumpVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.TileSpecVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.SourceSoundVerificationKt
+kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.TilePolicyVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.ScreenShareStreamVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.AudioStreamVerificationKt
 kotlin -classpath "$KOTLIN_TEST_JAR" app.pupu.watch.client.youtube.YouTubeUrlVerificationKt

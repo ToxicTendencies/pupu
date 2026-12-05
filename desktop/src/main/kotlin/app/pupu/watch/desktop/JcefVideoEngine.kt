@@ -16,13 +16,24 @@ import org.cef.browser.CefMessageRouter
 import org.cef.callback.CefQueryCallback
 import org.cef.handler.CefMessageRouterHandlerAdapter
 import java.awt.BorderLayout
+import java.awt.Dimension
+import java.awt.FlowLayout
 import java.awt.image.BufferedImage
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
+
+/** Fixed render size of a stream's hidden browser — the same scale the main site stream uses. */
+private const val STREAM_SITE_WIDTH = 1280
+private const val STREAM_SITE_HEIGHT = 720
+
+/** The dock cell a full-size widget is clipped into — a small live corner of the stream. */
+private const val STREAM_CELL_WIDTH = 208
+private const val STREAM_CELL_HEIGHT = 120
 
 /** One HLS rendition reported by the player page: [level] is the index used by [setQuality]. */
 internal data class WebVideoQuality(val level: Int, val height: Int, val bitrate: Int)
@@ -218,6 +229,26 @@ internal class JcefVideoEngine(
      * Viewer-local sound (§38 «громкость источника регулируется зрителем отдельно»).
      * The page remembers the value and re-applies it whenever an adapter boots.
      */
+    /** §126 (разрез 3): the page draws the reaction itself — this surface IS the page. */
+    fun showReaction(emoji: String, size: Int, opacity: Float, durationMs: Int, maxCount: Int) {
+        runCatching {
+            eval("PupuPlayer.reaction(${jsString(emoji)},$size,$opacity,$durationMs,$maxCount)")
+        }
+    }
+
+    private fun jsString(value: String): String = buildString {
+        append('"')
+        value.forEach { c ->
+            when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                else -> append(c)
+            }
+        }
+        append('"')
+    }
+
     fun setVolume(volume01: Double, muted: Boolean) {
         executor.execute {
             if (disposed) return@execute
@@ -692,6 +723,48 @@ internal class JcefVideoEngine(
     private var captureHeight = 0
     @Volatile private var captureArmed = false
 
+    // --- §124 разрез 4б: one hidden browser per OWN PAGE stream (multi-view) -------------
+
+    /**
+     * The capture dock (§124 разрез 4б): a small ALWAYS-VISIBLE row hosting the streams'
+     * browser widgets. Measured on the test machine (`StreamSiteCaptureProbe`): JOGL cannot
+     * even initialize a GLCanvas in an invisible parent (GLException «Unable to determine
+     * GraphicsConfiguration» — the site path only works because its container sits in a
+     * visible card) and `createScreenshot` dies the moment the widget hides (`getGL() ==
+     * null`). So the widget must stay shown. Each cell CLIPS a FULL-SIZE (1280×720) widget
+     * into a small live corner: the browser renders at the widget's size — exactly the frame
+     * viewers receive — while Swing clipping only limits what the owner sees. Hidden while
+     * no stream exists.
+     */
+    val streamDock = JPanel(FlowLayout(FlowLayout.LEFT, 4, 4)).apply {
+        background = Ui.videoBg
+        isVisible = false
+    }
+
+    /** Asks whether a specific stream's frame is due right now (its own fps gate). */
+    @Volatile var streamCaptureDue: ((String) -> Boolean)? = null
+
+    /** One JPEG of a stream; the controller owns the send/no-send decision. */
+    @Volatile var onStreamFrame: ((String, ByteArray) -> Unit)? = null
+
+    /** Reports a stream's real capture size once per change (honest `page_meta`). */
+    @Volatile var onStreamCaptureSize: ((String, Int, Int) -> Unit)? = null
+
+    /** §42 (разрез 7): resolution scale for a stream's snapshot — class + load, 1 = full. */
+    @Volatile var streamScale: ((String) -> Float)? = null
+
+    /** §43 (разрез 7): how long THIS device spent encoding a stream frame (load meter). */
+    @Volatile var onCaptureWork: ((Long) -> Unit)? = null
+
+    /** Concurrent: the capture tick iterates while the executor opens/closes entries. */
+    private val streamSites = ConcurrentHashMap<String, CefBrowser>()
+    private val streamSiteUrls = ConcurrentHashMap<String, String>()
+    private val streamSiteContainers = ConcurrentHashMap<String, JPanel>()
+    private val streamSiteSizes = ConcurrentHashMap<String, Pair<Int, Int>>()
+    private val streamSiteReady = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var streamSitePlan: Map<String, String> = emptyMap()
+    @Volatile private var lastStreamCaptureErrorAtMs = 0L
+
     /**
      * Owner: opens the shared site (§58 «Открыть сайт») in a **second** browser. The player
      * page keeps running in the first one — it owns the direct channel, and navigating it to
@@ -811,6 +884,180 @@ internal class JcefVideoEngine(
         }, delayMs)
     }
 
+    /**
+     * §124: makes the captured set exactly [streams] (sourceId → url) — opens the missing
+     * browsers, closes the gone ones, reopens on a URL change. Idempotent: the panel calls
+     * it on every render, the plan comparison keeps that free.
+     */
+    fun syncStreamSites(streams: Map<String, String>) {
+        if (streams == streamSitePlan) return
+        streamSitePlan = streams
+        // The dock must be SHOWING before the widgets are added (the JOGL requirement above);
+        // the panel mirrors this on the wrapping row, which is what makes the cells visible.
+        streamDock.isVisible = streams.isNotEmpty()
+        if (streamDock.isVisible) {
+            streamDock.revalidate()
+            streamDock.repaint()
+        }
+        if (streams.isNotEmpty()) armCapture()
+        executor.execute {
+            if (disposed) return@execute
+            for ((sourceId, browser) in streamSites.toMap()) {
+                val wanted = streams[sourceId]
+                if (wanted == null || wanted != streamSiteUrls[sourceId]) closeStreamSiteLocked(sourceId, browser)
+            }
+            for ((sourceId, url) in streams) {
+                if (streamSites[sourceId] == null) openStreamSiteLocked(sourceId, url)
+            }
+        }
+    }
+
+    private fun openStreamSiteLocked(sourceId: String, url: String) {
+        try {
+            ensureStarted()
+        } catch (t: Throwable) {
+            if (!disposed) onStatus("Не удалось открыть браузер: ${t.message}")
+            return
+        }
+        val cefClient = client ?: return
+        // The cell clips; the widget inside stays FULL-SIZE — the browser renders at the
+        // widget's size, so the viewers receive1280×720 while the owner sees a corner.
+        val container = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+            preferredSize = Dimension(STREAM_CELL_WIDTH, STREAM_CELL_HEIGHT)
+            maximumSize = Dimension(STREAM_CELL_WIDTH, STREAM_CELL_HEIGHT)
+            background = Ui.videoBg
+        }
+        var created: CefBrowser? = null
+        try {
+            // Off-screen, same creation rule as the site browser (§122): `createScreenshot`
+            // only exists for OSR, and navigating at creation is the one moment CEF keeps.
+            SwingUtilities.invokeAndWait { created = cefClient.createBrowser(url, true, false) }
+        } catch (t: Throwable) {
+            if (!disposed) onStatus("Не удалось открыть поток: ${t.message}")
+            return
+        }
+        val browser = created ?: return
+        streamSites[sourceId] = browser
+        streamSiteUrls[sourceId] = url
+        streamSiteContainers[sourceId] = container
+        SwingUtilities.invokeLater {
+            if (disposed || streamSites[sourceId] !== browser) {
+                runCatching { browser.close(true) }
+                return@invokeLater
+            }
+            val failure = runCatching {
+                streamDock.add(container)
+                // The cell must have a size before the GLCanvas is added — JOGL resolves its
+                // GraphicsConfiguration through the parent chain (measured: GLException
+                // «Unable to determine GraphicsConfiguration» without it/the add-exports flag).
+                container.setSize(STREAM_CELL_WIDTH, STREAM_CELL_HEIGHT)
+                val widget = browser.uiComponent
+                // FULL-SIZE inside the small cell: Swing clips the corner the owner sees,
+                // while the browser renders at the widget's size — the viewers' frame size.
+                widget.setSize(STREAM_SITE_WIDTH, STREAM_SITE_HEIGHT)
+                container.add(widget)
+                container.revalidate()
+                streamDock.revalidate()
+            }.exceptionOrNull()
+            if (failure == null) {
+                streamSiteReady.add(sourceId)
+                onStatus("Поток открыт: $sourceId (${STREAM_SITE_WIDTH}x$STREAM_SITE_HEIGHT)")
+            } else {
+                onStatus(
+                    "Не удалось инициализировать рендер потока: $sourceId — " +
+                        "${failure::class.simpleName}: ${failure.message} @ " +
+                        failure.stackTrace.take(6).joinToString(" | ") {
+                            "${it.className.substringAfterLast('.')}.${it.methodName}"
+                        },
+                )
+                streamSites.remove(sourceId)
+                streamSiteUrls.remove(sourceId)
+                streamSiteContainers.remove(sourceId)
+                runCatching { streamDock.remove(container) }
+                runCatching { browser.close(true) }
+            }
+        }
+    }
+
+    private fun closeStreamSiteLocked(sourceId: String, browser: CefBrowser) {
+        streamSites.remove(sourceId)
+        streamSiteUrls.remove(sourceId)
+        streamSiteSizes.remove(sourceId)
+        streamSiteReady.remove(sourceId)
+        val container = streamSiteContainers.remove(sourceId)
+        SwingUtilities.invokeLater {
+            if (container != null) runCatching { streamDock.remove(container) }
+            runCatching { browser.close(true) }
+        }
+    }
+
+    private fun captureStreamsTick() {
+        // A minimized/hidden app cannot paint (getGL() == null): pause quietly instead of
+        // spamming the status line — the frames resume when the window is back.
+        if (!streamDock.isShowing) return
+        for ((sourceId, browser) in streamSites) {
+            // The widget must have its size first — a screenshot of a 0×0 browser is nothing.
+            if (sourceId !in streamSiteReady) continue
+            val due = runCatching { streamCaptureDue?.invoke(sourceId) }.getOrNull() == true
+            if (!due) continue
+            captureStreamFrame(sourceId, browser)
+        }
+    }
+
+    /** Status line is shared: a broken capture must not re-report itself every200 ms. */
+    private fun streamCaptureError(message: Any?) {
+        val now = System.currentTimeMillis()
+        if (now - lastStreamCaptureErrorAtMs < 5_000L) return
+        lastStreamCaptureErrorAtMs = now
+        onStatus("Захват потока не удался: $message")
+    }
+
+    private fun captureStreamFrame(sourceId: String, site: CefBrowser) {
+        val shot = runCatching { site.createScreenshot(false) }.getOrElse { t ->
+            streamCaptureError(t.message)
+            return
+        }
+        // The screenshot future completes on the canvas's next GL pass; a page that never
+        // repaints would otherwise leave a listener behind on every tick.
+        shot.orTimeout(3, TimeUnit.SECONDS)
+        shot.whenComplete { image, failure ->
+            if (failure != null) {
+                streamCaptureError(failure.message)
+                return@whenComplete
+            }
+            if (image == null || disposed) return@whenComplete
+            jpegExecutor.execute {
+                if (disposed || streamSites[sourceId] !== site) return@execute
+                // §62's mask rectangles belong to the MAIN site's page — a stream's own
+                // page never pushed them, so the frames go out unmasked (documented in the
+                // multi-view plan; masking per stream page is a separate question).
+                // §42 (разрез 7): the owner's class + load decide the WIRE resolution —
+                // scale before the encode, and report the size the viewers actually get.
+                val encodeStartedAt = System.nanoTime()
+                val scale = runCatching { streamScale?.invoke(sourceId) }.getOrNull() ?: 1f
+                val encoded = if (scale >= 0.999f || scale <= 0f) image else scaleImage(image, scale)
+                val jpeg = runCatching { jpegBytes(encoded) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@execute
+                runCatching { onCaptureWork?.invoke((System.nanoTime() - encodeStartedAt) / 1_000_000) }
+                val size = encoded.width to encoded.height
+                if (streamSiteSizes.put(sourceId, size) != size) {
+                    runCatching { onStreamCaptureSize?.invoke(sourceId, size.first, size.second) }
+                }
+                runCatching { onStreamFrame?.invoke(sourceId, jpeg) }
+            }
+        }
+    }
+
+    /** §42: quality rung of the ladder — same aspect, fewer pixels to encode and carry. */
+    private fun scaleImage(image: BufferedImage, scale: Float): BufferedImage {
+        val width = (image.width * scale).toInt().coerceAtLeast(1)
+        val height = (image.height * scale).toInt().coerceAtLeast(1)
+        val out = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        val graphics = out.createGraphics()
+        graphics.drawImage(image, 0, 0, width, height, null)
+        graphics.dispose()
+        return out
+    }
+
     /** Starts the self-rescheduling capture loop (once); it no-ops while no frame is due. */
     private fun armCapture() {
         if (captureArmed) return
@@ -837,6 +1084,12 @@ internal class JcefVideoEngine(
      */
     private fun captureTick() {
         if (disposed) return
+        captureSiteTick()
+        captureStreamsTick()
+    }
+
+    /** The §122 site capture (unchanged) — split out so the streams share this loop. */
+    private fun captureSiteTick() {
         val site = siteBrowser ?: return
         val due = runCatching { captureDue?.invoke() }.getOrNull() == true
         if (!due) return
@@ -936,6 +1189,18 @@ internal class JcefVideoEngine(
                 runCatching { site.close(true) }
             }
         }
+        for ((sourceId, stream) in streamSites) {
+            streamSiteUrls.remove(sourceId)
+            streamSiteSizes.remove(sourceId)
+            streamSiteReady.remove(sourceId)
+            val container = streamSiteContainers.remove(sourceId)
+            SwingUtilities.invokeLater {
+                if (container != null) runCatching { streamDock.remove(container) }
+                runCatching { stream.close(true) }
+            }
+        }
+        streamSites.clear()
+        streamSitePlan = emptyMap()
         if (c != null && disposeClient) {
             SwingUtilities.invokeLater { runCatching { c.dispose() } }
         }

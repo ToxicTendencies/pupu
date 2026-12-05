@@ -1,4 +1,19 @@
+import crypto from 'node:crypto';
+import {
+  requireLocalFileDescriptor,
+  requirePlaybackPermission,
+  validateLocalFile,
+  validatePlaybackTitle,
+  validatePlaybackUrl,
+  validatePosition,
+  validateRender,
+} from './playback.mjs';
+
 const GRACE_PERIOD_MS = 10 * 60 * 1000;
+
+// §124 multi-view: how many concurrent playback streams one room may hold on top of the
+// primary source. The cap keeps a weak viewer from drowning in tiles (§43).
+const MAX_PLAYBACK_STREAMS = 16;
 
 export class RoomRuleViolation extends Error {
   constructor(code, message) {
@@ -29,6 +44,11 @@ export function createRoomState({ roomId, owner, atMs, settings = defaultRoomSet
     screenShare: null,
     // §66: the active audio share (null = silent room); same snapshot contract.
     audioShare: null,
+    // §124 multi-view: secondary playback streams { sourceId → { source, playing,
+    // positionMs, ownerInstallationId } }. The primary playback_state stays the shared-view
+    // source (queue, synced position), so a client without `multi-view-v1` reads exactly
+    // what it reads today.
+    playbackStreams: {},
   };
 }
 
@@ -93,6 +113,8 @@ export function decideRoomCommand(state, command, { gracePeriodMs = GRACE_PERIOD
     case 'stop_share_screen': return decideStopShareScreen(state, command);
     case 'share_audio': return decideShareAudio(state, command);
     case 'stop_share_audio': return decideStopShareAudio(state, command);
+    case 'playback_stream_start': return decidePlaybackStreamStart(state, command);
+    case 'playback_stream_stop': return decidePlaybackStreamStop(state, command);
     case 'tick': return decideTick(state, command.atMs, gracePeriodMs);
     default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
   }
@@ -163,6 +185,65 @@ function decideStopShareAudio(state, command) {
     throw new RoomRuleViolation('NOT_ACTIVE_AUDIO_SHARER', 'Not active audio sharer');
   }
   return [{ type: 'audio_share_stopped', participantId: participant.id, atMs: command.atMs }];
+}
+
+/**
+ * §124 multi-view: a participant publishes an extra stream next to the room's primary
+ * playback, which keeps the queue and the synced position for the shared view. The server
+ * mints the sourceId (as `playback_start` does), so a client can never pick an id that
+ * shadows someone else's stream. Mirrors the Kotlin RoomEngine decidePlaybackStreamStart.
+ */
+function decidePlaybackStreamStart(state, command) {
+  const participant = Object.values(state.participants)
+    .find((p) => p.installationId === command.actorInstallationId);
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  requirePlaybackPermission(state, command.actorInstallationId, 'SERVICE_VIDEO');
+  const url = validatePlaybackUrl(command.url);
+  const title = validatePlaybackTitle(command.title ?? null);
+  const render = validateRender(command.render ?? null);
+  const localFile = validateLocalFile(command.localFile ?? null);
+  requireLocalFileDescriptor(url, localFile);
+  const positionMs = command.positionMs == null ? 0 : validatePosition(command.positionMs);
+  if (Object.keys(state.playbackStreams ?? {}).length >= MAX_PLAYBACK_STREAMS) {
+    throw new RoomRuleViolation('PLAYBACK_STREAMS_FULL', `A room may hold at most ${MAX_PLAYBACK_STREAMS} playback streams`);
+  }
+  return [{
+    type: 'playback_stream_started',
+    sourceId: crypto.randomUUID(),
+    participantId: participant.id,
+    url,
+    title,
+    render,
+    localFile,
+    positionMs,
+    atMs: command.atMs,
+  }];
+}
+
+/**
+ * Only the stream's own owner — or the room owner, who answers for the whole room — may
+ * stop a stream; an unknown id is `STREAM_REQUIRED` so the caller can tell "gone" from
+ * "not yours".
+ */
+function decidePlaybackStreamStop(state, command) {
+  const participant = Object.values(state.participants)
+    .find((p) => p.installationId === command.actorInstallationId);
+  if (!participant) throw new RoomRuleViolation('PARTICIPANT_NOT_FOUND', 'Participant not found');
+  const stream = state.playbackStreams?.[command.sourceId];
+  if (!stream) throw new RoomRuleViolation('STREAM_REQUIRED', 'Playback stream not found');
+  const isRoomOwner = command.actorInstallationId === state.primaryOwnerInstallationId ||
+    command.actorInstallationId === state.temporaryOwnerInstallationId;
+  if (stream.ownerInstallationId !== command.actorInstallationId && !isRoomOwner) {
+    throw new RoomRuleViolation('SOURCE_OWNER_REQUIRED', 'Only the stream owner or room owner can stop the stream');
+  }
+  return [{ type: 'playback_stream_stopped', sourceId: command.sourceId, atMs: command.atMs }];
+}
+
+/** §124: a stream whose owner left must not linger — nobody can pump it any more. */
+function withoutStreamsOf(playbackStreams, installationId) {
+  return Object.fromEntries(
+    Object.entries(playbackStreams ?? {}).filter(([, stream]) => stream.ownerInstallationId !== installationId),
+  );
 }
 
 function permissionAllowed(state, installationId, permission) {
@@ -344,7 +425,12 @@ export function applyRoomEvent(state, event) {
       const audioShare = left && state.audioShare?.sharedByInstallationId === left.installationId
         ? null
         : state.audioShare;
-      next = { ...state, participants, screenShare, audioShare };
+      // §124: streams whose owner is gone go with them — a viewer must not keep a tile
+      // pointed at a source nobody can pump any more.
+      const playbackStreams = left
+        ? withoutStreamsOf(state.playbackStreams, left.installationId)
+        : (state.playbackStreams ?? {});
+      next = { ...state, participants, screenShare, audioShare, playbackStreams };
       break;
     }
     case 'participant_reconnecting': {
@@ -367,7 +453,10 @@ export function applyRoomEvent(state, event) {
       const audioShare = banned && state.audioShare?.sharedByInstallationId === banned.installationId
         ? null
         : state.audioShare;
-      next = { ...state, participants, screenShare, audioShare, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
+      const playbackStreams = banned
+        ? withoutStreamsOf(state.playbackStreams, banned.installationId)
+        : (state.playbackStreams ?? {});
+      next = { ...state, participants, screenShare, audioShare, playbackStreams, bannedInstallations: [...new Set([...state.bannedInstallations, event.installationId])] };
       break;
     }
     case 'installation_unbanned':
@@ -431,6 +520,35 @@ export function applyRoomEvent(state, event) {
     case 'audio_share_stopped':
       next = { ...state, audioShare: null };
       break;
+    case 'playback_stream_started': {
+      const participant = state.participants[event.participantId];
+      next = {
+        ...state,
+        playbackStreams: {
+          ...(state.playbackStreams ?? {}),
+          [event.sourceId]: {
+            source: {
+              url: event.url,
+              title: event.title ?? null,
+              render: event.render ?? 'MEDIA',
+              localFile: event.localFile ?? null,
+            },
+            // Slice 1 has no per-stream command yet: a stream starts playing and its
+            // position is write-once until §124 gains per-stream control.
+            playing: true,
+            positionMs: event.positionMs,
+            ownerInstallationId: participant?.installationId ?? null,
+          },
+        },
+      };
+      break;
+    }
+    case 'playback_stream_stopped': {
+      const playbackStreams = { ...(state.playbackStreams ?? {}) };
+      delete playbackStreams[event.sourceId];
+      next = { ...state, playbackStreams };
+      break;
+    }
     default: throw new Error(`Unknown room event: ${event.type}`);
   }
   return { ...next, revision: state.revision + 1 };

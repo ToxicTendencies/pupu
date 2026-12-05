@@ -2,9 +2,14 @@ package app.pupu.watch.desktop
 
 import app.pupu.watch.client.ActiveTransport
 import app.pupu.watch.client.ClientUiState
+import app.pupu.watch.client.LoadMeter
 import app.pupu.watch.client.PlayerPreferences
+import app.pupu.watch.client.Reactions
 import app.pupu.watch.client.RoomClientController
 import app.pupu.watch.client.P2pPageSink
+import app.pupu.watch.client.TileSpec
+import app.pupu.watch.client.buildTileSpecs
+import app.pupu.watch.client.streamRenderFor
 import app.pupu.watch.client.youtube.YouTubeStreamResolver
 import app.pupu.watch.client.youtube.YouTubeSubtitleTrack
 import app.pupu.watch.core.playback.AudioMixer
@@ -22,14 +27,20 @@ import app.pupu.watch.core.playback.SubtitleTrack
 import app.pupu.watch.core.playback.Subtitles
 import app.pupu.watch.core.room.RoomState
 import app.pupu.watch.core.room.ScreenShareInfo
+import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.source.SourceType
+import javafx.animation.FadeTransition
+import javafx.animation.TranslateTransition
 import javafx.application.Platform
 import javafx.embed.swing.JFXPanel
 import javafx.scene.Scene
 import javafx.scene.media.Media
 import javafx.scene.media.MediaPlayer
 import javafx.scene.media.MediaView
+import javafx.scene.layout.Pane
 import javafx.scene.layout.StackPane
+import javafx.scene.text.Text
+import javafx.util.Duration
 import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.BorderLayout
@@ -42,6 +53,7 @@ import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
+import java.awt.GraphicsEnvironment
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.KeyboardFocusManager
@@ -109,8 +121,19 @@ private const val SOURCE_TRACK_PREFIX = "source::"
 /** Height of the transport strip under the video (play/seek/speed/quality/sound/cinema). */
 private const val TRANSPORT_HEIGHT = 48
 
-internal class PlaybackPanel(private val controller: RoomClientController) : JPanel(BorderLayout()) {
+internal class PlaybackPanel(
+    private val controller: RoomClientController,
+    /** Opens the room's «Общие права» dialog — the fix offered when SCREEN_SHARE is off. */
+    private val onOpenRights: () -> Unit = {},
+) : JPanel(BorderLayout()) {
     private val mediaView = MediaView().apply { isPreserveRatio = true }
+    /**
+     * §126 (разрез 3): reactions rise INSIDE the FX scene — a Swing overlay over the native
+     *  video peer would never paint (the old overlay bug). Mouse-transparent; added lazily
+     *  above the MediaView on the first reaction.
+     */
+    private val fxReactionLayer = Pane().apply { isMouseTransparent = true }
+
     private val fxRoot = StackPane().apply {
         style = "-fx-background-color: black;"
         children.add(mediaView)
@@ -146,6 +169,55 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         isVisible = false
     }
 
+    /** §126 (разрез 3): quick reactions — the «быстрые эмодзи» panel of UI-SCREENS 2.21. */
+    private val reactionButton = JButton("😀").apply {
+        toolTipText = "§126: быстрые реакции поверх просмотра"
+        addActionListener {
+            val popup = javax.swing.JPopupMenu()
+            Reactions.QUICK.forEach { emoji ->
+                popup.add(javax.swing.JMenuItem(emoji).apply {
+                    addActionListener { controller.sendReaction(emoji) }
+                })
+            }
+            popup.show(this, 0, -popup.preferredSize.height)
+        }
+    }
+
+    /** §77 (разрез 5): local reaction settings — включение · плотность · размер ·
+     *  прозрачность · скорость; applied live (showReaction re-reads the prefs per call). */
+    private val reactionsCheck = JCheckBox("Реакции").apply {
+        isSelected = controller.playerPreferences().reactionsEnabled
+        toolTipText = "§77: показывать летящие эмодзи поверх просмотра (локальная настройка)"
+        addActionListener { updatePlayerPrefs { it.copy(reactionsEnabled = isSelected) } }
+    }
+
+    private fun reactionsSlider(
+        label: String, min: Int, max: Int,
+        getter: (PlayerPreferences) -> Int,
+        setter: (PlayerPreferences, Int) -> PlayerPreferences,
+        tip: String,
+    ) = JPanel(BorderLayout(4, 0)).apply {
+        add(JLabel(label), BorderLayout.WEST)
+        val slider = JSlider(min, max, getter(controller.playerPreferences()))
+        slider.toolTipText = tip
+        slider.addChangeListener {
+            if (!slider.valueIsAdjusting) updatePlayerPrefs { setter(it, slider.value) }
+        }
+        add(slider, BorderLayout.CENTER)
+    }
+
+    private val reactionsSettingsRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
+        add(reactionsCheck)
+        add(reactionsSlider("Размер", 24, 72,
+            { it.reactionsSize }, { p, v -> p.copy(reactionsSize = v) }, "§77: размер эмодзи"))
+        add(reactionsSlider("Прозрачность", 30, 100,
+            { it.reactionsOpacity }, { p, v -> p.copy(reactionsOpacity = v) }, "§77: прозрачность летящих эмодзи"))
+        add(reactionsSlider("Плотность", 2, 20,
+            { it.reactionsDensity }, { p, v -> p.copy(reactionsDensity = v) }, "§77: сколько реакций одновременно"))
+        add(reactionsSlider("Скорость", 1, 5,
+            { it.reactionsSpeed }, { p, v -> p.copy(reactionsSpeed = v) }, "§77: скорость подъёма (1 — медленно, 5 — быстро)"))
+    }
+
     // --- screen share (§123, plan slice 2) --------------------------------------------
     /** The sharer's capture loop; it starts only once the room confirms our share. */
     private val screenSharer = ScreenSharer(controller) { message ->
@@ -155,11 +227,15 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
 
     /** Surface the user picked, applied when the snapshot shows us as the sharer. */
     @Volatile private var pendingShareSurface: ShareSurface? = null
+    /** The live red dashed marker of a shared region (§123): drag it to move the capture. */
+    private var regionOverlay: RegionOverlay? = null
     private var captureProblem: String? = null
     private var stoppingShare = false
     private var shareRowShown = false
 
     private lateinit var shareRow: JPanel
+    /** §124 разрез 4б: wraps the engine's capture dock; visible exactly while we pump a PAGE stream. */
+    private lateinit var streamDockRow: JPanel
     private val shareStatusLabel = JLabel(" ", JLabel.LEFT).apply {
         foreground = Ui.onVideo
         font = font.deriveFont(Font.PLAIN, 13f)
@@ -228,6 +304,43 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         browserEngine.captureDue = { controller.pageFrameDue() }
         browserEngine.onPageFrame = { jpeg -> controller.pageFrameReady(jpeg) }
         browserEngine.onCaptureSize = { w, h -> controller.configurePageStream(w, h, controller.pageStreamFps()) }
+        // §124 разрез 4б: the owner's per-stream capture feeds the multi-pump (разрез 3).
+        // With viewers the pump's own gate decides; without them the visible self-tile keeps
+        // the capture alive (the same «самому видно» deal as the screen preview).
+        browserEngine.streamCaptureDue = { sourceId ->
+            if (controller.streamActive(sourceId)) {
+                controller.streamFrameDue(sourceId)
+            } else {
+                sourceId in tileBoard.renderedKeys
+            }
+        }
+        browserEngine.onStreamFrame = { sourceId, jpeg ->
+            controller.streamFrameReady(sourceId, jpeg)
+            // §43 (разрез 7): decide BEFORE the expensive decode — a lazy or frozen tile
+            // must not burn the CPU its viewer is trying to save.
+            if (tileBoard.shouldRenderFrame(sourceId)) {
+                val startedAt = System.nanoTime()
+                val image = runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) }.getOrNull()
+                noteFrameWork((System.nanoTime() - startedAt) / 1_000_000)
+                // Our own streams are captured here, so this IS the self-view: draw it too.
+                if (image != null) {
+                    SwingUtilities.invokeLater {
+                        if (!shutdownDone) tileBoard.frame(sourceId, image)
+                    }
+                }
+            }
+        }
+        browserEngine.onStreamCaptureSize = { sourceId, w, h ->
+            controller.configureStream(sourceId, w, h, controller.streamFps(sourceId))
+        }
+        // §42 (разрез 7): the owner's class + load scale the snapshot down before the encode.
+        browserEngine.streamScale = { sourceId -> controller.streamScale(sourceId) }
+        // §43: the encode half of this device's frame work feeds the same load level.
+        browserEngine.onCaptureWork = { workMs -> noteFrameWork(workMs) }
+        // §126 (разрез 3): whatever owns the video draws the reaction (see showReaction).
+        controller.onReaction = { _, emoji ->
+            SwingUtilities.invokeLater { if (!shutdownDone) showReaction(emoji) }
+        }
         browserEngine.onSiteState = { url ->
             controller.publishPageState(url)
             SwingUtilities.invokeLater { if (!shutdownDone) siteStatusLabel.text = url }
@@ -257,10 +370,26 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         }
         // §123 preview: the sharer draws their own frames — with no viewer attached the
         // pump sends nothing, so this local copy is the only live picture of the share.
+        // It feeds BOTH surfaces: the row thumbnail and (while it is showing) the big
+        // SCREEN card — the Discord-style «самому же её видно».
         controller.onScreenPreview = { jpeg ->
             val image = runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) }.getOrNull()
             if (image != null) {
-                SwingUtilities.invokeLater { if (!shutdownDone) renderSharePreview(image) }
+                SwingUtilities.invokeLater {
+                    if (shutdownDone) return@invokeLater
+                    renderSharePreview(image)
+                    renderScreenFrame(image)
+                }
+            }
+        }
+        // §124 (разрез 4): reassembled frames of the PAGE streams this device renders —
+        // decoded off the EDT, drawn by the matching tile.
+        controller.onStreamFrame = { sourceId, jpeg ->
+            val image = runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) }.getOrNull()
+            if (image != null) {
+                SwingUtilities.invokeLater {
+                    if (!shutdownDone) tileBoard.frame(sourceId, image)
+                }
             }
         }
         // §66 (slice6а): decoded shared voice straight to the sound line; the line's own
@@ -307,6 +436,19 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     }
     private var currentCard = "EMPTY"
     private var cardBeforeScreen: String? = null
+    // §124 разрез 4: the tile board (Фокус/Плитка). Tiles are never moved between
+    // containers — JavaFX peers die on reparenting (see the cinema note) — the board only
+    // hides tiles and swaps its own layout.
+    private val tileBoard = TileBoard(
+        onFocused = { key -> focusTileSource(key) },
+        onBackToGrid = { showTileMode() },
+        // §41/§43: focus, resize or a load change — the watch set and the owner follow.
+        onPrioritiesChanged = { pushRenderedStreams() },
+    )
+    private var cardBeforeTiles: String? = null
+    private var focusedStreamKey: String? = null
+    private var cardPausedForTiles = false
+    private var cardWasPlayingBeforeTiles = false
     private val videoContainer = JPanel(videoCards).apply {
         preferredSize = Dimension(880, 495)
         // BoxLayout does not stretch children beyond preferredSize unless maximumSize allows it;
@@ -352,6 +494,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         add(pageCard, "PAGE")
         add(screenCard, "SCREEN")
         add(emptyCard, "EMPTY")
+        add(tileBoard, "TILES")
     }
     private var activeEngine: PlaybackProvider? = null
 
@@ -489,6 +632,11 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
     private val cinemaButton = JButton("Кино (F11)").apply {
         toolTipText = "Во весь экран (Esc — выйти)"
         addActionListener { toggleCinema() }
+    }
+    /** §124 разрез 4: switches the video area between the single card and the tile grid. */
+    private val tilesButton = JButton("Плитка").apply {
+        toolTipText = "Несколько источников сеткой 3×3 (Esc — назад)"
+        addActionListener { toggleTileMode() }
     }
     private val subtitleTracks = mutableListOf<SubtitleTrack>()
     private var rebuildingSubtitleTracks = false
@@ -635,12 +783,15 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             add(rateCombo)
             add(muteButton)
             add(volumeSlider)
+            add(reactionButton)
+            add(tilesButton)
             add(cinemaButton)
         }, BorderLayout.EAST)
         videoStack.addMouseListener(object : MouseAdapter() {
             // Double-click on the video area toggles cinema, like every mainstream player.
+            // In the tile view the double-click belongs to the tiles (grid ⇄ focus).
             override fun mouseClicked(e: MouseEvent?) {
-                if (e?.clickCount == 2 && e.button == 1) toggleCinema()
+                if (e?.clickCount == 2 && e.button == 1 && currentCard != "TILES") toggleCinema()
             }
         })
         videoStack.addComponentListener(object : ComponentAdapter() {
@@ -655,11 +806,17 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             add(JButton("Файл…").apply { addActionListener { pickLocalFile() } })
             add(JButton("Играть").apply { addActionListener { startFromUrlField() } })
             add(JButton("Открыть сайт").apply { addActionListener { openSiteFromUrlField() } })
+            add(JButton("В плитку").apply {
+                toolTipText = "Запустить ссылку как отдельный поток — появится плиткой (§124)"
+                addActionListener { startStreamFromUrlField() }
+            })
             add(JButton("Стоп").apply { addActionListener { controller.stopPlayback() } })
             add(maskInputsCheck)
             add(claimButton)
         }, BorderLayout.EAST)
         bodyPanel.add(urlRow)
+        // §77 (разрез 5): local reaction settings — one compact row under the URL line.
+        bodyPanel.add(reactionsSettingsRow)
         // Transport controls (play/seek/time/speed/quality/sound/cinema) live in the strip under
         // the video; the panel below keeps the URL, subtitle settings, queue and suggestions.
 
@@ -676,7 +833,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             }, BorderLayout.CENTER)
             add(sharePreviewView, BorderLayout.EAST)
         }
-        shareScreenButton.addActionListener { startShare(ShareSurface.Screen, "FULL_SCREEN") }
+        shareScreenButton.addActionListener { pickScreen { startShare(it, "FULL_SCREEN") } }
         shareRegionButton.addActionListener {
             pickRegion { rect -> startShare(ShareSurface.Region(rect), "REGION") }
         }
@@ -694,6 +851,17 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         }
         shareRow.isVisible = false
         bodyPanel.add(shareRow)
+
+        // §124 разрез 4б: the capture dock — a visible row of small cells, each clipping a
+        // FULL-SIZE hidden-behind browser. JOGL requires shown widgets (measured: GLException
+        // when invisible, getGL()==null once hidden), so «hidden capture» is really «shown
+        // but clipped to a corner» — and the corner doubles as the owner's live self-view.
+        streamDockRow = JPanel(BorderLayout(6, 0)).apply {
+            add(JLabel("Потоки (снимаются):").apply { border = EmptyBorder(0, 6, 0, 0) }, BorderLayout.WEST)
+            add(browserEngine.streamDock, BorderLayout.CENTER)
+            isVisible = false
+        }
+        bodyPanel.add(streamDockRow)
 
         // §66 (plan slice6а): the audio toggles. The microphone shipped in6а, the system
         // sound in6б (Windows WASAPI loopback); «Звук приложения» arrives with its own
@@ -840,6 +1008,10 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         loopback.stop()
         stopVoiceSender()
         voiceOutput.close()
+        hideRegionOverlay()
+        runCatching { controller.onStreamFrame = null }
+        runCatching { tileBoard.shutdown() }
+        controller.onReaction = null
         runCatching { screenSharer.shutdown() }
         runCatching { browserEngine.shutdown() }
         runCatching { youtubeResolverExecutor.shutdownNow() }
@@ -1136,6 +1308,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
 
     fun render(state: ClientUiState) {
         renderShareState(state)
+        renderTiles(state)
         val playback = state.playback
         if (playback == null) {
             renderSource(null)
@@ -1148,6 +1321,185 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         renderSource(playback.source)
         renderQueue(playback.queue)
         renderSuggestions(playback.suggestions)
+    }
+
+    // --- §124 разрез 4: the tile board (Фокус / Плитка) --------------------------------
+
+    /** Keeps the board in step with the room's sources and tells the controller which
+     *  PAGE-stream tiles are on screen — frames are only worth opening for those. */
+    private fun renderTiles(state: ClientUiState) {
+        tileBoard.render(tileSources(state))
+        pushRenderedStreams()
+        // §124 разрез 4б: our own PAGE streams are captured by their own browsers in the dock.
+        val me = controller.identity.installationId
+        val ownPageStreams = (state.room?.playbackStreams ?: emptyMap())
+            .filterValues { it.ownerInstallationId == me && it.source.render == PlaybackRender.PAGE }
+        streamDockRow.isVisible = ownPageStreams.isNotEmpty()
+        browserEngine.syncStreamSites(ownPageStreams.mapValues { it.value.source.url })
+    }
+
+    /**
+     * §41/§43 (разрез 7): the watched set follows the on-screen FRAME tiles (inside the §43
+     * cap) and the owner is told what each of them deserves — priorities AFTER the watch, so
+     * every class lands on an open channel (or its queue).
+     */
+    private fun pushRenderedStreams() {
+        controller.setRenderedStreams(tileBoard.renderedKeys)
+        pushStreamPriorities()
+    }
+
+    /** §41: tell the owner what each visible stream is on our board. */
+    private fun pushStreamPriorities() {
+        controller.setStreamPriorities(tileBoard.priorities())
+    }
+
+    /** §43 (разрез 7): measured frame work (encode + decode) → the load level that drives
+     *  the §42 capture ladder and the §43 active cap. */
+    private val frameLoadMeter = LoadMeter()
+
+    private fun noteFrameWork(workMs: Long) {
+        val level = frameLoadMeter.record(workMs)
+        if (level == controller.streamLoad) return
+        controller.setStreamLoad(level)
+        // The cap decides which tiles stay active — re-evaluate on the EDT.
+        SwingUtilities.invokeLater { tileBoard.load = level }
+    }
+
+    /**
+     * §126 (разрез 3): reactions draw over the CURRENT video surface — the page overlay for
+     * CEF/WebView (the surface is the page), the FX scene overlay for JavaFX. A Swing layer
+     * over either native peer would never paint (the old overlay bug), so neither path uses one.
+     */
+    private fun showReaction(emoji: String) {
+        val prefs = controller.playerPreferences()
+        if (!prefs.reactionsEnabled) return
+        if (fxOwnsVideo()) {
+            if (fxReactionLayer.parent == null) fxRoot.children.add(fxReactionLayer)
+            fxShowReaction(emoji, prefs)
+        } else {
+            browserEngine.showReaction(
+                emoji,
+                prefs.reactionsSize,
+                Reactions.opacity01(prefs.reactionsOpacity),
+                Reactions.durationMs(prefs.reactionsSpeed).toInt(),
+                Reactions.densityMax(prefs.reactionsDensity),
+            )
+        }
+    }
+
+    /** §126: one emoji rises inside the FX scene and leaves with the transition. */
+    private fun fxShowReaction(emoji: String, prefs: PlayerPreferences) {
+        val text = Text(emoji)
+        text.fill = javafx.scene.paint.Color.WHITE
+        text.font = javafx.scene.text.Font.font(prefs.reactionsSize.toDouble())
+        text.opacity = Reactions.opacity01(prefs.reactionsOpacity).toDouble()
+        Platform.runLater {
+            while (fxReactionLayer.children.size >= Reactions.densityMax(prefs.reactionsDensity)) {
+                fxReactionLayer.children.removeAt(0)
+            }
+            fxReactionLayer.children.add(text)
+            val width = fxReactionLayer.width
+            val height = fxReactionLayer.height
+            text.translateX = width * (0.10 + Math.random() * 0.65)
+            text.translateY = height * 0.75
+            val duration = Duration.millis(Reactions.durationMs(prefs.reactionsSpeed).toDouble())
+            val rise = TranslateTransition(duration, text)
+            rise.toY = -height * 0.35
+            val fade = FadeTransition(duration, text)
+            fade.toValue = 0.0
+            rise.setOnFinished { fxReactionLayer.children.remove(text) }
+            rise.play()
+            fade.play()
+        }
+    }
+
+    /** §36: main playback + every stream; capped at the3×3 grid with an honest «+N» badge. */
+    private fun tileSources(state: ClientUiState): List<TileSpec> = buildTileSpecs(
+        state = state,
+        resolveMainUrl = { controller.playableUrlFor(it, state.activeTransport) },
+        mainPositionMs = { extrapolatedPositionMs(it) },
+    )
+
+    /** The «Плитка»/«Фокус» toggle — one button, two states. */
+    fun toggleTileMode() {
+        if (currentCard == "TILES" && focusedStreamKey == null) focusMainSource() else showTileMode()
+    }
+
+    /**
+     * Esc from the tile view: a focused stream goes back to the grid, the grid back to the
+     * main card; returns false when the key belongs to someone else (cinema keeps it).
+     */
+    fun backFromTileFocus(): Boolean = when {
+        currentCard == "TILES" && focusedStreamKey != null -> {
+            showTileMode()
+            true
+        }
+        currentCard == "TILES" -> {
+            focusMainSource()
+            true
+        }
+        else -> false
+    }
+
+    private fun showTileMode() {
+        if (currentCard != "TILES") cardBeforeTiles = currentCard
+        focusedStreamKey = null
+        tileBoard.setFocused(null)
+        showVideoCard("TILES")
+        pauseCardForTiles()
+        tilesButton.text = "Фокус"
+    }
+
+    private fun focusTileSource(key: String) {
+        if (key == "more") return
+        if (key == "main") {
+            focusMainSource()
+            return
+        }
+        if (currentCard != "TILES") cardBeforeTiles = currentCard
+        focusedStreamKey = key
+        tileBoard.setFocused(key)
+        showVideoCard("TILES")
+        pauseCardForTiles()
+        tilesButton.text = "Фокус"
+    }
+
+    private fun focusMainSource() {
+        focusedStreamKey = null
+        tileBoard.setFocused(null)
+        resumeCardFromTiles()
+        showVideoCard(cardBeforeTiles ?: "EMPTY")
+        cardBeforeTiles = null
+        tilesButton.text = "Плитка"
+    }
+
+    /** The card keeps native peers: hide-and-pause instead of reparenting (§ cinema note). */
+    private fun pauseCardForTiles() {
+        val player = mediaPlayer ?: return
+        if (cardPausedForTiles) return
+        cardPausedForTiles = true
+        cardWasPlayingBeforeTiles = player.status == MediaPlayer.Status.PLAYING
+        player.pause()
+    }
+
+    private fun resumeCardFromTiles() {
+        if (!cardPausedForTiles) return
+        cardPausedForTiles = false
+        if (cardWasPlayingBeforeTiles) mediaPlayer?.play()
+    }
+
+    /** §124: the URL field starts an independent stream — its own tile, its own position.
+     *  Video links (YouTube/mp4/…) play in the tile's own player; anything else is a PAGE
+     *  stream pumped as frames from this device's hidden per-source browser (разрез 4б). */
+    private fun startStreamFromUrlField() {
+        val url = urlField.text.trim()
+        if (url.isEmpty()) {
+            sourceLabel.text = "Вставьте ссылку, чтобы запустить поток"
+            return
+        }
+        val render = streamRenderFor(url)
+        controller.startPlaybackStream(url, render = render)
+        sourceLabel.text = "Отправляю как поток — появится плиткой"
     }
 
     private fun renderSource(source: PlaybackSource?) {
@@ -1287,6 +1639,7 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             setShareRowVisible(false)
             setSoundRowVisible(false)
             setSharePreviewVisible(false)
+            hideRegionOverlay()
             return
         }
         setShareRowVisible(true)
@@ -1294,6 +1647,12 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         val share = room.screenShare
         val weAreSharer = share?.sharedByInstallationId == controller.identity.installationId
         setSharePreviewVisible(weAreSharer)
+        // The region marker lives exactly while WE share a region: before the confirmation
+        // it follows the pending surface, after it the started one (dragging updates the
+        // capture live, so the overlay is its own source of truth for the rectangle).
+        val ourRegion = (screenSharer.activeSurface as? ShareSurface.Region)?.rect
+            ?: (pendingShareSurface as? ShareSurface.Region)?.rect
+        if (weAreSharer && ourRegion != null) showRegionOverlay(ourRegion) else hideRegionOverlay()
 
         // §66 (slice6а/6б): capture runs only while the room confirms we are the speaker
         // and a toggle still wants the source; both toggles lock while someone else speaks.
@@ -1339,20 +1698,28 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
             shareStatusLabel.text = captureProblem ?: "Идёт показ: ${screenShareTypeLabel(share.sourceType)}"
         } else {
             stoppingShare = false
-            if (screenSharer.activeSurface != null || pendingShareSurface != null) {
-                screenSharer.stop()
-                pendingShareSurface = null
-            }
+            if (screenSharer.activeSurface != null) screenSharer.stop()
+            // A freshly clicked start is still waiting for the room's confirmation, and the
+            // local state is pre-mutation for a moment after the click. Dropping the pending
+            // surface HERE made that confirmed start fall into the "restarted without a
+            // surface" branch above — which stops the very share it had just announced
+            // («показ появляется на мгновение и отключается», live report 2026-12-02).
+            // Only a foreign share cancels a pending start; nothing else.
+            if (share != null) pendingShareSurface = null
             // captureProblem deliberately survives: after an auto-stop (§123 «корректное
             // завершение») the owner must still see WHY the share ended.
             shareStatusLabel.text = share?.let { screenShareStatusText(it, room) } ?: captureProblem ?: " "
         }
 
-        val showScreenCard = share != null && !weAreSharer
+        // §123 + «как в Discord»: the SHARER sees their own demonstration in the big video
+        // area too (fed from onScreenPreview below), not only as the row thumbnail — the
+        // card restores itself the moment the share ends.
+        val showScreenCard = share != null
         if (showScreenCard && currentCard != "SCREEN") {
             cardBeforeScreen = currentCard
-            screenStatusLabel.text = when (state.activeTransport) {
-                ActiveTransport.INTERNET -> screenShareStatusText(share!!, room)
+            screenStatusLabel.text = when {
+                weAreSharer || state.activeTransport == ActiveTransport.INTERNET ->
+                    screenShareStatusText(share!!, room)
                 else -> "Screen share доступен только в интернет-комнате"
             }
             screenFrameView.icon = null
@@ -1393,8 +1760,27 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
 
     /** Publishes the chosen surface; the capture itself starts when the room confirms it. */
     private fun startShare(surface: ShareSurface, type: String, sourceId: String? = null) {
-        if (controller.state().room == null) {
+        val room = controller.state().room
+        if (room == null) {
             shareStatusLabel.text = "Сначала войдите в комнату"
+            return
+        }
+        // §24 «по правилам»: SCREEN_SHARE defaults to OFF and the room owner has no bypass —
+        // offer the fix directly instead of hoping the status line gets read.
+        if (!room.permissions.isAllowed(controller.identity.installationId, Permission.SCREEN_SHARE)) {
+            val choice = JOptionPane.showOptionDialog(
+                this,
+                "Нет права «Показ экрана» в этой комнате (оно выключено по умолчанию).\n\n" +
+                    "Включите: «Общие права» → SCREEN_SHARE → «Разрешено» → ОК,\n" +
+                    "либо нажмите «Открыть права» здесь.",
+                "Показ экрана",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE,
+                null,
+                arrayOf("Открыть права", "Позже"),
+                "Открыть права",
+            )
+            if (choice == 0) onOpenRights()
             return
         }
         captureProblem = null
@@ -1426,6 +1812,19 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
         if (!visible) sharePreviewView.icon = null
         shareRow.revalidate()
         shareRow.repaint()
+    }
+
+    /** Shows (or repositions) the region marker; an unchanged rectangle keeps its overlay. */
+    private fun showRegionOverlay(region: Rectangle) {
+        val existing = regionOverlay
+        if (existing != null && existing.currentRegion() == region) return
+        existing?.dispose()
+        regionOverlay = RegionOverlay(region) { moved -> screenSharer.moveRegion(moved) }.also { it.isVisible = true }
+    }
+
+    private fun hideRegionOverlay() {
+        regionOverlay?.dispose()
+        regionOverlay = null
     }
 
     private fun setSoundRowVisible(visible: Boolean) {
@@ -1481,8 +1880,34 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
      * The overlay itself is never part of the picture — sharing crops a plain full-screen
      * grab, so the visible selector stays on the sharer's screen only.
      */
+    /** §123 «выбор экрана»: which monitor to demonstrate — or the whole virtual desktop. */
+    private fun pickScreen(onPicked: (ShareSurface.Screen) -> Unit) {
+        val devices = GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices
+        val options = ArrayList<Any>(devices.size + 1)
+        options.add("Все экраны сразу")
+        devices.forEachIndexed { index, device ->
+            val b = device.defaultConfiguration.bounds
+            options.add("Монитор ${index + 1} — ${b.width}×${b.height}")
+        }
+        val choice = JOptionPane.showInputDialog(
+            this,
+            "Какой экран показывать?",
+            "Показ экрана",
+            JOptionPane.PLAIN_MESSAGE,
+            null,
+            options.toTypedArray(),
+            options[0],
+        ) ?: return
+        val index = options.indexOf(choice)
+        onPicked(if (index <= 0) ShareSurface.Screen() else ShareSurface.Screen(devices[index - 1].defaultConfiguration.bounds))
+    }
+
     private fun pickRegion(onPicked: (Rectangle) -> Unit) {
         val bounds = ScreenCapture.virtualBounds()
+        // A frozen grab behind the dim: the user must SEE what they are selecting. The plain
+        // panel before showed only gray (its default background under the tint), and the
+        // eventual capture is taken after this overlay is disposed, so it never lands in it.
+        val snapshot = runCatching { ScreenCapture().screen() }.getOrNull()
         val selection = Rectangle()
         val overlay = object : JFrame("Выбор области") {
             init {
@@ -1493,6 +1918,9 @@ internal class PlaybackPanel(private val controller: RoomClientController) : JPa
                     override fun paintComponent(g: Graphics) {
                         super.paintComponent(g)
                         val g2 = g as Graphics2D
+                        if (snapshot != null) {
+                            g2.drawImage(snapshot, 0, 0, width, height, null)
+                        }
                         g2.color = Color(0, 0, 0, 90)
                         g2.fillRect(0, 0, width, height)
                         if (!selection.isEmpty) {

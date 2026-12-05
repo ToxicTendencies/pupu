@@ -117,6 +117,47 @@ fun main() {
             }
             host.sendChatTextLocal("владелец может")
             check(host.chatHistory().any { it.text == "владелец может" }) { "Owner bypasses chat permission" }
+
+            // §126 (разрез 2): reactions ride the same wire — broadcast to clients, echoed to
+            // the host listener (same envelope hook), and NEVER appended to the history.
+            val historyBefore = host.chatHistory().size
+            guest.sendReaction(roomId, "🔥")
+            val guestReaction = requireNotNull(guest.awaitMessage("reaction")) { "LAN reaction must broadcast" }
+            val guestPayload = guestReaction["payload"].asObject("payload")
+            check(guestPayload.string("emoji") == "🔥") { "The emoji must survive the wire" }
+            check(guestPayload.string("nickname") == "Guest") { "The host stamps the nickname" }
+            val localDeadline2 = System.currentTimeMillis() + 5_000
+            while (System.currentTimeMillis() < localDeadline2 &&
+                localChatEnvelopes.none { (it["payload"].asObject("payload")["emoji"] as? String) == "🔥" }
+            ) {
+                Thread.sleep(50)
+            }
+            check(localChatEnvelopes.any { (it["payload"].asObject("payload")["emoji"] as? String) == "🔥" }) {
+                "Host UI listener must receive reactions"
+            }
+            check(host.chatHistory().size == historyBefore) { "A reaction must never enter the chat history" }
+
+            // The host's own reaction reaches LAN clients through the same broadcast.
+            host.sendReactionLocal("🙂")
+            val fromHostReaction = requireNotNull(guest.awaitMessage("reaction")) { "Host reaction must reach clients" }
+            check(fromHostReaction["payload"].asObject("payload").string("emoji") == "🙂")
+
+            // Reactions are independent of the (disabled) chat right — §77 separates them,
+            // and an empty emoji is rejected with its own code.
+            guest.sendReaction(roomId, "")
+            val badReaction = requireNotNull(guest.awaitMessage("error")) { "Empty emoji must be refused" }
+            check(badReaction["payload"].asObject("payload").string("code") == "REACTIONS_INVALID") {
+                "Wrong code: ${badReaction["payload"].asObject("payload").string("code")}"
+            }
+
+            // §77 «отключить полностью»: the REACTIONS right gates a participant on LAN too.
+            host.executeLocal(RoomCommand.SetDefaultPermission(ownerIdentity.installationId, Permission.REACTIONS, false))
+            check(guest.awaitMessage("room_snapshot") != null)
+            guest.sendReaction(roomId, "👍")
+            val deniedReaction = requireNotNull(guest.awaitMessage("error")) { "Disabled reactions must deny" }
+            check(deniedReaction["payload"].asObject("payload").string("code") == "REACTIONS_REQUIRED") {
+                "Wrong code: ${deniedReaction["payload"].asObject("payload").string("code")}"
+            }
         }
     }
 

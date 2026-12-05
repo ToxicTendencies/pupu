@@ -5,6 +5,8 @@ import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.RoomId
 import app.pupu.watch.core.SourceId
 import app.pupu.watch.core.SessionId
+import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.rights.PermissionPolicy
 import app.pupu.watch.core.source.ContentSource
 import app.pupu.watch.core.source.SourceType
@@ -38,6 +40,25 @@ data class AudioShareInfo(
     val sharedByInstallationId: InstallationId,
 )
 
+/** §124 multi-view: the source half of a secondary playback stream — what to show and how
+ *  it renders. Playing/position/owner live in [PlaybackStreamInfo]; the queue and the
+ *  synced position stay with the primary `playback_state`. */
+data class PlaybackStreamSource(
+    val url: String,
+    val title: String? = null,
+    val render: PlaybackRender = PlaybackRender.MEDIA,
+    val localFile: LocalFileShare? = null,
+)
+
+/** One independently controlled stream in [RoomState.playbackStreams] (§124). The id is
+ *  minted by the engine and is what viewers use in `p2p_want` and the `src:<id>` channel. */
+data class PlaybackStreamInfo(
+    val source: PlaybackStreamSource,
+    val playing: Boolean,
+    val positionMs: Long,
+    val ownerInstallationId: InstallationId,
+)
+
 data class RoomState(
     val id: RoomId,
     val lifecycle: RoomLifecycle,
@@ -54,6 +75,9 @@ data class RoomState(
     val screenShare: ScreenShareInfo? = null,
     /** §66: the active audio share (null = silent room); same snapshot contract. */
     val audioShare: AudioShareInfo? = null,
+    /** §124 multi-view: secondary playback streams { sourceId → info }; a snapshot from an
+     *  older backend has no key, which reads as an empty map (no streams). */
+    val playbackStreams: Map<String, PlaybackStreamInfo> = emptyMap(),
     val remoteControlParticipantId: ParticipantId? = null,
 ) {
     /** Derived from [screenShare] — one source of truth for the active sharer. */

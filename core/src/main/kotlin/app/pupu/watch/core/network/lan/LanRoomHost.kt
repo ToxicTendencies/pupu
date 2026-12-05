@@ -217,6 +217,8 @@ class LanRoomHost(
                 "room_command" -> command(context, message, requestId)
                 "room_snapshot_request" -> snapshot(context, requestId)
                 "chat_send" -> chatSend(context, message, requestId)
+                // §126 (разрез 2): ephemeral reactions — same wire, no store, no history.
+                "reaction" -> reactionSend(context, message)
                 "chat_history_request" -> chatHistoryRequest(context, message, requestId)
                 "playback_start" -> playbackStart(context, message, requestId)
                 "playback_stop" -> playbackStop(context, message, requestId)
@@ -512,6 +514,43 @@ class LanRoomHost(
 
     private fun broadcastChatMessage(chatMessage: app.pupu.watch.core.chat.ChatMessage) {
         val encoded = envelope("chat_message", mapOf("roomId" to roomId.value, "message" to ChatWireCodec.encode(chatMessage)))
+        for (context in clients.values) runCatching { context.channel.send(encoded) }
+        runCatching { chatListener.onChat(encoded) }
+    }
+
+    /**
+     * §126 (разрез 2): a LAN reaction — validated (right + emoji) like a chat line, echoed to
+     * every client AND to the local UI through the same envelope hook, and NEVER stored:
+     * reactions are ephemeral (§77 keeps rate/permission decisions on top of this).
+     */
+    private fun reactionSend(context: ClientContext, message: Map<String, Any?>) {
+        val payload = message["payload"].asObject("payload")
+        ensureRoom(payload)
+        val participantId = context.participantId ?: throw RoomRuleViolation("Connection is not in room")
+        val room = snapshot()
+        ChatRules.requirePermission(room, context.channel.peer.installationId, Permission.REACTIONS)
+        val emoji = ((payload["emoji"] as? String) ?: "").trim()
+        if (emoji.isEmpty() || emoji.length > 16) {
+            throw ChatRuleViolation("REACTIONS_INVALID", "Reaction emoji is invalid")
+        }
+        val nickname = room.participants[participantId]?.nickname ?: "Участник"
+        broadcastReaction(emoji, nickname, context.channel.peer.installationId.value)
+    }
+
+    /** §126: the hosting device's own reaction — same path, no history, no local publish. */
+    fun sendReactionLocal(emoji: String) {
+        val normalized = emoji.trim()
+        if (normalized.isEmpty() || normalized.length > 16) return
+        val nickname = snapshot().participants.values
+            .firstOrNull { it.installationId == hostIdentity.installationId }?.nickname ?: "Хост"
+        broadcastReaction(normalized, nickname, hostIdentity.installationId.value)
+    }
+
+    private fun broadcastReaction(emoji: String, nickname: String, installationId: String) {
+        val encoded = envelope("reaction", mapOf(
+            "roomId" to roomId.value, "emoji" to emoji, "nickname" to nickname,
+            "installationId" to installationId,
+        ))
         for (context in clients.values) runCatching { context.channel.send(encoded) }
         runCatching { chatListener.onChat(encoded) }
     }

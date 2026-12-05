@@ -4,6 +4,8 @@ import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.SessionId
 import app.pupu.watch.core.SourceId
+import app.pupu.watch.core.playback.LocalFileShare
+import app.pupu.watch.core.playback.PlaybackRender
 import app.pupu.watch.core.rights.Permission
 
 sealed interface RoomEvent {
@@ -54,6 +56,20 @@ sealed interface RoomEvent {
     ) : RoomEvent
 
     data class AudioShareStopped(val participantId: ParticipantId) : RoomEvent
+
+    // §124 multi-view events: the id comes from the engine (backend mints it with
+    // crypto.randomUUID), the participant resolves to the stream's owner on apply.
+    data class PlaybackStreamStarted(
+        val sourceId: String,
+        val participantId: ParticipantId,
+        val url: String,
+        val title: String?,
+        val render: PlaybackRender,
+        val localFile: LocalFileShare?,
+        val positionMs: Long,
+    ) : RoomEvent
+
+    data class PlaybackStreamStopped(val sourceId: String) : RoomEvent
 
     // Remote control events
     data class CursorPositionChanged(

@@ -3,16 +3,19 @@ package app.pupu.watch.android
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -28,12 +31,15 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.InputType
 import android.util.Base64
+import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -229,6 +235,39 @@ class MainActivity : Activity() {
     @Volatile private var siteMaskChangedAtMs = 0L
     private var lastCaptureWidth = 0
     private var lastCaptureHeight = 0
+
+    // §124 разрез 5 (плитка Android): the adaptive tile board and the owner-side capture
+    // of N PAGE-stream browsers (the boundary deferred from разрез 4б).
+    private var tileBoard: TileBoardView? = null
+    private var tilesButton: Button? = null
+
+    /** §81.1 (разрез 2): standard picture-in-picture — the window shrinks to the video. */
+    private var pipButton: Button? = null
+    private var pipActive = false
+
+    /** Chrome hidden on entering PiP — restored verbatim (rows have conditional visibility). */
+    private var pipHidden: List<Pair<View, Int>> = emptyList()
+
+    /** §126 (разрез 4): the emoji layer inside the video container (topmost child). */
+    private var reactionOverlay: FrameLayout? = null
+
+    /** §81.2 (разрез 3): the bubble «поверх приложений» — its own window, its own PlayerView
+     *  on the process-scoped player (§95); no activity view is ever moved (the reparent ban). */
+    private var overlayActive = false
+    private var overlayPermissionPending = false
+    private var overlayJustAdopted = false
+    private var overlayButton: Button? = null
+    /** True while the board covers the video area — main card players must stay silent. */
+    private var tileModeOn = false
+    /** Root layout + the settings scroll — [fitVideoHeight] measures its growth against them. */
+    private var rootLayout: LinearLayout? = null
+    private var settingsScroll: ScrollView? = null
+    /** Stream id → its browser + loaded url; the dock renders these, the tick captures them. */
+    private val streamSites = LinkedHashMap<String, android.webkit.WebView>()
+    private val streamSiteUrls = mutableMapOf<String, String>()
+    private val streamSiteSizes = mutableMapOf<String, Pair<Int, Int>>()
+    private lateinit var streamDockRow: LinearLayout
+    private lateinit var streamDockLabel: TextView
     // §123 screen share (plan slice 3): the projection itself lives in [ScreenShareService]
     // (process scope, survives rotations); the activity owns the consent flow, the region
     // picker, the share row and the viewer's card.
@@ -265,7 +304,14 @@ class MainActivity : Activity() {
     private val pageCaptureTick = object : Runnable {
         override fun run() {
             captureSiteFrame()
-            playbackUiHandler.postDelayed(this, controller.pageStreamIntervalMs())
+            captureStreamSites()
+            // §124: the main page's cadence AND every own stream's own fps gate — the tick
+            // may never run slower than the fastest pump it feeds.
+            var delay = controller.pageStreamIntervalMs()
+            for (id in streamSites.keys) {
+                delay = minOf(delay, controller.streamFrameIntervalMs(id))
+            }
+            playbackUiHandler.postDelayed(this, delay.coerceAtLeast(33L))
         }
     }
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -284,6 +330,13 @@ class MainActivity : Activity() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         setContentView(buildUi())
         applySound()
+        // §81.2: a rotation left the bubble running — adopt it instead of opening a second one
+        // (the activity's own view must not claim the surface back).
+        if (liveBubble != null) {
+            overlayActive = true
+            overlayJustAdopted = true
+            playerView.player = null
+        }
         controller.addListener(stateListener)
         intent?.dataString?.let { locator -> window.decorView.post { showJoinDialog(locator) } }
         render(controller.state())
@@ -292,6 +345,11 @@ class MainActivity : Activity() {
         // §122 (plan slice 4): the viewer draws what arrives — decode on the frame's thread,
         // only the bitmap swap happens on the UI thread.
         controller.onPageFrame = { jpeg -> handleIncomingPageFrame(jpeg) }
+        // §124 (plan slice 5): a reassembled PAGE-stream frame → its tile. Same pattern —
+        // decode here (background), swap the bitmap on the UI thread.
+        controller.onStreamFrame = { sourceId, jpeg -> handleIncomingStreamFrame(sourceId, jpeg) }
+        // §126 (разрез 4): whatever owns the video draws the reaction (see showReaction).
+        controller.onReaction = { _, emoji -> runOnUiThread { showReaction(emoji) } }
         // §123 (plan slice 3): same for the sharer's frames.
         controller.onScreenFrame = { jpeg -> handleIncomingScreenFrame(jpeg) }
         // §123 preview: the sharer sees their own output (Discord-style) — same draw path,
@@ -321,6 +379,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Ui.bg)
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
+        rootLayout = root
 
         root.addView(TextView(this).apply {
             // Build stamp: lets a user confirm the new APK is actually installed.
@@ -401,6 +460,7 @@ class MainActivity : Activity() {
         root.addView(emptyHint)
 
         val scroll = ScrollView(this)
+        settingsScroll = scroll
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         lanSectionTitle = sectionTitle("Комнаты в локальной сети")
         body.addView(lanSectionTitle)
@@ -424,23 +484,31 @@ class MainActivity : Activity() {
         // Must be attached here: without this addView the VideoView/WebView subtree stays
         // detached and nothing ever renders («плеер не видно» on every build before 22.10.2).
         root.addView(videoContainer)
-        fun fitVideoHeight() {
-            val width = videoContainer.width
-            if (width <= 0) return
-            val screenH = resources.displayMetrics.heightPixels
-            // ≤35% of the screen: player + transport + chat must fit one screen without scrolling.
-            val height = ((width * 9) / 16).coerceIn(dp(180), (screenH * 35) / 100)
-            val params = videoContainer.layoutParams
-            if (params.height != height) {
-                params.height = height
-                videoContainer.layoutParams = params
-            }
-        }
         videoContainer.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
             if (right - left > 0) fitVideoHeight()
         }
         videoContainer.post { fitVideoHeight() }
         playbackVideoContainer = videoContainer
+        // §124 разрез 5: the tile board OVERLAYS the video area (elevation keeps it on top
+        // of runtime-added frame views; it never covers the site browser's rendering —
+        // a GONE parent would stop the WebView and freeze the main PAGE stream).
+        tileBoard = TileBoardView(
+            this,
+            onFocused = ::focusTileKey,
+            onBackToGrid = ::backFromTileFocus,
+            // §41/§43: focus, resize or a load change — the owner and the watch set follow.
+            onPrioritiesChanged = { pushRenderedStreams() },
+        ).apply {
+            visibility = View.GONE
+            elevation = dp(6).toFloat()
+        }
+        videoContainer.addView(
+            tileBoard,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
         // ExoPlayer surface: RESIZE_MODE_FIT letterboxes any aspect inside the black box
         // (replaces the manual VideoView letterbox math).
         playerView = PlayerView(this).apply {
@@ -467,6 +535,16 @@ class MainActivity : Activity() {
             subtitleView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
         )
+        // §126 (разрез 4): the emoji layer — topmost child; Android paints window children in
+        // order, so an overlay inside the container works without any heavyweight trick.
+        reactionOverlay = FrameLayout(this)
+        videoContainer.addView(
+            reactionOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
         applySubtitleAppearance()
         playbackSourceLabel = TextView(this).apply { text = "Нет активного источника"; textSize = 13f }.also(root::addView)
         playbackUrlRow = LinearLayout(this).apply {
@@ -492,6 +570,19 @@ class MainActivity : Activity() {
             if (raw.isEmpty()) return@smallButton
             val url = if (raw.contains("://")) raw else "https://$raw"
             controller.startPlayback(url, render = PlaybackRender.PAGE)
+        })
+        // §124: the URL field starts an INDEPENDENT stream — its own tile, its own position.
+        // Video links play in the tile's own player, anything else is pumped as a page
+        // from this device's browser (разрез 5 — the owner-side WebView dock below).
+        playbackUrlRow.addView(smallButton("В плитку") {
+            val raw = playbackUrlInput.text.toString().trim()
+            if (raw.isEmpty()) {
+                playbackSourceLabel.text = "Вставьте ссылку, чтобы запустить поток"
+                return@smallButton
+            }
+            val url = if (raw.contains("://")) raw else "https://$raw"
+            controller.startPlaybackStream(url, render = streamRenderFor(url))
+            playbackSourceLabel.text = "Отправляю как поток — появится плиткой"
         })
         playbackUrlRow.addView(smallButton("Стоп") { controller.stopPlayback() })
         maskInputsCheck = CheckBox(this).apply {
@@ -571,8 +662,60 @@ class MainActivity : Activity() {
         playbackControlRow.addView(playbackSeek)
         playbackTimeLabel = TextView(this).apply { text = "0:00 / 0:00"; textSize = 12f; setPadding(dp(8), 0, 0, 0) }
         playbackControlRow.addView(playbackTimeLabel)
+        // §124 разрез 5: «Плитка»/«Фокус» — the same two-state toggle as the desktop
+        // transport row; grid ⇄ main screen, a focused tile returns to the grid.
+        tilesButton = smallButton("Плитка") { toggleTileMode() }.apply { isEnabled = false }
+        playbackControlRow.addView(tilesButton)
+        // §81.1 (разрез 2): the standard small-video window — only where the system has it.
+        pipButton = smallButton("PiP") { enterPipMode() }.apply {
+            visibility = if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
+        playbackControlRow.addView(pipButton)
+        // §81.2 (разрез 3): bubble поверх приложений — permission + native sources only.
+        overlayButton = smallButton("Поверх") { enterOverlayMode() }
+        playbackControlRow.addView(overlayButton)
+        // §126 (разрез 3/4): quick reactions — the «быстрые эмодзи» panel (UI-SCREENS 2.21).
+        playbackControlRow.addView(Button(this).apply {
+            text = "😀"
+            setOnClickListener { anchor ->
+                val popup = PopupMenu(this@MainActivity, anchor)
+                Reactions.QUICK.forEach { emoji ->
+                    popup.menu.add(emoji).setOnMenuItemClickListener {
+                        controller.sendReaction(emoji)
+                        true
+                    }
+                }
+                popup.show()
+            }
+        })
         root.addView(playbackControlRow)
         root.addView(playbackUrlRow)
+        // §124 разрез 5: the owner's dock of PAGE-stream browsers (desktop 4б's boundary —
+        // Android keeps the cells VISIBLE while we own a stream: a GONE/invisible WebView
+        // stops rendering and the capture loop would push frozen frames). Each cell clips a
+        // full capture-sized WebView, so the corner the owner sees is the live self-preview.
+        streamDockLabel = TextView(this).apply {
+            text = "Потоки (снимаются):"
+            textSize = 13f
+            setTextColor(Ui.hint)
+            setPadding(0, dp(6), 0, dp(2))
+            visibility = View.GONE
+        }
+        root.addView(streamDockLabel)
+        streamDockRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        root.addView(
+            android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(streamDockRow)
+            },
+        )
         root.addView(shareRow)
 
         // §66 (plan slice6а): the audio toggles — only the microphone ships in this slice;
@@ -628,6 +771,58 @@ class MainActivity : Activity() {
             addView(audioStatusLabel)
         }
         root.addView(soundRow)
+
+        // §77 (разрез 5): local reaction settings — включение · размер · прозрачность ·
+        // плотность · скорость; applied live (showReaction re-reads them on every call).
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "Реакции (§77)"
+                textSize = 13f
+                setPadding(0, 0, 0, dp(2))
+            })
+            addView(CheckBox(this@MainActivity).apply {
+                text = "Показывать поверх видео"
+                isChecked = controller.playerPreferences().reactionsEnabled
+                setOnCheckedChangeListener { _, on ->
+                    controller.updatePlayerPreferences { it.copy(reactionsEnabled = on) }
+                }
+            })
+            fun reactionRow(
+                label: String, from: Int, to: Int,
+                read: (PlayerPreferences) -> Int,
+                write: (PlayerPreferences, Int) -> PlayerPreferences,
+            ) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(TextView(this@MainActivity).apply {
+                        text = label
+                        textSize = 12f
+                        setPadding(0, 0, dp(8), 0)
+                    })
+                    addView(SeekBar(this@MainActivity).apply {
+                        min = from
+                        max = to
+                        progress = read(controller.playerPreferences())
+                        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                            override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) {
+                                if (fromUser) controller.updatePlayerPreferences { write(it, value) }
+                            }
+
+                            override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+
+                            override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+                        })
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                })
+            }
+            reactionRow("Размер", 24, 72, { it.reactionsSize }, { p, v -> p.copy(reactionsSize = v) })
+            reactionRow("Прозрачность", 30, 100, { it.reactionsOpacity }, { p, v -> p.copy(reactionsOpacity = v) })
+            reactionRow("Плотность", 2, 20, { it.reactionsDensity }, { p, v -> p.copy(reactionsDensity = v) })
+            reactionRow("Скорость", 1, 5, { it.reactionsSpeed }, { p, v -> p.copy(reactionsSpeed = v) })
+        })
         // Chat sits right under the player (bounded 140dp list + input): messages must be
         // visible without digging through the settings/sections scroll below.
         val chatBlock = LinearLayout(this).apply {
@@ -814,7 +1009,27 @@ class MainActivity : Activity() {
         return root
     }
 
+    override fun onResume() {
+        super.onResume()
+        // §81.2: coming back to the app retires the bubble; returning from the permission
+        // screen with the grant opens it right away.
+        when {
+            overlayJustAdopted -> overlayJustAdopted = false
+            overlayActive -> exitOverlayMode(false)
+            overlayPermissionPending -> {
+                overlayPermissionPending = false
+                if (Settings.canDrawOverlays(this)) enterOverlayMode()
+            }
+        }
+    }
+
     private fun render(state: ClientUiState) {
+        // §81.2: the bubble carries a native player — a page source (or no source at all)
+        // has no surface there, so the mode ends honestly instead of freezing on a still.
+        if (overlayActive) {
+            val source = state.playback?.source
+            if (source == null || source.render == PlaybackRender.PAGE) exitOverlayMode(false)
+        }
         renderShareState(state)
         status.text = state.statusText
         refreshButton.isEnabled = state.room != null ||
@@ -906,6 +1121,410 @@ class MainActivity : Activity() {
         }
 
         renderPlayback(state)
+        renderTiles(state)
+    }
+
+    // --- §124 разрез 5: the tile board (Android) ------------------------------------------
+
+    /**
+     * Keeps the board in step with the room's sources, tells the controller which
+     * PAGE-stream tiles are on screen (frames are only worth a channel for those) and
+     * syncs OUR own PAGE-stream browsers in the dock. The tile list itself comes from the
+     * shared builder — desktop and Android show the same tiles.
+     */
+    private fun renderTiles(state: ClientUiState) {
+        val board = tileBoard ?: return
+        val specs = buildTileSpecs(
+            state = state,
+            resolveMainUrl = { controller.playableUrl(it) },
+            mainPositionMs = { extrapolatedPlaybackPositionMs(it) },
+        )
+        board.render(specs)
+        pushRenderedStreams()
+        val me = controller.identity.installationId
+        val ownPageStreams = (state.room?.playbackStreams ?: emptyMap())
+            .filterValues { it.ownerInstallationId == me && it.source.render == PlaybackRender.PAGE }
+        syncStreamSites(ownPageStreams.mapValues { it.value.source.url })
+        // The button only promises tiles when the board can actually show something.
+        tilesButton?.isEnabled = state.room != null && specs.isNotEmpty()
+    }
+
+    private fun toggleTileMode() {
+        val board = tileBoard ?: return
+        when {
+            !tileModeOn -> setTileMode(true)
+            board.hasFocusTile -> board.setFocused(null)
+            else -> setTileMode(false)
+        }
+    }
+
+    /** Focus a tile by key; the «main» tile means "back to the main screen" (desktop parity). */
+    private fun focusTileKey(key: String) {
+        if (key == "main") {
+            setTileMode(false)
+            return
+        }
+        tileBoard?.setFocused(key)
+        pushRenderedStreams()
+    }
+
+    private fun backFromTileFocus() {
+        tileBoard?.setFocused(null)
+        pushRenderedStreams()
+    }
+
+    /** The watched set follows the on-screen FRAME tiles — focus changes it too. */
+    private fun pushRenderedStreams() {
+        controller.setRenderedStreams(tileBoard?.renderedKeys ?: emptySet())
+        // §41 (разрез 7): and so does what each of them deserves on our board.
+        pushStreamPriorities()
+    }
+
+    /** §41 (разрез 7): the owner pumps each stream at the class THIS board gives it —
+     *  after [controller.setRenderedStreams], so every priority lands on an open channel. */
+    private fun pushStreamPriorities() {
+        val board = tileBoard ?: return
+        controller.setStreamPriorities(board.priorities())
+    }
+
+    /**
+     * §126 (разрез 4): reactions draw over the CURRENT video surface — the emoji layer inside
+     * the container for the native player, the page's own overlay (`PupuPlayer.reaction`) for
+     * a WebView video (the surface IS the page there; a native view over a WebView would only
+     * cover part of it). §77 knobs are re-read per call, so the sliders apply live.
+     */
+    private fun showReaction(emoji: String) {
+        val prefs = controller.playerPreferences()
+        if (!prefs.reactionsEnabled) return
+        if (nativeModeActive) {
+            val overlay = reactionOverlay ?: return
+            while (overlay.childCount >= Reactions.densityMax(prefs.reactionsDensity)) {
+                overlay.removeViewAt(0)
+            }
+            val label = TextView(this).apply {
+                text = emoji
+                textSize = prefs.reactionsSize.toFloat()
+                alpha = Reactions.opacity01(prefs.reactionsOpacity)
+            }
+            overlay.addView(
+                label,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.START,
+                ),
+            )
+            label.post {
+                if (label.parent !== overlay) return@post
+                val width = overlay.width
+                val height = overlay.height
+                val params = label.layoutParams as FrameLayout.LayoutParams
+                params.leftMargin = (width * (0.10 + Math.random() * 0.65)).toInt()
+                params.bottomMargin = (height * 0.20).toInt()
+                label.layoutParams = params
+                label.animate()
+                    .translationY(-(height * 0.75f))
+                    .alpha(0f)
+                    .setDuration(Reactions.durationMs(prefs.reactionsSpeed))
+                    .withEndAction { overlay.removeView(label) }
+                    .start()
+            }
+        } else {
+            playbackWebView?.evaluateJavascript(
+                "PupuPlayer.reaction(" +
+                    jsQuote(emoji) + "," +
+                    prefs.reactionsSize + "," +
+                    Reactions.opacity01(prefs.reactionsOpacity) + "," +
+                    Reactions.durationMs(prefs.reactionsSpeed).toInt() + "," +
+                    Reactions.densityMax(prefs.reactionsDensity) + ")",
+                null,
+            )
+        }
+    }
+
+    private fun jsQuote(value: String): String = buildString {
+        append('"')
+        value.forEach { c ->
+            when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                else -> append(c)
+            }
+        }
+        append('"')
+    }
+
+    private fun setTileMode(on: Boolean) {
+        val board = tileBoard ?: return
+        if (tileModeOn == on) return
+        tileModeOn = on
+        if (on) {
+            // The board OVERLAYS the video area: the owner's site browser stays visible to
+            // the system (a GONE WebView stops rendering → the main PAGE stream would freeze)
+            // and only the players go silent — otherwise the main card and its tile
+            // double-play the same source.
+            pauseMainCardForTiles()
+            playbackVideoContainer?.bringChildToFront(board)
+            board.visibility = View.VISIBLE
+            board.active = true
+        } else {
+            board.visibility = View.GONE
+            board.active = false
+            board.setFocused(null)
+            // Nothing on screen may have loaded mid-mode (in-flight YouTube extraction);
+            // force render() to rebuild the main card from the room state instead of
+            // syncing a card that lost its media.
+            if (!nativeModeActive && playbackWebView?.visibility != View.VISIBLE) {
+                playbackLoadedUrl = null
+            }
+        }
+        fitVideoHeight()
+        tilesButton?.text = if (on) "Фокус" else "Плитка"
+        playbackSyncGuardUntil = 0
+        // Full re-render: leaving the mode re-loads or re-syncs the main card from the
+        // authoritative room state (entering it, conversely, only pauses — no room command).
+        render(controller.state())
+    }
+
+    private fun pauseMainCardForTiles() {
+        val source = controller.state().playback?.source ?: return
+        if (nativeModeActive) {
+            runCatching { exoPlayer?.pause() }
+        } else {
+            playbackWebView?.let { web ->
+                if (web.visibility == View.VISIBLE) {
+                    // Local-only pause: no room command — the room state must not change.
+                    web.evaluateJavascript(
+                        "PupuPlayer.commands(false,${webPositionMs / 1000.0},${source.rate})",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * §81.1 (разрез 2): the standard PiP — the system shrinks the window to 16:9, so only the
+     * video may be on screen; everything else is HIDDEN with a snapshot restore (the rows are
+     * conditional — dock, hints, tile overlay — a blanket restore would lie about their state).
+     * Manual entry only (кнопка) — auto-entry on Home is a separate, live-tested decision.
+     */
+    private fun enterPipMode() {
+        if (pipActive) return
+        if (overlayActive) return // the bubble already carries the video elsewhere
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        if (tileModeOn) setTileMode(false) // the board lives INSIDE the video container
+        pipActive = true
+        applyPipChrome(true)
+        runCatching {
+            enterPictureInPictureMode(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build(),
+            )
+        }.onFailure {
+            pipActive = false
+            applyPipChrome(false)
+        }
+    }
+
+    /**
+     * §81: in PiP the video fills the little window, everything else disappears — «прятать,
+     * не двигать» (the desktop cinema rule: moving views around breaks surfaces). Snapshots
+     * and restores are idempotent, so the system callback and our own entry can't double-hide.
+     */
+    private fun applyPipChrome(inPip: Boolean) {
+        val root = rootLayout ?: return
+        val container = playbackVideoContainer ?: return
+        if (inPip) {
+            if (pipHidden.isNotEmpty()) return
+            val saved = ArrayList<Pair<View, Int>>(root.childCount)
+            for (i in 0 until root.childCount) {
+                val child = root.getChildAt(i)
+                if (child === container) continue
+                saved.add(child to child.visibility)
+                child.visibility = View.GONE
+            }
+            pipHidden = saved
+            val lp = container.layoutParams as LinearLayout.LayoutParams
+            lp.height = LinearLayout.LayoutParams.MATCH_PARENT
+            container.layoutParams = lp
+        } else {
+            if (pipHidden.isEmpty()) return
+            pipHidden.forEach { (view, visibility) -> view.visibility = visibility }
+            pipHidden = emptyList()
+            fitVideoHeight()
+        }
+        root.requestLayout()
+    }
+
+    /** System side of the toggle: the user can also leave PiP by tapping it open. */
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, config: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, config)
+        pipActive = isInPictureInPictureMode
+        applyPipChrome(isInPictureInPictureMode)
+    }
+
+    /**
+     * §81.2 (разрез 3): the «expanded overlay» — a bubble window over other apps behind
+     * `SYSTEM_ALERT_WINDOW`. Nothing is moved: the bubble owns its OWN PlayerView bound to
+     * the process-scoped player (§95), so no surface is reparented and the audio/video
+     * survive the activity coming and going. Native sources only — a page WebView cannot
+     * leave the activity; that case is an honest toast pointing at PiP (§81.1).
+     */
+    private fun enterOverlayMode() {
+        if (overlayActive) return
+        if (pipActive) return // §81.1 already has the video in its own little window
+        if (!nativeModeActive) {
+            Toast.makeText(this, "Поверх работает с видео-источниками; для сайта используйте PiP", Toast.LENGTH_LONG)
+                .show()
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            overlayPermissionPending = true
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                )
+            }.onFailure { overlayPermissionPending = false }
+            return
+        }
+        val player = runCatching { NativePlayer.get(this) }.getOrNull() ?: return
+        overlayActive = true
+        // The activity's view must stop claiming the surface — the bubble owns it now.
+        playerView.player = null
+
+        val video = PlayerView(this).apply {
+            this@apply.player = player
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setBackgroundColor(Color.BLACK)
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#DD0B0E14"))
+            addView(TextView(this@MainActivity).apply {
+                text = "  Поверх"
+                setTextColor(Color.WHITE)
+                textSize = 13f
+            })
+            addView(Button(this@MainActivity).apply {
+                text = "В приложение"
+                setOnClickListener { exitOverlayMode(bringToFront = true) }
+            })
+        }
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E6141821"))
+            addView(video, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        val params = WindowManager.LayoutParams(
+            dp(OVERLAY_WIDTH_DP),
+            dp(OVERLAY_HEIGHT_DP),
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = dp(96)
+        }
+        try {
+            windowManager.addView(bubble, params)
+        } catch (t: Throwable) {
+            overlayActive = false
+            playerView.player = NativePlayer.get(this)
+            Toast.makeText(this, "Не удалось открыть окно поверх: ${t.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        liveBubble = OverlayBubble(bubble, params, video)
+
+        // The bar drags the bubble; the button consumes its own clicks (children first).
+        val drag = object : View.OnTouchListener {
+            private var startX = 0
+            private var startY = 0
+            private var originX = 0
+            private var originY = 0
+            override fun onTouch(v: View, event: MotionEvent): Boolean = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX.toInt()
+                    startY = event.rawY.toInt()
+                    originX = params.x
+                    originY = params.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = originX + (event.rawX.toInt() - startX)
+                    params.y = originY + (event.rawY.toInt() - startY)
+                    runCatching { windowManager.updateViewLayout(bubble, params) }
+                    true
+                }
+                else -> false
+            }
+        }
+        bar.setOnTouchListener(drag)
+    }
+
+    private fun exitOverlayMode(bringToFront: Boolean) {
+        if (!overlayActive) return
+        overlayActive = false
+        val current = liveBubble
+        liveBubble = null
+        current?.video?.player = null
+        current?.let { runCatching { windowManager.removeView(it.view) } }
+        // Hand the surface back to the activity's own view.
+        playerView.player = null
+        playerView.player = NativePlayer.get(this)
+        render(controller.state())
+        if (bringToFront) {
+            runCatching {
+                startActivity(
+                    Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                )
+            }
+        }
+    }
+
+    /** Real exit (not a rotation): the bubble goes with the activity — §95 keeps the audio. */
+    private fun destroyOverlayQuietly() {
+        if (!overlayActive) return
+        overlayActive = false
+        val current = liveBubble
+        liveBubble = null
+        current?.video?.player = null
+        current?.let { runCatching { windowManager.removeView(it.view) } }
+    }
+
+    /**
+     * Video box height: 16:9 up to 35% of the screen normally (§ screen budget — transport
+     * and chat must fit one screen); in tile mode the board may grow to 45%, but never past
+     * what's left after the fixed rows — the settings scroll absorbs the rest.
+     */
+    private fun fitVideoHeight() {
+        // §81.1: in PiP the container is MATCH_PARENT by definition — state pushes must not
+        // shrink it back while the little window is up.
+        if (pipActive) return
+        val container = playbackVideoContainer ?: return
+        val screenH = resources.displayMetrics.heightPixels
+        val height = if (tileModeOn) {
+            val root = rootLayout ?: return
+            var fixed = 0
+            for (i in 0 until root.childCount) {
+                val child = root.getChildAt(i)
+                if (child === container || child === settingsScroll) continue
+                if (child.visibility == View.VISIBLE) fixed += child.height
+            }
+            ((screenH * 45) / 100).coerceAtMost(screenH - fixed).coerceAtLeast(dp(180))
+        } else {
+            val width = container.width
+            if (width <= 0) return
+            ((width * 9) / 16).coerceIn(dp(180), (screenH * 35) / 100)
+        }
+        val params = container.layoutParams
+        if (params.height != height) {
+            params.height = height
+            container.layoutParams = params
+        }
     }
 
     private fun chatMessageView(message: ChatMessage): View = when (message.kind) {
@@ -1024,6 +1643,9 @@ class MainActivity : Activity() {
         // A local file plays from this device's own loopback server: the owner reads its own
         // file, the viewer reads the cache fed by the direct channel (internet rooms only; LAN
         // keeps the published URL because the peers already reach each other).
+        // §124 тайл-режим: never (re)start/sync the main card while the board covers it —
+        // the exit re-render does that from the room state.
+        if (tileModeOn) return
         val playUrl = controller.playableUrl(source)
         if (playUrl != playbackLoadedUrl) {
             playbackLoadedUrl = playUrl
@@ -1086,7 +1708,9 @@ class MainActivity : Activity() {
             val errorMessage = resolved?.errorMessage
             val mediaUrl = resolved?.let { it.bestProgressive()?.url ?: it.hlsUrl }
             playbackUiHandler.post {
-                if (token != nativeLoadToken || playbackLoadedUrl != source.url) return@post
+                // §124 tile mode: an extraction that finishes under the board must not
+                // start the card — the exit re-render reloads it from the room state.
+                if (token != nativeLoadToken || playbackLoadedUrl != source.url || tileModeOn) return@post
                 if (mediaUrl == null) {
                     playbackSourceLabel.text = errorMessage
                         ?: "YouTube: не удалось получить поток — встраиваю плеер"
@@ -1143,7 +1767,9 @@ class MainActivity : Activity() {
         NativePlayer.onError = { playbackUiHandler.post { handleNativePlaybackError() } }
         return NativePlayer.get(this).also { player ->
             exoPlayer = player
-            playerView.player = player
+            // §81.2: while the overlay bubble owns the surface, the activity's view must not
+            // steal it back — exitOverlayMode rebinds on the way out.
+            playerView.player = if (overlayActive) null else player
         }
     }
 
@@ -1215,6 +1841,9 @@ class MainActivity : Activity() {
     }
 
     private fun syncNative(source: PlaybackSource) {
+        // §124 тайл-режим: the main card is paused under the board — a state push must not
+        // resurrect it (the tile plays its own copy); resume happens on the exit re-render.
+        if (tileModeOn) return
         val player = exoPlayer ?: return
         if (player.duration <= 0) return
         // While the user drags the timeline every room position is stale — syncing to it used
@@ -1305,6 +1934,9 @@ class MainActivity : Activity() {
         val localPosMs = currentLocalPlaybackPositionMs()
         controller.playbackCommand(if (desired) "play" else "pause", positionMs = localPosMs)
         playbackSyncGuardUntil = System.currentTimeMillis() + SYNC_GUARD_MS
+        // §124 tile mode: the command still goes out (it is the user's intent for the room),
+        // but the hidden card must not start under the board — the exit re-render syncs it.
+        if (tileModeOn) return
         if (nativeModeActive) {
             runCatching {
                 val player = exoPlayer ?: return@runCatching
@@ -1572,6 +2204,7 @@ class MainActivity : Activity() {
     }
 
     private fun syncWebPlayback(source: PlaybackSource) {
+        if (tileModeOn) return // see syncNative: no resume while the board covers the card
         val web = playbackWebView ?: return
         if (web.visibility != View.VISIBLE) return
         // While the user drags the timeline every room position is stale (see syncNative).
@@ -2133,6 +2766,29 @@ class MainActivity : Activity() {
         }
     }
 
+    /** §124: a PAGE-stream frame for its tile (viewer side; the owner's own tiles get their frames from the dock capture). */
+    private fun handleIncomingStreamFrame(sourceId: String, jpeg: ByteArray) {
+        // §43 (разрез 7): decide BEFORE the expensive decode — a lazy or frozen tile must
+        // not burn the CPU its viewer is trying to save.
+        if (tileBoard?.shouldRenderFrame(sourceId) != true) return
+        val startedAt = System.nanoTime()
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+        noteFrameWork((System.nanoTime() - startedAt) / 1_000_000)
+        runOnUiThread { tileBoard?.frame(sourceId, bitmap) }
+    }
+
+    /** §43 (разрез 7): measured frame work (encode + decode) → the load level that drives
+     *  the §42 capture ladder and the §43 active cap. */
+    private val frameLoadMeter = LoadMeter()
+
+    private fun noteFrameWork(workMs: Long) {
+        val level = frameLoadMeter.record(workMs)
+        if (level == controller.streamLoad) return
+        controller.setStreamLoad(level)
+        // The cap decides which tiles stay active — re-evaluate on the UI thread.
+        runOnUiThread { tileBoard?.load = level }
+    }
+
     /** §62: the site page pushes its sensitive-field rectangles; a payload change restarts
      *  the drop window so a moved field is never covered by a stale rectangle. */
     private inner class SiteMaskBridge {
@@ -2605,6 +3261,117 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * §124 разрез 5: OUR own PAGE-stream browsers — one WebView per stream, living in the
+     * visible dock. The carrier must stay VISIBLE and laid out (a GONE WebView stops
+     * rendering — the desktop 4б lesson, same reason the desktop dock exists): each cell
+     * clips a full capture-sized WebView, so the corner the owner sees is the live
+     * self-preview while viewers receive the whole frame.
+     *
+     * Diff-based: closed streams destroy their browser, new ones load their url, a changed
+     * url reloads. Runs on the UI thread (from render), like every other view mutation.
+     */
+    private fun syncStreamSites(sites: Map<String, String>) {
+        for (id in streamSites.keys.filter { it !in sites }.toList()) {
+            val web = streamSites.remove(id) ?: continue
+            (web.parent as? View)?.let { streamDockRow.removeView(it) }
+            streamSiteUrls.remove(id)
+            streamSiteSizes.remove(id)
+            runCatching { web.stopLoading(); web.destroy() }
+        }
+        for ((id, url) in sites) {
+            val web = streamSites[id] ?: createStreamSiteWebView(id).also { streamSites[id] = it }
+            if (streamSiteUrls[id] != url) {
+                streamSiteUrls[id] = url
+                web.loadUrl(url)
+            }
+        }
+        val visible = sites.isNotEmpty()
+        streamDockLabel.visibility = if (visible) View.VISIBLE else View.GONE
+        streamDockRow.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    /** One dock cell: a small box clipping a full capture-sized browser (see [syncStreamSites]). */
+    private fun createStreamSiteWebView(sourceId: String): WebView {
+        val web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            // A site browser, not the player page: main-frame navigation is the whole point.
+            webViewClient = object : WebViewClient() {}
+            layoutParams = FrameLayout.LayoutParams(STREAM_CAPTURE_W, STREAM_CAPTURE_H)
+        }
+        val cell = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(STREAM_CELL_W), dp(STREAM_CELL_H)).apply {
+                if (streamDockRow.childCount > 0) leftMargin = dp(4)
+            }
+            setBackgroundColor(Color.BLACK)
+            addView(web)
+        }
+        streamDockRow.addView(cell)
+        return web
+    }
+
+    /**
+     * §124 разрез 5: one capture opportunity per own PAGE stream — the same due-gate as the
+     * desktop engine: viewers drive the pump (`streamFrameDue`), and without viewers the
+     * visible self-tile keeps the capture alive. Encode on the background executor; a
+     * self-view frame hands the bitmap straight to the tile (no decode round-trip).
+     */
+    private fun captureStreamSites() {
+        if (streamSites.isEmpty()) return
+        for ((id, web) in streamSites) {
+            if (web.visibility != View.VISIBLE) continue
+            val width = web.width
+            val height = web.height
+            if (width <= 0 || height <= 0) continue
+            val rendered = id in (tileBoard?.renderedKeys ?: emptySet())
+            val due = if (controller.streamActive(id)) controller.streamFrameDue(id) else rendered
+            if (!due) continue
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            if (!runCatching { web.draw(canvas) }.isSuccess) {
+                bitmap.recycle()
+                continue
+            }
+            pageEncodeExecutor.execute {
+                var handedToTile = false
+                var wire: Bitmap = bitmap
+                try {
+                    // §42 (разрез 7): the owner's class + load decide the WIRE resolution —
+                    // scale before the encode and report the size the viewers actually get;
+                    // the self-view tile keeps the full bitmap (its cell is small anyway).
+                    val encodeStartedAt = System.nanoTime()
+                    val scale = controller.streamScale(id).coerceIn(0.1f, 1f)
+                    if (scale < 0.999f) {
+                        val scaledWidth = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                        val scaledHeight = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                        wire = Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
+                    }
+                    val out = ByteArrayOutputStream()
+                    if (!wire.compress(Bitmap.CompressFormat.JPEG, 70, out)) return@execute
+                    noteFrameWork((System.nanoTime() - encodeStartedAt) / 1_000_000)
+                    val bytes = out.toByteArray()
+                    if (bytes.isEmpty()) return@execute
+                    val size = wire.width to wire.height
+                    if (streamSiteSizes[id] != size) {
+                        streamSiteSizes[id] = size
+                        controller.configureStream(id, wire.width, wire.height, controller.streamFps(id))
+                    }
+                    controller.streamFrameReady(id, bytes)
+                    if (rendered) {
+                        // Our own stream: the captured frame IS the self-view of its tile.
+                        handedToTile = true
+                        runOnUiThread { tileBoard?.frame(id, bitmap) }
+                    }
+                } finally {
+                    if (wire !== bitmap) wire.recycle()
+                    if (!handedToTile) bitmap.recycle()
+                }
+            }
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_SUBTITLES) {
@@ -3000,6 +3767,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         // The WebView is going away with this activity; the controller must not push into it.
+        // §81.2: a real exit takes the bubble with it (rotation keeps it — onCreate adopts).
+        if (!isChangingConfigurations) destroyOverlayQuietly()
         controller.p2pPageSink = null
         controller.removeListener(stateListener)
         playbackUiHandler.removeCallbacks(playbackPositionTick)
@@ -3017,9 +3786,20 @@ class MainActivity : Activity() {
         }
         playbackWebView = null
         controller.onPageFrame = null
+        controller.onStreamFrame = null
+        controller.onReaction = null
         controller.onScreenFrame = null
         controller.onScreenPreview = null
         controller.onAudioPcm = null
+        // §124 разрез 5: release tile players and destroy the dock browsers.
+        tileBoard?.shutdown()
+        tileBoard = null
+        for (web in streamSites.values) {
+            runCatching { web.stopLoading(); web.destroy() }
+        }
+        streamSites.clear()
+        streamSiteUrls.clear()
+        streamSiteSizes.clear()
         if (VoiceSender.controller === controller) VoiceSender.controller = null
         closeVoiceTrack()
         if (!isChangingConfigurations) {
@@ -3077,7 +3857,22 @@ class MainActivity : Activity() {
     }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    /** §81.2: one live bubble window — view + layout params + its own video surface. */
+    private class OverlayBubble(
+        val view: View,
+        val params: WindowManager.LayoutParams,
+        val video: PlayerView,
+    )
+
     companion object {
+        /** §81.2: the bubble belongs to the PROCESS — a rotation adopts it, never duplicates. */
+        @Volatile
+        private var liveBubble: OverlayBubble? = null
+
+        /** The bubble's size in dp — a readable 16:9 video that stays out of the way. */
+        private const val OVERLAY_WIDTH_DP = 320
+        private const val OVERLAY_HEIGHT_DP = 200
+
         private const val REQUEST_LAN = 1001
         private const val REQUEST_CHAT_IMAGES = 1002
         private const val REQUEST_SUBTITLES = 1003
@@ -3087,8 +3882,15 @@ class MainActivity : Activity() {
         private const val REQUEST_MICROPHONE = 1007
         private const val REQUEST_SYSTEM_AUDIO = 1008
 
+        // §124 разрез 5: the owner's stream dock — a cell small enough to fit several on a
+        // phone, clipping a full capture-sized WebView so viewers get a decent frame.
+        private const val STREAM_CELL_W = 160
+        private const val STREAM_CELL_H = 90
+        private const val STREAM_CAPTURE_W = 640
+        private const val STREAM_CAPTURE_H = 360
+
         /** Visible build stamp in the app title — tells the user which APK is actually running. */
-        private const val BUILD_STAMP = "22.10.14"
+        private const val BUILD_STAMP = "22.10.24"
 
         /**
          * After a local user action (pause/play/seek) the next authoritative playback_state may

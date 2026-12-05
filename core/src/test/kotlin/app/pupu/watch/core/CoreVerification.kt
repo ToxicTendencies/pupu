@@ -37,6 +37,16 @@ private fun expectViolation(block: () -> Unit) {
     }
 }
 
+/** §124: the multi-view stream rules are [app.pupu.watch.core.playback.PlaybackRuleViolation]
+ *  so a LAN client receives the same error codes the internet backend sends. */
+private fun expectPlaybackViolation(block: () -> Unit) {
+    try {
+        block()
+        error("Expected PlaybackRuleViolation")
+    } catch (_: app.pupu.watch.core.playback.PlaybackRuleViolation) {
+    }
+}
+
 fun main() {
     val engine = RoomEngine()
     var room = engine.create(RoomId("room-1"), participant("p1", "owner", 0), 0)
@@ -361,7 +371,7 @@ fun main() {
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("eachPeer(name, function (id, c)")) {
         "frames must fan out to every peer of the channel"
     }
-    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("ch: chOf(name)")) {
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("ch: name")) {
         "signalling must name its channel so the far side routes it to the right peer"
     }
     check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("p2pEmit('page_frame', { b64: p2pB64(u8), ch:")) {
@@ -614,6 +624,23 @@ fun main() {
     }
     check(app.pupu.watch.core.playback.WebmTranscoder.CODECS == "vp8,opus") { "Codecs string matches the page default" }
 
+    // ffmpeg едет В ПАКЕТЕ: копия рядом с лаунчером/джаром ищется первой — без неё на чужой
+    // машине (нет ffmpeg в PATH) транскод отвечает 501 и RuTube/VK/YouTube не играют.
+    run {
+        val saved = System.getProperty("jpackage.app-path")
+        val launcher = java.io.File("C:/pupu-app/PupuWatch.exe")
+        System.setProperty("jpackage.app-path", launcher.absolutePath)
+        try {
+            val dirs = app.pupu.watch.core.playback.WebmTranscoder.bundledDirs()
+            check(dirs.firstOrNull() == launcher.parentFile.absoluteFile) {
+                "Bundled ffmpeg must be looked up next to the launcher first, was $dirs"
+            }
+        } finally {
+            if (saved == null) System.clearProperty("jpackage.app-path")
+            else System.setProperty("jpackage.app-path", saved)
+        }
+    }
+
     // Демуксированный поток: ffmpeg получает два входа (видео + аудио-плейлист), аудио берётся
     // из карты 1:a:0; входные опции повторяются, потому что -ss/-user_agent действуют только на
     // следующий -i.
@@ -750,6 +777,192 @@ fun main() {
     check(app.pupu.watch.core.playback.SubtitleAppearance().withOffsetMs(999_999).offsetMs == 30_000L)
     check(app.pupu.watch.core.playback.SubtitleAppearance().withColors("#ff0000", "zzz").let { it.textColor to it.backgroundColor } ==
         ("#FF0000" to "#000000"))
+
+    // §124 (multi-view): the room keeps a map of independently controlled playback streams
+    // next to the primary playback_state. The engine mints the sourceId, gates start with
+    // SERVICE_VIDEO (owner bypass), caps the map, restricts stop to the stream's owner or
+    // the room owner and cleans the map when the owner leaves — the same decisions the
+    // backend's decidePlaybackStream* makes, raised as PlaybackRuleViolation so a LAN client
+    // sees the same codes the internet backend sends.
+    check(app.pupu.watch.core.protocol.Protocol.FEATURE_MULTI_VIEW == "multi-view-v1") {
+        "multi-view must stay a flag-only extension, like screen-share-v1"
+    }
+    // §124 (разрез 2): the page's dynamic channels and the protocol constant agree — a
+    // stream is keyed `src:<sourceId>`, created on demand, and an unknown name is refused
+    // instead of quietly landing in 'media'.
+    check(app.pupu.watch.core.protocol.Protocol.P2P_CHANNEL_STREAM_PREFIX == "src:") {
+        "stream channels must be keyed src:<sourceId>"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("name.indexOf('src:') === 0")) {
+        "the page must create dynamic src: channels get-or-create"
+    }
+    check(app.pupu.watch.core.playback.PupuPlayerPage.HTML.contains("return CH[name] ? name : null")) {
+        "an unknown channel must be refused instead of falling back to media"
+    }
+    val mvEngine = RoomEngine()
+    var mvRoom = mvEngine.create(RoomId("mv-room"), participant("p1", "mv-owner", 0), 0)
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.Join(ParticipantId("p2"), InstallationId("mv-guest"), SessionId("s2"), "Guest", 10))
+
+    // SERVICE_VIDEO defaults to false: a plain participant is refused before any state changes.
+    expectPlaybackViolation {
+        mvEngine.handle(
+            mvRoom,
+            RoomCommand.PlaybackStreamStart(
+                InstallationId("mv-guest"),
+                "https://example.com/nope.mp4",
+                null,
+                null,
+                app.pupu.watch.core.playback.PlaybackRender.MEDIA,
+                null,
+                20,
+            ),
+        )
+    }
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.SetDefaultPermission(InstallationId("mv-owner"), Permission.SERVICE_VIDEO, true))
+    mvRoom = mvEngine.handle(
+        mvRoom,
+        RoomCommand.PlaybackStreamStart(
+            InstallationId("mv-owner"), "https://example.com/a.mp4", "A", null,
+            app.pupu.watch.core.playback.PlaybackRender.MEDIA, 1_000L, 30,
+        ),
+    )
+    mvRoom = mvEngine.handle(
+        mvRoom,
+        RoomCommand.PlaybackStreamStart(
+            InstallationId("mv-guest"), "https://example.com/b.mp4", "B", null,
+            app.pupu.watch.core.playback.PlaybackRender.PAGE, 90_000L, 40,
+        ),
+    )
+    check(mvRoom.playbackStreams.size == 2) { "two sources must coexist in the room snapshot" }
+    val mvA = mvRoom.playbackStreams.entries.first { it.value.source.url == "https://example.com/a.mp4" }
+    val mvB = mvRoom.playbackStreams.entries.first { it.value.source.url == "https://example.com/b.mp4" }
+    check(mvA.value.positionMs == 1_000L && mvB.value.positionMs == 90_000L) {
+        "stream positions must stay independent"
+    }
+    check(mvA.value.playing && mvB.value.source.render == app.pupu.watch.core.playback.PlaybackRender.PAGE)
+    check(mvA.value.ownerInstallationId == InstallationId("mv-owner"))
+    check(mvB.value.ownerInstallationId == InstallationId("mv-guest"))
+
+    // Stop rules: the stream's owner or the room owner; an unknown id is "gone", not "not yours".
+    expectPlaybackViolation {
+        mvEngine.handle(mvRoom, RoomCommand.PlaybackStreamStop(InstallationId("mv-guest"), mvA.key, 50))
+    }
+    expectPlaybackViolation {
+        mvEngine.handle(mvRoom, RoomCommand.PlaybackStreamStop(InstallationId("mv-owner"), "missing", 50))
+    }
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.PlaybackStreamStop(InstallationId("mv-owner"), mvB.key, 50))
+    check(mvRoom.playbackStreams.keys == setOf(mvA.key)) { "only the addressed stream may stop" }
+
+    // The primary playback (queue + synced position) lives outside RoomState: stream
+    // commands must leave it byte-for-byte alone — that is what an old client keeps rendering.
+    val mvPlayback = app.pupu.watch.core.playback.PlaybackRoom()
+    mvPlayback.start(mvRoom, InstallationId("mv-owner"), "Owner", "https://example.com/main.mp4", "Main")
+    mvPlayback.queueAdd(mvRoom, InstallationId("mv-owner"), "https://example.com/next.mp4", null)
+    val mvPrimaryBefore = mvPlayback.snapshot()
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.PlaybackStreamStop(InstallationId("mv-owner"), mvA.key, 60))
+    check(mvRoom.playbackStreams.isEmpty())
+    val mvPrimaryAfter = mvPlayback.snapshot()
+    check(mvPrimaryAfter.source?.id == mvPrimaryBefore.source?.id && mvPrimaryAfter.queue == mvPrimaryBefore.queue) {
+        "stream commands must not touch the primary source or its queue"
+    }
+
+    // A departing owner takes only their streams (leave, then ban); the room keeps the rest.
+    mvRoom = mvEngine.handle(
+        mvRoom,
+        RoomCommand.PlaybackStreamStart(
+            InstallationId("mv-owner"), "https://example.com/own.mp4", null, null,
+            app.pupu.watch.core.playback.PlaybackRender.MEDIA, null, 70,
+        ),
+    )
+    mvRoom = mvEngine.handle(
+        mvRoom,
+        RoomCommand.PlaybackStreamStart(
+            InstallationId("mv-guest"), "https://example.com/guest.mp4", null, null,
+            app.pupu.watch.core.playback.PlaybackRender.MEDIA, null, 71,
+        ),
+    )
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.Leave(ParticipantId("p2"), 80))
+    check(mvRoom.playbackStreams.values.all { it.ownerInstallationId == InstallationId("mv-owner") }) {
+        "a departed stream owner must not leave a ghost stream"
+    }
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.Join(ParticipantId("p2"), InstallationId("mv-guest"), SessionId("s3"), "Guest", 90))
+    mvRoom = mvEngine.handle(
+        mvRoom,
+        RoomCommand.PlaybackStreamStart(
+            InstallationId("mv-guest"), "https://example.com/guest-2.mp4", null, null,
+            app.pupu.watch.core.playback.PlaybackRender.MEDIA, null, 91,
+        ),
+    )
+    // A ban takes the sharer's screen share too — the backend's participant_banned always
+    // did; the Kotlin mirror now agrees.
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.SetDefaultPermission(InstallationId("mv-owner"), Permission.SCREEN_SHARE, true))
+    mvRoom = mvEngine.handle(
+        mvRoom,
+        RoomCommand.ShareScreen(InstallationId("mv-guest"), "ss-mv", null, app.pupu.watch.core.source.SourceType.FULL_SCREEN, 92),
+    )
+    check(mvRoom.screenShare != null)
+    mvRoom = mvEngine.handle(mvRoom, RoomCommand.Ban(InstallationId("mv-owner"), ParticipantId("p2"), 93))
+    check(mvRoom.screenShare == null) { "a ban must end the banned sharer's screen share" }
+    check(mvRoom.playbackStreams.values.all { it.ownerInstallationId == InstallationId("mv-owner") }) {
+        "a banned stream owner must not leave a ghost stream"
+    }
+
+    // The room caps concurrent streams.
+    var mvCapped = mvEngine.create(RoomId("mv-cap"), participant("p9", "mv-cap-owner", 0), 0)
+    repeat(app.pupu.watch.core.playback.PlaybackLimits.MAX_PLAYBACK_STREAMS) { index ->
+        mvCapped = mvEngine.handle(
+            mvCapped,
+            RoomCommand.PlaybackStreamStart(
+                InstallationId("mv-cap-owner"), "https://example.com/v$index.mp4", null, null,
+                app.pupu.watch.core.playback.PlaybackRender.MEDIA, null, index.toLong(),
+            ),
+        )
+    }
+    check(mvCapped.playbackStreams.size == app.pupu.watch.core.playback.PlaybackLimits.MAX_PLAYBACK_STREAMS)
+    expectPlaybackViolation {
+        mvEngine.handle(
+            mvCapped,
+            RoomCommand.PlaybackStreamStart(
+                InstallationId("mv-cap-owner"), "https://example.com/overflow.mp4", null, null,
+                app.pupu.watch.core.playback.PlaybackRender.MEDIA, null, 99,
+            ),
+        )
+    }
+
+    // The snapshot wire keeps the map; a snapshot from a pre-multi-view backend (no key)
+    // decodes as "no streams" — what a client without the flag sees anyway.
+    val mvEncoded = app.pupu.watch.core.network.RoomWireCodec.encodeRoom(mvRoom)
+    check("playbackStreams" in mvEncoded)
+    val mvDecoded = app.pupu.watch.core.network.RoomWireCodec.decodeRoom(mvEncoded)
+    check(mvDecoded.playbackStreams == mvRoom.playbackStreams) {
+        "the stream map must round-trip through the snapshot codec"
+    }
+    check(app.pupu.watch.core.network.RoomWireCodec.decodeRoom(mvEncoded - "playbackStreams").playbackStreams.isEmpty()) {
+        "a snapshot from an older backend must read as no streams"
+    }
+
+    // The LAN path decodes the same command maps the internet backend normalizes.
+    val mvLanStart = app.pupu.watch.core.network.RoomCommandWireCodec.decode(
+        mapOf(
+            "type" to "playback_stream_start",
+            "url" to "https://example.com/lan.mp4",
+            "title" to "LAN",
+            "render" to "PAGE",
+            "positionMs" to 42L,
+        ),
+        InstallationId("mv-lan-owner"),
+        99L,
+    ) as RoomCommand.PlaybackStreamStart
+    check(mvLanStart.render == app.pupu.watch.core.playback.PlaybackRender.PAGE && mvLanStart.positionMs == 42L)
+    var mvLanRoom = mvEngine.create(RoomId("mv-lan"), participant("p8", "mv-lan-owner", 0), 0)
+    mvLanRoom = mvEngine.handle(mvLanRoom, mvLanStart)
+    check(mvLanRoom.playbackStreams.values.single().positionMs == 42L)
+    val mvLanStop = app.pupu.watch.core.network.RoomCommandWireCodec.decode(
+        mapOf("type" to "playback_stream_stop", "sourceId" to mvLanRoom.playbackStreams.keys.single()),
+        InstallationId("mv-lan-owner"),
+        100L,
+    ) as RoomCommand.PlaybackStreamStop
+    check(mvEngine.handle(mvLanRoom, mvLanStop).playbackStreams.isEmpty())
 
     println("CORE_VERIFICATION_OK")
 }

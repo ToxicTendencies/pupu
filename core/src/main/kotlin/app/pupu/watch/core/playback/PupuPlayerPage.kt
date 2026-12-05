@@ -1181,13 +1181,18 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   // --- Direct channels to other participants (protocol 1.7/1.8) -------------------------
   // The room socket only relays SDP/ICE between the two peers; the bytes travel on
-  // DataChannels. This page keeps TWO named channels, and since §123 (multi-peer) each
+  // DataChannels. This page keeps NAMED channels, and since §123 (multi-peer) each
   // channel holds a MAP of peers instead of one connection — the owner side keeps one
   // connection per remote installationId, so several viewers can watch the same stream
   // («много зрителей» for §121/§122/§123, and the fan-out sound §66 will need):
   //   'media'  — file windows (§121) and web-source frames (§122) of a playback source
   //   'screen' — screen-share frames (§123)
   //   'audio'  — the audio-share stream (§66)
+  //   'src:<sourceId>' — ONE DYNAMIC CHANNEL PER MULTI-VIEW STREAM (§124): created on
+  //                      demand (a viewer opening it, an owner answering an offer on it)
+  //                      and dropped by close — its entry must not outlive the
+  //                      subscription. An unknown channel name is REFUSED, never silently
+  //                      routed into 'media' (that fallback was a quiet data loss).
   // The peer key is always THE OTHER SIDE's installationId: a viewer keys by the owner it
   // connected to, an owner keys by each viewer that sent an offer. Broadcasts (frame,
   // pageSend) go to every open peer of the channel; point-to-point replies (put) carry the
@@ -1204,10 +1209,29 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     screen: { mode: 'page', peers: {}, pending: [] },
     audio: { mode: 'page', peers: {}, pending: [] }
   };
-  function chOf(name) { return CH[name] ? name : 'media'; }
-  function chState(name) { return CH[chOf(name)]; }
+  // Resolve a channel name to a LIVE key: an omitted name means 'media' (the classic
+  // default), an existing channel its own key, and anything unknown is refused (null) —
+  // no more quiet fallback into 'media'.
+  function chKey(name) {
+    if (name === undefined || name === null || name === '') return 'media';
+    return CH[name] ? name : null;
+  }
+  // Get-or-create: only the two places where a channel legitimately appears from outside —
+  // a viewer opening a stream channel (connect) and an owner answering an offer on one
+  // (signal). Dynamic `src:` keys start here; the fixed channels already exist.
+  function chOpen(name) {
+    var key = chKey(name);
+    if (key) return key;
+    if (typeof name === 'string' && name.length > 4 && name.length <= 260 && name.indexOf('src:') === 0) {
+      CH[name] = { mode: 'page', peers: {}, pending: [] };
+      return name;
+    }
+    return null;
+  }
+  function chState(name) { var key = chKey(name); return key ? CH[key] : null; }
   function peerOf(name, id) {
     var st = chState(name);
+    if (!st) return null;
     if (!st.peers[id]) st.peers[id] = { pc: null, dc: null, role: null, fileId: null, outbox: [] };
     return st.peers[id];
   }
@@ -1252,7 +1276,7 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
       if (!e.candidate) return;
       p2pEmit('candidate', {
         toInstallationId: id,
-        ch: chOf(name),
+        ch: name,
         candidate: { candidate: e.candidate.candidate, sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex }
       });
     };
@@ -1262,6 +1286,7 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   function p2pQueueSend(name, id, text) {
     var c = peerOf(name, id);
+    if (!c) return;
     try {
       if (c.dc && c.dc.readyState === 'open') { c.dc.send(text); return; }
       // Keep the newest control messages: page_state/page_ack matter more than old ones.
@@ -1272,7 +1297,7 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
 
   function p2pFlush(name, id) {
     var c = peerOf(name, id);
-    if (!c.dc || c.dc.readyState !== 'open') return;
+    if (!c || !c.dc || c.dc.readyState !== 'open') return;
     var pending = c.outbox;
     c.outbox = [];
     for (var i = 0; i < pending.length; i++) {
@@ -1280,50 +1305,56 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     }
   }
 
+  // `name` is the RESOLVED key of the channel this connection belongs to: late handlers
+  // (onopen/onclose after the channel's entry was dropped) still report THAT channel —
+  // re-resolving would either miss it or misroute it.
   function p2pBind(dc, name, id) {
     var c = peerOf(name, id);
+    if (!c) return;
     c.dc = dc;
     dc.binaryType = 'arraybuffer';
     dc.onopen = function () {
-      p2pEmit('open', { fileId: c.fileId, ch: chOf(name), peer: id });
+      p2pEmit('open', { fileId: c.fileId, ch: name, peer: id });
       p2pFlush(name, id);
       // Announcements written while NOBODY was attached (page_state before the first
       // viewer) reach this first peer — the old channel-level outbox did that implicitly.
       var st = chState(name);
-      var pending = st.pending;
-      st.pending = [];
-      for (var i = 0; i < pending.length; i++) {
-        try { c.dc.send(pending[i]); } catch (e) {}
+      if (st) {
+        var pending = st.pending;
+        st.pending = [];
+        for (var i = 0; i < pending.length; i++) {
+          try { c.dc.send(pending[i]); } catch (e) {}
+        }
       }
     };
-    dc.onclose = function () { p2pEmit('closed', { fileId: c.fileId, ch: chOf(name), peer: id }); };
+    dc.onclose = function () { p2pEmit('closed', { fileId: c.fileId, ch: name, peer: id }); };
     dc.onmessage = function (ev) {
       try {
         if (typeof ev.data === 'string') {
           var m = JSON.parse(ev.data);
           // Owner side: the viewer asks for a window; `peer` routes the host's reply back to
           // THAT viewer — with several viewers each one requests its own windows (§123).
-          if (m && m.t === 'want') { p2pEmit('need', { off: m.off, len: m.len, ch: chOf(name), peer: id }); return; }
+          if (m && m.t === 'want') { p2pEmit('need', { off: m.off, len: m.len, ch: name, peer: id }); return; }
           // Control messages of the frame stream (page_on/off/ack/meta/state) are forwarded
           // to the host with their own type, channel and sender; the page never interprets
           // them — `peer` is stamped HERE, from the connection they arrived on.
-          if (m && m.t) { m.ch = chOf(name); m.peer = id; p2pEmit(m.t, m); }
+          if (m && m.t) { m.ch = name; m.peer = id; p2pEmit(m.t, m); }
           return;
         }
         var u8 = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
         if (!u8) return;
         var st = chState(name);
-        if (st.mode === 'page') {
+        if (st && st.mode === 'page') {
           // Frame stream (§122/§123): hand the whole framed message to the host, which owns
           // the format (PageFrameWire) — the page only knows which parser is active.
           if (u8.length < 8) return;
-          p2pEmit('page_frame', { b64: p2pB64(u8), ch: chOf(name) });
+          p2pEmit('page_frame', { b64: p2pB64(u8), ch: name });
           return;
         }
-        if (u8.length < 4) return;
+        if (!st || u8.length < 4) return;
         var off = ((u8[0] << 24) | (u8[1] << 16) | (u8[2] << 8) | u8[3]) >>> 0;
         // Viewer side: a framed window from the owner, handed to RemoteMediaSource.
-        p2pEmit('deliver', { off: off, b64: p2pB64(u8.subarray(4)), ch: chOf(name) });
+        p2pEmit('deliver', { off: off, b64: p2pB64(u8.subarray(4)), ch: name });
       } catch (e) {}
     };
   }
@@ -1332,8 +1363,11 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     supported: function () { return typeof RTCPeerConnection !== 'undefined'; },
 
     // Viewer: open one named channel towards one owner and put the offer on the wire.
+    // A §124 stream channel (`src:<sourceId>`) is created here on demand; an unknown
+    // channel name is refused instead of quietly opening 'media'.
     connect: function (toInstallationId, fileId, channel) {
-      var name = chOf(channel);
+      var name = chOpen(channel);
+      if (!name) { p2pEmit('failed', { reason: 'Неизвестный канал: ' + channel, ch: channel }); return false; }
       if (!window.PupuP2P.supported()) { p2pEmit('failed', { reason: 'WebRTC недоступен', ch: name }); return false; }
       try {
         var c = peerOf(name, toInstallationId);
@@ -1360,14 +1394,19 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     },
 
     // Everything relayed by the room arrives here: `payload.ch` names the channel and
-    // `payload.fromInstallationId` (stamped by the relay) picks WHICH peer of it.
+    // `payload.fromInstallationId` (stamped by the relay) picks WHICH peer of it. An offer
+    // may legitimately name a stream channel this page has never seen (a viewer opening
+    // `src:<sourceId>`): create it here; any other message on an unknown channel is
+    // refused rather than answered on 'media'.
     signal: function (type, payload) {
       if (!window.PupuP2P.supported()) return;
       try {
-        var name = chOf(payload && payload.ch);
         var from = payload && payload.fromInstallationId;
         if (!from) return;
+        var name = type === 'offer' ? chOpen(payload && payload.ch) : chKey(payload && payload.ch);
+        if (!name) return;
         var c = peerOf(name, from);
+        if (!c) return;
         if (type === 'offer') {
           // A fresh offer means the far side rebuilt its peer (reconnect): answer on a
           // fresh connection too — the OTHER peers of this channel stay untouched.
@@ -1426,11 +1465,16 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     },
 
     // Host -> page: close the peers of one named channel; without a name everything goes
-    // down (shutdown). Each peer closes on its own — the map comes back empty.
+    // down (shutdown — every channel, the fixed ones included). Each peer closes on its
+    // own. A DYNAMIC `src:` channel is then dropped entirely: its entry must not outlive
+    // the subscription; the fixed channels stay (part of the page). An unknown name is a
+    // no-op — it must never take 'media' down with it.
     close: function (channel) {
-      var names = channel === undefined ? ['media', 'screen'] : [chOf(channel)];
+      var names = channel === undefined ? Object.keys(CH) : [chKey(channel)];
       for (var i = 0; i < names.length; i++) {
-        var st = chState(names[i]);
+        var key = names[i];
+        if (!key) continue;
+        var st = CH[key];
         for (var id in st.peers) {
           var c = st.peers[id];
           try { if (c.dc) c.dc.close(); } catch (e) {}
@@ -1438,20 +1482,24 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
         }
         st.peers = {};
         st.pending = [];
-        st.mode = names[i] === 'media' ? 'file' : 'page';
+        st.mode = key === 'media' ? 'file' : 'page';
+        if (key.indexOf('src:') === 0) delete CH[key];
       }
     },
 
     // Host -> page: which binary format incoming messages use ('page' = frame stream).
-    // Channel-level: every peer of the channel speaks the same stream format.
-    pageMode: function (on, channel) { chState(channel).mode = on ? 'page' : 'file'; },
+    // Channel-level: every peer of the channel speaks the same stream format. An unknown
+    // channel has nothing to re-parse — no-op (a `src:` channel is created by connect or
+    // the offer that opens it, and starts in 'page' mode anyway).
+    pageMode: function (on, channel) { var st = chState(channel); if (st) st.mode = on ? 'page' : 'file'; },
 
     // Host -> page: an arbitrary control string for the peers of that channel
     // (page_on/off/ack/meta/state) — queued per peer while it is still opening and flushed
     // as soon as that peer is up. With nobody attached at all the newest few wait in the
     // channel's own list so the FIRST viewer still learns the current page_state.
     pageSend: function (json, channel) {
-      var name = chOf(channel);
+      var name = chKey(channel);
+      if (!name) return;
       var st = chState(name);
       var any = false;
       eachPeer(name, function (id) {
@@ -1468,7 +1516,8 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     // peer of that channel — the fan-out behind «много зрителей» (§123 multi-peer).
     frame: function (b64, channel) {
       try {
-        var name = chOf(channel);
+        var name = chKey(channel);
+        if (!name) return false;
         var bytes = p2pBytes(b64);
         var sent = false;
         eachPeer(name, function (id, c) {
@@ -1495,12 +1544,47 @@ html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 
     }
   };
 
+  // §126 (разрез 3): reactions draw INSIDE the page — this surface IS the video page; a Swing
+  // or Android view over the native/WebView surface would never paint (the old overlay bug).
+  function showReaction(emoji, options) {
+    try {
+      var o = options || {};
+      var host = document.getElementById('pupu-reactions');
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'pupu-reactions';
+        host.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;overflow:hidden;' +
+          'pointer-events:none;z-index:2147483647';
+        document.body.appendChild(host);
+      }
+      var max = o.max || 8;
+      while (host.childElementCount >= max) host.removeChild(host.firstChild);
+      var span = document.createElement('span');
+      span.textContent = emoji;
+      var dur = o.dur || 2500;
+      span.style.cssText = 'position:absolute;bottom:6%;left:' + (10 + Math.random() * 65).toFixed(1) + '%;' +
+        'font-size:' + (o.size || 40) + 'px;line-height:1;opacity:' + (o.opacity == null ? 1 : o.opacity) + ';' +
+        'transition:transform ' + dur + 'ms linear, opacity ' + dur + 'ms linear;will-change:transform,opacity';
+      host.appendChild(span);
+      var lift = Math.round((window.innerHeight || 600) * 0.55);
+      requestAnimationFrame(function () {
+        span.style.transform = 'translateY(-' + lift + 'px) rotate(' + Math.round(Math.random() * 24 - 12) + 'deg)';
+        span.style.opacity = '0';
+      });
+      setTimeout(function () { if (span.parentNode) span.parentNode.removeChild(span); }, dur + 150);
+    } catch (e) {}
+  }
+
   window.PupuPlayer = {
     load: function (spec) { try { load(spec); } catch (e) { S.loading = false; S.error = 'Ошибка плеера: ' + e.message; reportStatus(); } },
     clear: function () { try { clear(); } catch (e) {} },
     commands: function (playing, posSec, rate, seek) { try { commands(playing, posSec, rate, seek); } catch (e) {} },
     seek: function (posSec) { try { seek(posSec); } catch (e) {} },
     volume: function (value01, muted) { try { setVolume(value01, muted); } catch (e) {} },
+    // §126 (разрез 3): emoji up from the bottom of the video (size, opacity, duration, cap).
+    reaction: function (emoji, size, opacity, dur, max) {
+      showReaction(emoji, { size: size, opacity: opacity, dur: dur, max: max });
+    },
     captions: function (on) { try { setCaptions(on); } catch (e) {} },
     quality: function (level) { try { setQuality(level); } catch (e) {} },
     getState: function () { return JSON.stringify({ hasVideo: S.ready, paused: !S.playing, pos: S.pos, dur: S.dur, rate: S.rate, error: S.error, loading: S.loading }); }

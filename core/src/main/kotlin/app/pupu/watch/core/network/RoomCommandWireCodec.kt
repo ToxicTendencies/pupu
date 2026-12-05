@@ -3,6 +3,8 @@ package app.pupu.watch.core.network
 import app.pupu.watch.core.InstallationId
 import app.pupu.watch.core.ParticipantId
 import app.pupu.watch.core.SourceId
+import app.pupu.watch.core.playback.PlaybackRules
+import app.pupu.watch.core.playback.PlaybackWireCodec
 import app.pupu.watch.core.rights.Permission
 import app.pupu.watch.core.room.RoomCommand
 import app.pupu.watch.core.room.RoomVisibility
@@ -52,6 +54,24 @@ object RoomCommandWireCodec {
         )
         "stop_share_audio" -> RoomCommand.StopShareAudio(
             actorInstallationId = InstallationId(command.string("installationId")),
+            atMs = atMs,
+        )
+        // §124 multi-view: sourceId is minted by the engine (backend mirrors with
+        // crypto.randomUUID); the wire carries the source description only. render and
+        // localFile are decoded exactly like `playback_start`, so both paths report the
+        // same codes.
+        "playback_stream_start" -> RoomCommand.PlaybackStreamStart(
+            actorInstallationId = actor,
+            url = command.string("url"),
+            title = command.optionalString("title"),
+            localFile = PlaybackWireCodec.decodeLocalFile(command["localFile"]),
+            render = PlaybackRules.validateRender(command["render"]),
+            positionMs = command.optionalLong("positionMs"),
+            atMs = atMs,
+        )
+        "playback_stream_stop" -> RoomCommand.PlaybackStreamStop(
+            actorInstallationId = actor,
+            sourceId = command.string("sourceId"),
             atMs = atMs,
         )
         else -> throw WireFormatException("Unsupported room command: $type")

@@ -4,7 +4,9 @@
 //   - the owner answers EVERY viewer that offers on the same channel (map, not one peer);
 //   - frame()/pageSend() fan out to every open peer;
 //   - want/put stay point-to-point: the window answer reaches the viewer that asked;
-//   - one peer's reconnect or close never touches the others.
+//   - one peer's reconnect or close never touches the others;
+//   - §124 dynamic `src:<sourceId>` channels: get-or-create, refused unknown names,
+//     2 and 4 streams in parallel, leaving ONE leaves the rest (PAGE_DYNAMIC_CHANNELS_OK).
 // Run: node scripts/page-p2p.test.mjs   (also part of scripts/verify-all-local.sh)
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -353,10 +355,141 @@ assert.equal(v2.host.filter((e) => e.t === 'page_frame' && e.ch === 'audio').len
 assert.equal(v2.host.filter((e) => e.t === 'page_frame').length, 0,
     'nor to any other channel of v2');
 
+// 9. §124: an unknown channel name is REFUSED — never silently routed into 'media'
+//    (the old chOf() fallback was a quiet data loss for dynamic channels).
+owner.host.length = 0;
+v1.host.length = 0;
+v2.host.length = 0;
+assert.equal(v1.PupuP2P.connect('i_owner', 'x', 'bogus-channel'), false,
+    'an unknown channel must be refused, not opened as media');
+assert(v1.failed.length > 0, 'the refusal must be reported to the host');
+v1.failed.length = 0; // expected — keep the final all-clean check honest
+v1.PupuP2P.pageSend('{"t":"page_on"}', 'bogus-channel'); // must not queue into media
+v1.PupuP2P.close('bogus-channel');                       // must not take media down either
+await settle();
+assert.equal(only(owner, 'page_on').length, 0,
+    'a pageSend on an unknown channel must not leak into media');
+const mediaFrame = Buffer.from('media survives').toString('base64');
+assert.equal(owner.PupuP2P.frame(mediaFrame, 'media'), true,
+    'the media channel must stay open after a bogus close');
+await settle();
+// The media channel parses binaries as file windows (mode 'file'), so the bytes arrive
+// as `deliver` — what matters is that they arrive at all.
+assert.equal(only(v1, 'deliver').length, 1, 'media bytes must still flow to v1');
+assert.equal(only(v1, 'page_frame').length, 0, 'and never as a page frame');
+
+// 10. §124: two streams = two dynamic `src:<sourceId>` channels — created on demand, each
+//     with its own page_on and its own frames; the fixed channels are untouched.
+owner.host.length = 0;
+v1.host.length = 0;
+v2.host.length = 0;
+v1.PupuP2P.pageMode(true, 'src:mv-a');
+assert.equal(v1.PupuP2P.connect('i_owner', 'mv-a', 'src:mv-a'), true);
+v1.PupuP2P.pageSend('{"t":"page_on"}', 'src:mv-a');
+v1.PupuP2P.pageMode(true, 'src:mv-b');
+assert.equal(v1.PupuP2P.connect('i_owner', 'mv-b', 'src:mv-b'), true);
+v1.PupuP2P.pageSend('{"t":"page_on"}', 'src:mv-b');
+await settle();
+assert.deepEqual(new Set(only(owner, 'open').map((e) => e.ch)), new Set(['src:mv-a', 'src:mv-b']),
+    'the owner must see one open per stream channel, got ' + JSON.stringify(only(owner, 'open')));
+const streamPageOns = only(owner, 'page_on');
+assert.deepEqual(new Set(streamPageOns.map((e) => e.ch)), new Set(['src:mv-a', 'src:mv-b']),
+    'each stream must get its own page_on, got ' + JSON.stringify(streamPageOns));
+assert(streamPageOns.every((e) => e.peer === 'i_v1'), 'each page_on must carry the viewer');
+const streamFrameA = Buffer.from('stream a bytes').toString('base64');
+assert.equal(owner.PupuP2P.frame(streamFrameA, 'src:mv-a'), true);
+await settle();
+assert.equal(only(v1, 'page_frame', 'src:mv-a').length, 1, 'the frame must land on its own channel');
+assert.equal(only(v1, 'page_frame', 'src:mv-b').length, 0, 'and never on the other stream');
+assert.equal(only(v1, 'page_frame', 'media').length, 0, 'nor on any fixed channel');
+
+// 11. Four streams at once; leaving ONE leaves the rest — and the dynamic entry itself is
+//     dropped (the fixed channels keep theirs). A second viewer on one stream proves the
+//     multi-peer map works per stream channel too.
+v1.PupuP2P.pageMode(true, 'src:mv-c');
+assert.equal(v1.PupuP2P.connect('i_owner', 'mv-c', 'src:mv-c'), true);
+v1.PupuP2P.pageSend('{"t":"page_on"}', 'src:mv-c');
+v1.PupuP2P.pageMode(true, 'src:mv-d');
+assert.equal(v1.PupuP2P.connect('i_owner', 'mv-d', 'src:mv-d'), true);
+v1.PupuP2P.pageSend('{"t":"page_on"}', 'src:mv-d');
+v2.PupuP2P.pageMode(true, 'src:mv-b');
+assert.equal(v2.PupuP2P.connect('i_owner', 'mv-b', 'src:mv-b'), true);
+v2.PupuP2P.pageSend('{"t":"page_on"}', 'src:mv-b');
+await settle();
+const ownerState4 = JSON.parse(owner.PupuP2P.state());
+for (const key of ['src:mv-a', 'src:mv-b', 'src:mv-c', 'src:mv-d']) {
+    assert(ownerState4[key] && Object.keys(ownerState4[key].peers).length >= 1,
+        'the owner must hold ' + key + ', got ' + owner.PupuP2P.state());
+}
+assert.equal(Object.keys(ownerState4['src:mv-b'].peers).length, 2,
+    'two viewers must share one stream channel, got ' + owner.PupuP2P.state());
+
+owner.host.length = 0;
+v1.PupuP2P.close('src:mv-a');
+await settle();
+assert(only(owner, 'closed', 'src:mv-a').some((e) => e.peer === 'i_v1'),
+    'the owner must learn that v1 left stream a');
+assert.equal(only(owner, 'closed').length, 1, 'only that channel may report a close');
+
+owner.host.length = 0;
+v1.host.length = 0;
+v2.host.length = 0;
+const restFrame = Buffer.from('the rest keep flowing').toString('base64');
+const accepted = ['src:mv-b', 'src:mv-c', 'src:mv-d'].map((ch) => owner.PupuP2P.frame(restFrame, ch));
+assert.deepEqual(accepted, [true, true, true], 'the other three channels must still accept frames');
+assert.equal(owner.PupuP2P.frame(restFrame, 'src:mv-a'), false, 'a left channel must refuse frames');
+await settle();
+for (const ch of ['src:mv-b', 'src:mv-c', 'src:mv-d']) {
+    assert.equal(only(v1, 'page_frame', ch).length, 1, 'v1 must keep receiving on ' + ch);
+}
+assert.equal(only(v1, 'page_frame', 'src:mv-a').length, 0, 'v1 must get nothing on the left channel');
+assert.equal(only(v2, 'page_frame', 'src:mv-b').length, 1, "v2's own stream must be untouched");
+
+const v1State = JSON.parse(v1.PupuP2P.state());
+assert(!('src:mv-a' in v1State), 'close must drop the dynamic entry, got ' + v1.PupuP2P.state());
+for (const key of ['src:mv-b', 'src:mv-c', 'src:mv-d', 'media', 'screen', 'audio']) {
+    assert(key in v1State, 'everything else must stay, got ' + v1.PupuP2P.state());
+}
+
+// 12. §41 (разрез 7): `page_priority` rides the stream's own channel in BOTH directions —
+//     the page never interprets control strings: it stamps `ch`/`peer` and forwards them
+//     verbatim, so the feature needed no JS change at all.
+owner.host.length = 0;
+v1.PupuP2P.pageSend('{"t":"page_priority","p":1}', 'src:mv-b');
+await settle();
+const priorities = only(owner, 'page_priority');
+assert.equal(priorities.length, 1, 'the owner must receive the class: ' + JSON.stringify(priorities));
+assert.equal(priorities[0].ch, 'src:mv-b', 'the class must ride the stream channel');
+assert.equal(priorities[0].peer, 'i_v1', 'the class must carry the viewer that sent it');
+assert.equal(priorities[0].p, 1, 'the class must survive the wire verbatim');
+
+v1.host.length = 0;
+v2.host.length = 0;
+owner.PupuP2P.pageSend('{"t":"page_priority","p":3}', 'src:mv-b');
+await settle();
+assert.equal(only(v1, 'page_priority', 'src:mv-b').length, 1,
+    'the viewer must get it back on the same channel');
+assert.equal(only(v2, 'page_priority', 'src:mv-b').length, 1,
+    'and so must every other viewer of that stream');
+assert.equal(only(v1, 'page_priority', 'src:mv-c').length, 0, 'never on a neighbouring stream');
+assert.equal(only(v1, 'page_priority', 'media').length, 0, 'never on a fixed channel');
+
+// 13. Shutdown: close() takes EVERY channel down — dynamic entries included; the fixed
+//     ones stay as (now empty) parts of the page.
+owner.PupuP2P.close();
+const afterShutdown = JSON.parse(owner.PupuP2P.state());
+assert(!Object.keys(afterShutdown).some((key) => key.indexOf('src:') === 0),
+    'shutdown must drop every dynamic channel, got ' + owner.PupuP2P.state());
+for (const key of ['media', 'screen', 'audio']) {
+    assert.deepEqual(afterShutdown[key].peers, {}, 'shutdown must empty ' + key);
+}
+
 for (const device of [owner, v1, v2]) {
     assert.equal(device.failed.length, 0,
         device.id + ' must not report failures: ' + JSON.stringify(device.failed));
 }
 
 console.log('PAGE_P2P_MULTIPEER_OK');
+console.log('PAGE_DYNAMIC_CHANNELS_OK');
+console.log('PAGE_PRIORITY_WIRE_OK');
 process.exit(0);

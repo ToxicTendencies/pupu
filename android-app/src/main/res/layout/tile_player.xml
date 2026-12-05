@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- §124 разрез 5: the per-tile player surface. texture_view (not the default surface_view)
+     because the board scrolls: a TextureView moves with its parent, a SurfaceView's hole
+     fights scrolling. FIT letterboxes any aspect inside the tile cell. -->
+<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    app:resize_mode="fit"
+    app:surface_type="texture_view"
+    app:use_controller="false" />

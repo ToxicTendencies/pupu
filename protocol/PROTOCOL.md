@@ -24,7 +24,7 @@
 - `1.5` — room playback: единый authoritative источник (прямая http(s)-ссылка на видео), очередь, предложения, claim/transfer/orphaned и feature flag `playback-v1`;
 - `1.6` — локальный видеофайл как источник (master-spec §121): необязательный дескриптор `localFile` в `playback_start`/`playback_state` и feature flag `local-file-v1`;
 - `1.7` — прямой канал между участниками: signaling-relay `p2p_*` по room WebSocket и feature flag `p2p-v1`. Сервер только связывает две стороны, медиатрафик через него не проходит;
-- `1.8` — режим показа источника `render` (`MEDIA`/`PAGE`) и feature flag `web-source-v1`: страница как источник (master-spec §122) показывается кадрами владельца, а не воспроизводится как медиа.
+- `1.8` — режим показа источника `render` (`MEDIA`/`PAGE`) и feature flag `web-source-v1`: страница как источник (master-spec §122) показывается кадрами владельца, а не воспроизводится как медиа. Туда же флаг `multi-view-v1` (master-spec §124): карта независимых playback-потоков в snapshot комнаты — без изменения minor (прецедент `screen-share-v1`).
 
 ## Installation authentication
 
@@ -72,7 +72,8 @@ Handshake каждого нового WebSocket-соединения:
 - `screen-share-v1`;
 - `local-file-v1`;
 - `p2p-v1`;
-- `web-source-v1`.
+- `web-source-v1`;
+- `multi-view-v1`.
 
 ## Room settings
 
@@ -465,6 +466,34 @@ Feature flag — тот же `screen-share-v1` (protocol `1.8`): master-spec §6
 - **темп вместо ack**: подтверждений нет — поздний звук бесполезен, а потерянный ack остановил бы поток (в отличие от кадров `PageFramePump`). Владелец шлёт не чаще чем раз в20 мс, пока `page_on` держит зрителя (гейт `AudioStreamGate`); зритель ведёт **jitter-буфер** (`AudioJitter`): старт после4 пакетов (80 мс), потолок25 (500 мс → прыжок к новейшему), каждый слот ровно20 мс: пакет есть → декод, нет → **PLC** (сокрытие пропуска у Opus) — таймлайн не рвётся;
 - **смешивание источников**: микрофон/системный звук/звук приложения владелец включает **локально** (переключатели UI), активные источники **суммируются в один PCM-поток** и уходят одним Opus-потоком — управление раздельное, доставка одна (индивидуальная громкость — §79, по пользователю);
 - **LAN**: как у экрана — без сигналинга `p2p_*` честное «только интернет-комната».
+
+## Multi-view
+
+Feature flag `multi-view-v1` (без bump minor — как `screen-share-v1`). Рядом с основным `playback_state`, который остаётся источником **общего** просмотра (очередь, предложения, синхронная позиция — §3.5), комната ведёт **карту независимых потоков**: каждый участник может держать несколько собственных источников (master-spec §124).
+
+Команды (`room_command`):
+
+```json
+{ "type": "playback_stream_start", "url": "https://…/video.mp4", "title": "…", "render": "MEDIA|PAGE", "localFile": null, "positionMs": 0 }
+{ "type": "playback_stream_stop", "sourceId": "…" }
+```
+
+- `sourceId` генерирует **сервер** (`randomUUID`) — команда идентификатора не несёт, клиент не может занять чужой id (как у `playback_start`);
+- право `SERVICE_VIDEO` с обходом владельца комнаты (как `playback_start`); валидации url/title/render/localFile/position — те же, что у `playback_start` (`PLAYBACK_URL_INVALID`, `PLAYBACK_RENDER_INVALID`, `PLAYBACK_LOCAL_FILE_REQUIRED`, …); `positionMs` опционален (по умолчанию 0) и в v1 write-once — per-stream управление появится вместе с плиткой;
+- лимит: **16** потоков на комнату → `PLAYBACK_STREAMS_FULL`;
+- стоп: только **владелец потока или владелец комнаты** → `SOURCE_OWNER_REQUIRED`; неизвестный `sourceId` → `STREAM_REQUIRED`;
+- участник уходит/забанен → **его** потоки удаляются из карты (как `screenShare`/`audioShare`); временный disconnect потоки не трогает.
+
+Поле в snapshot комнаты:
+
+```json
+"playbackStreams": { "<sourceId>": { "source": { "url": "https://…", "title": "…", "render": "MEDIA", "localFile": null }, "playing": true, "positionMs": 0, "ownerInstallationId": "i_…" } }
+```
+
+- отсутствие поля (снапшот старого backend) читается как пустая карта; старые клиенты поле игнорируют и видят `playback_state`/`screenShare`/`audioShare` без изменений;
+- `p2p_want` резолвит поток по `sourceId` (канал страницы `src:<sourceId>` открывается на него) или по `fileId` его `localFile` → адресат `ownerInstallationId` — **байты идут напрямую между клиентами**, сервер только связывает (ARCHITECTURE §11);
+- канал `src:<sourceId>` — **динамический**: страница создаёт его запись при открытии (viewer `connect` / owner `offer`) и удаляет при `close`; неизвестное имя канала в сигналинге и на странице **отклоняется**, а не резолвится в `media`;
+- фокус и режим (один источник/плитка) — **локальное состояние зрителя**, в snapshot не входят.
 
 ## Ограничения WebSocket transport
 

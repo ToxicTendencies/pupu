@@ -48,6 +48,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -479,6 +480,22 @@ class RoomClientController(
         }
     }
 
+    /**
+     * §126 (разрез 2): fire-and-forget — the transport echoes the reaction back (or the
+     * backend refuses it with REACTIONS_*), the overlay draws it; NOTHING is kept in state
+     * (§77: ephemeral, local picture, rate decisions live server/host-side).
+     */
+    fun sendReaction(emoji: String) {
+        val normalized = emoji.trim()
+        if (normalized.isEmpty() || normalized.length > 16) return
+        when (state().activeTransport) {
+            ActiveTransport.INTERNET -> runCatching { internet?.sendReaction(normalized) }
+            ActiveTransport.LAN_HOST -> runCatching { lanHost?.sendReactionLocal(normalized) }
+            ActiveTransport.LAN_CLIENT -> runCatching { lanSession?.sendReaction(normalized) }
+            ActiveTransport.NONE -> Unit
+        }
+    }
+
     fun sendChatImage(imageUrl: String, width: Int? = null, height: Int? = null) {
         if (imageUrl.isBlank()) return
         runAsync("Отправляем изображение…", keepRoom = true) {
@@ -610,6 +627,7 @@ class RoomClientController(
         teardownPageViewer()
         teardownScreenViewer()
         teardownAudioViewer()
+        teardownStreamWatches()
         runCatching { p2pViewerCache?.clear() }
         p2pViewerCache = null
         synchronized(localMediaLock) {
@@ -674,7 +692,15 @@ class RoomClientController(
     fun onP2pPageMessage(json: String) {
         val message = runCatching { Json.parseObject(json) }.getOrNull() ?: return
         val channel = message["ch"] as? String ?: P2P_CHANNEL_MEDIA
-        when (message["t"] as? String) {
+        val type = message["t"] as? String
+        // §124: a stream's dynamic channel is a boundary of its own — its control and
+        // frames must never reach the main page's pump/inbox (and vice versa). The
+        // streaming decisions live in handleStreamChannelMessage.
+        if (channel.startsWith(P2P_CHANNEL_STREAM_PREFIX)) {
+            handleStreamChannelMessage(type, channel, message)
+            return
+        }
+        when (type) {
             "offer" -> {
                 val to = message["toInstallationId"] as? String ?: return
                 val sdp = message["sdp"] as? String ?: return
@@ -745,6 +771,94 @@ class RoomClientController(
             }
             "closed" -> handleChannelClosed(channel, message["peer"] as? String)
             // Page-side lifecycle is informational; a failure is already visible to the viewer.
+            else -> Unit
+        }
+    }
+
+    /**
+     * §124 multi-view (разрезы 2–3): a message on a stream's dynamic `src:<sourceId>` channel.
+     * Two sides share the boundary and never cross it:
+     *  - the VIEWER side owns the subscription (rejoin ladder on `closed`/`failed`);
+     *  - the OWNER side owns the per-stream pump — `page_on/off/ack` move THAT stream's
+     *    viewer set and ack timeline only, so one stream's slow viewer can never hold or
+     *    silence another (разрез 3 «мульти-памп»);
+     *  - `page_frame`/`page_meta`/`page_state` flowing back to a viewer land in the tile
+     *    renderer (разрезы 4–5) — dropped here, never mixed into the main page.
+     */
+    private fun handleStreamChannelMessage(type: String?, channel: String, message: Map<String, Any?>) {
+        val sourceId = channel.removePrefix(P2P_CHANNEL_STREAM_PREFIX)
+        when (type) {
+            // Owner: a viewer joined THIS stream — its own pump, its own gate. A page_on
+            // for a stream we do not own creates nothing lasting: the next snapshot's
+            // reconcile drops it (and covers the page_on-before-our-snapshot race).
+            "page_on" -> {
+                val entry = streamPumps.getOrPut(sourceId) { StreamPump() }
+                if (attachViewer(entry.peers, entry.pump, message["peer"] as? String)) {
+                    sendStreamMeta(sourceId, entry)
+                }
+            }
+            "page_off" -> streamPumps[sourceId]?.let {
+                (message["peer"] as? String)?.let { peer -> it.priorities.remove(peer) }
+                detachViewer(it.peers, it.pump, message["peer"] as? String)
+                // §41: a gone viewer may lower the best class — and the meta with it.
+                if (applyStreamBudget(it) && it.pump.viewers > 0) sendStreamMeta(sourceId, it)
+            }
+            // §41 (разрез 7): a viewer tells what THIS source is on ITS board. One number
+            // per viewer, the most demanding one wins — focus/large/small become the
+            // pump's fps and the capture's resolution scale through the §42 ladder.
+            "page_priority" -> {
+                val peer = message["peer"] as? String ?: return
+                val p = (message["p"] as? Number)?.toInt() ?: return
+                val entry = streamPumps[sourceId] ?: return
+                entry.priorities[peer] = p.coerceIn(1, 3)
+                if (applyStreamBudget(entry) && entry.pump.viewers > 0) sendStreamMeta(sourceId, entry)
+            }
+            "page_ack" -> {
+                val seq = (message["seq"] as? Number)?.toInt() ?: return
+                streamPumps[sourceId]?.pump?.ack(seq)
+            }
+            // Our subscription died under us: rejoin with backoff unless we already left
+            // (unwatchStream removes the entry first, so a self-provoked close is quiet).
+            // Owner side of the same event: that viewer's connection is gone — detach it
+            // (page_off already did that on a clean teardown; the set makes it a no-op).
+            "closed" -> {
+                watchedStreams[sourceId]?.let { watch ->
+                    watch.on = false
+                    scheduleStreamReconnect(watch)
+                }
+                streamPumps[sourceId]?.let {
+                    (message["peer"] as? String)?.let { peer -> it.priorities.remove(peer) }
+                    detachViewer(it.peers, it.pump, message["peer"] as? String)
+                    if (applyStreamBudget(it) && it.pump.viewers > 0) sendStreamMeta(sourceId, it)
+                }
+            }
+            // A connect that never got off the ground deserves the same retry.
+            "failed" -> {
+                val watch = watchedStreams[sourceId] ?: return
+                watch.on = false
+                scheduleStreamReconnect(watch)
+            }
+            // The channel is up: the rejoin ladder starts over from its first step.
+            "open" -> watchedStreams[sourceId]?.attempt = 0
+            // Viewer: one frame of a PAGE stream (разрез 4 tiles) — reassemble on ITS inbox,
+            // confirm on ITS channel, hand the bytes to the tile. No inbox means we are not
+            // watching any more: drop it without an ack.
+            "page_frame" -> {
+                val inbox = streamInboxes[sourceId] ?: return
+                val b64 = message["b64"] as? String ?: return
+                val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return
+                val chunk = PageFrameWire.decode(bytes) ?: return
+                val result = inbox.accept(chunk)
+                val ackSeq = when (result) {
+                    is PageFrameResult.Partial -> return
+                    is PageFrameResult.Delivered -> result.ackSeq
+                    is PageFrameResult.Stale -> result.ackSeq
+                }
+                runCatching {
+                    p2pPageSink?.pageSend(Json.stringify(mapOf("t" to "page_ack", "seq" to ackSeq)), channel)
+                }
+                if (result is PageFrameResult.Delivered) onStreamFrame?.invoke(sourceId, result.bytes)
+            }
             else -> Unit
         }
     }
@@ -1136,6 +1250,326 @@ class RoomClientController(
         sendRoomCommand(mapOf("type" to "stop_share_audio", "installationId" to identity.installationId.value))
     }
 
+    // --- §124 multi-view: viewer subscriptions to other participants' streams (разрез 2) --
+    // Each stream owns a DYNAMIC page channel `src:<sourceId>`: the page creates the entry
+    // on connect (viewer) or on the offer that opens it (owner) and drops it on close. A
+    // viewer joins the streams it shows and leaves them ONE BY ONE — the fixed channels
+    // (media/screen/audio) never notice. Which streams to join is a viewer-local tile
+    // decision (разрезы 4–5): nothing here watches on its own — the snapshot only DROPS
+    // watches for streams that left the room. Like screen/audio, channels exist in internet
+    // rooms only (the `p2p_*` signalling is not on LAN).
+
+    /** One watched stream: the channel it rides, the owner it connects to, the rejoin ladder. */
+    private class StreamWatch(val sourceId: String, val ownerInstallationId: String) {
+        @Volatile var attempt = 0
+        @Volatile var on = false
+        @Volatile var reconnect: ScheduledFuture<*>? = null
+
+        /** §41 (разрез 7): what this source is on OUR board (1 focus / 2 large / 3 small). */
+        @Volatile var priority: Int? = null
+    }
+
+    private val watchedStreams = ConcurrentHashMap<String, StreamWatch>()
+
+    /**
+     * §124 (разрез 4): one reassembly inbox per watched PAGE stream — created by [watchStream],
+     * dropped by [unwatchStream]; a frame with no inbox is a leftover of an already-left
+     * stream and is dropped without an ack (the owner only pumps after our `page_on`).
+     */
+    private val streamInboxes = ConcurrentHashMap<String, PageFrameInbox>()
+
+    /** One reassembled stream frame (JPEG), ready for the tile to draw — the panel decodes it. */
+    @Volatile var onStreamFrame: ((sourceId: String, jpeg: ByteArray) -> Unit)? = null
+
+    /** §126 (разрез 2): one ephemeral reaction from the room — the overlay draws it and
+     *  forgets; arrives by echo (own reactions included), never enters [ClientUiState]. */
+    @Volatile var onReaction: ((nickname: String, emoji: String) -> Unit)? = null
+
+    /** §124: join one stream's channel — idempotent; our own stream is never a "view". */
+    internal fun watchStream(sourceId: String, ownerInstallationId: String) {
+        if (ownerInstallationId == identity.installationId.value) return
+        // sourceId is minted by the server per stream instance, so the owner never changes
+        // under a live watch — an existing entry is the same watch.
+        val watch = watchedStreams.getOrPut(sourceId) { StreamWatch(sourceId, ownerInstallationId) }
+        if (watch.on) return
+        val sink = p2pPageSink ?: return // the page is not up yet; a later watch retries
+        // Fresh channel → fresh sequence: a rejoin must not inherit a half-built frame.
+        streamInboxes[sourceId] = PageFrameInbox()
+        val channel = P2P_CHANNEL_STREAM_PREFIX + sourceId
+        sink.pageMode(true, channel)
+        sink.connect(ownerInstallationId, sourceId, channel)
+        // The relay resolves the id against the room's stream map (§124).
+        if (state().activeTransport == ActiveTransport.INTERNET) runCatching { sendP2pWant(sourceId) }
+        sink.pageSend(PAGE_ON_JSON, channel)
+        // §41: a (re)join announces our class too — otherwise the owner would only learn it
+        // on the next class change and pump this stream at someone else's priority.
+        watch.priority?.let { p -> sink.pageSend(pagePriorityJson(p), channel) }
+        watch.on = true
+    }
+
+    /**
+     * §124: leave one stream's channel — idempotent. The entry leaves the map FIRST, so the
+     * `closed` this very teardown provokes finds no watch to rejoin; the page then drops
+     * the whole `src:` entry with its peers.
+     */
+    internal fun unwatchStream(sourceId: String) {
+        val watch = watchedStreams.remove(sourceId) ?: return
+        streamInboxes.remove(sourceId)
+        watch.on = false
+        watch.reconnect?.cancel(false)
+        watch.reconnect = null
+        val sink = p2pPageSink ?: return
+        val channel = P2P_CHANNEL_STREAM_PREFIX + sourceId
+        runCatching { sink.pageSend(PAGE_OFF_JSON, channel) }
+        runCatching { sink.pageMode(false, channel) }
+        runCatching { sink.closeChannel(channel) }
+    }
+
+    /**
+     * §124 (разрез 4): which streams this viewer currently RENDERS (their tiles are on screen).
+     * The controller watches exactly the rendered PAGE-stream ones — frames are only worth
+     * opening for tiles that exist — and unwatches everything else. MEDIA streams play their
+     * URL directly and need no channel; LAN has no `p2p_*` at all, so nothing is watched there.
+     */
+    fun setRenderedStreams(rendered: Collection<String>) {
+        val streams = state().room?.playbackStreams ?: emptyMap()
+        val wantWatch = if (state().activeTransport == ActiveTransport.INTERNET) {
+            rendered.filter { id ->
+                streams[id]?.let { it.source.render == PlaybackRender.PAGE } == true &&
+                    streams[id]?.ownerInstallationId != identity.installationId
+            }.toSet()
+        } else {
+            emptySet()
+        }
+        for (sourceId in watchedStreams.keys.toList()) {
+            if (sourceId !in wantWatch) unwatchStream(sourceId)
+        }
+        for (sourceId in wantWatch) {
+            val info = streams[sourceId] ?: continue
+            watchStream(sourceId, info.ownerInstallationId.value)
+        }
+    }
+
+    /**
+     * §41 (разрез 7): what each of THIS viewer's visible streams deserves — 1 focus,
+     * 2 large tile, 3 small (see [TilePolicy]). Sent as `page_priority` on each watched
+     * stream's own channel (the page queues it until the channel opens, and [watchStream]
+     * re-sends it on every rejoin); a stream we do not watch carries no channel and no
+     * priority. The owner serves its most demanding viewer.
+     */
+    fun setStreamPriorities(priorities: Map<String, Int>) {
+        val sink = p2pPageSink ?: return
+        for ((sourceId, raw) in priorities) {
+            val watch = watchedStreams[sourceId] ?: continue
+            val p = raw.coerceIn(1, 3)
+            if (watch.priority == p) continue
+            watch.priority = p
+            if (watch.on) runCatching { sink.pageSend(pagePriorityJson(p), P2P_CHANNEL_STREAM_PREFIX + sourceId) }
+        }
+    }
+
+    /** Called for every room snapshot: a stream that left the snapshot (stopped, owner
+     *  left/banned) can no longer be watched — drop its subscription, keep the rest. The
+     *  owner's pumps follow the same rule: a pump outlives its stream — or its ownership —
+     *  only until this snapshot (a page_on that raced ahead of our own snapshot included). */
+    internal fun onRoomStreamsChanged(room: RoomState) {
+        for (sourceId in watchedStreams.keys.toList()) {
+            if (!room.playbackStreams.containsKey(sourceId)) unwatchStream(sourceId)
+        }
+        for (sourceId in streamPumps.keys.toList()) {
+            val info = room.playbackStreams[sourceId]
+            if (info == null || info.ownerInstallationId != identity.installationId) {
+                streamPumps.remove(sourceId)
+            }
+        }
+    }
+
+    /** Drops every stream subscription and pump (leave/shutdown) — see shutdownLocalMedia. */
+    private fun teardownStreamWatches() {
+        for (sourceId in watchedStreams.keys.toList()) unwatchStream(sourceId)
+        streamPumps.clear()
+    }
+
+    /** Re-open a stream channel that died under us; backoff grows until `open` resets it. */
+    private fun scheduleStreamReconnect(watch: StreamWatch) {
+        val attempt = watch.attempt++
+        val delayMs = when (attempt) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 4_000L
+            3 -> 8_000L
+            else -> 15_000L
+        }
+        watch.reconnect = pageScheduler.schedule({
+            val current = watchedStreams[watch.sourceId] ?: return@schedule
+            if (!current.on) watchStream(current.sourceId, current.ownerInstallationId)
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    // --- §124 multi-view: the owner's multi-pump (разрез 3) ------------------------------
+    // The owner can hold SEVERAL streams, so the single pagePump/screenPump pattern grows a
+    // per-source sibling: each stream gets its own [PageFramePump] — its own viewer set,
+    // its own fps gate, its own ack timeline — and its own `src:<sourceId>` channel to
+    // frame onto. The capture loop is per source too: the platform ticks
+    // [streamFrameDue] → capture → [streamFrameReady] for each of its sources, and when
+    // the last viewer unsubscribes that pump goes quiet («остановка по отписке всех
+    // зрителей») while the others keep flowing. Pumps live while the stream is ours and in
+    // the snapshot — reconcile in [onRoomStreamsChanged] drops the rest.
+
+    private class StreamPump {
+        val pump = PageFramePump()
+        val peers = ConcurrentHashMap.newKeySet<String>()
+
+        /** §41 (разрез 7): each viewer's wire priority for THIS stream — the best one wins. */
+        val priorities = ConcurrentHashMap<String, Int>()
+
+        /** §42: capture resolution scale for the current class and load (1 = full size). */
+        @Volatile var scale: Float = 1f
+
+        /** What `configureStream` was told — the ladder only ever REDUCES this. */
+        @Volatile var baseFps: Int = PageFrameWire.DEFAULT_FPS
+
+        @Volatile var width: Int = DEFAULT_PAGE_STREAM_WIDTH
+        @Volatile var height: Int = DEFAULT_PAGE_STREAM_HEIGHT
+    }
+
+    private val streamPumps = ConcurrentHashMap<String, StreamPump>()
+
+    /**
+     * §42/§43 (разрез 7): how loaded THIS device is (0 = fine), measured by the platform
+     * from real capture/decode time. Owner: every pump is re-budgeted through the §42
+     * ladder (fps, capture scale). Viewer: the boards shrink their active cap (§43).
+     */
+    @Volatile
+    var streamLoad: Int = 0
+        private set
+
+    fun setStreamLoad(level: Int) {
+        val next = level.coerceIn(0, 9)
+        if (next == streamLoad) return
+        streamLoad = next
+        for ((sourceId, entry) in streamPumps) {
+            if (applyStreamBudget(entry) && entry.pump.viewers > 0) sendStreamMeta(sourceId, entry)
+        }
+    }
+
+    /**
+     * Owner: capture resolution scale for THIS stream — the platform scales the snapshot
+     * down before the JPEG encode (§42 «снизить качество»), full size at rest.
+     */
+    fun streamScale(sourceId: String): Float = streamPumps[sourceId]?.scale ?: 1f
+
+    /**
+     * Owner: the CONFIGURED rate of THIS stream (its `page_meta` announces the effective
+     * one, which the §42 ladder may have lowered) — the platforms hand it back into
+     * [configureStream], so a size change must never turn a temporary rung into the base.
+     */
+    fun streamFps(sourceId: String): Int = streamPumps[sourceId]?.baseFps ?: PageFrameWire.DEFAULT_FPS
+
+    /**
+     * Owner: fold the viewers' priorities into THIS pump's knobs (§41/§42): the most
+     * demanding viewer wins — focus > large > small — and [TilePolicy] turns that class
+     * plus this device's [streamLoad] into fps and capture scale, relative to the
+     * configured base. A stream nobody has classified yet keeps the legacy full budget
+     * (a viewer without `page_priority` — an old client — must never see worse than
+     * today). Returns whether anything actually moved (the caller re-announces `page_meta`).
+     */
+    private fun applyStreamBudget(entry: StreamPump): Boolean {
+        val wire = entry.priorities.values.minOrNull() ?: TileClass.FOCUS.priority
+        val budget = TilePolicy.budget(TileClass.fromWire(wire), streamLoad, baseFps = entry.baseFps)
+        val fps = budget.fps.coerceIn(1, 60)
+        val changed = entry.scale != budget.scale || entry.pump.fps != fps
+        entry.scale = budget.scale
+        if (entry.pump.fps != fps) entry.pump.fps = fps
+        return changed
+    }
+
+    /** Owner: true while at least one viewer wants frames of THIS stream. */
+    fun streamActive(sourceId: String): Boolean = streamPumps[sourceId]?.pump?.let { it.viewers > 0 } ?: false
+
+    /** Owner: true when the next capture tick for THIS stream should grab a frame. */
+    fun streamFrameDue(sourceId: String): Boolean =
+        streamPumps[sourceId]?.pump?.isDue(System.currentTimeMillis()) ?: false
+
+    /** Owner: capture cadence of THIS stream — its own fps gate, not the main page's. */
+    fun streamFrameIntervalMs(sourceId: String): Long =
+        streamPumps[sourceId]?.pump?.intervalMs ?: (1_000L / PageFrameWire.DEFAULT_FPS)
+
+    /**
+     * Owner: one JPEG snapshot for THIS stream. Claimed on its pump (own viewer set, own
+     * fps, own ack) and framed on its own `src:<sourceId>` channel — a tile's bytes can
+     * never land in another stream's channel or in the main page stream.
+     */
+    fun streamFrameReady(sourceId: String, jpeg: ByteArray): Boolean {
+        if (jpeg.isEmpty()) return false
+        val entry = streamPumps[sourceId] ?: return false
+        val sink = p2pPageSink ?: return false
+        val seq = entry.pump.claim(System.currentTimeMillis()) ?: return false
+        val channel = P2P_CHANNEL_STREAM_PREFIX + sourceId
+        var offset = 0
+        while (offset < jpeg.size) {
+            val length = minOf(PageFrameWire.MAX_FRAGMENT_BYTES, jpeg.size - offset)
+            val flags = if (offset + length >= jpeg.size) 0 else PageFrameWire.FLAG_CONTINUED
+            val message = PageFrameWire.encode(seq, flags, jpeg, offset, length)
+            runCatching { sink.frame(Base64.getEncoder().encodeToString(message), channel) }
+            offset += length
+        }
+        return true
+    }
+
+    /**
+     * Owner: real capture size + fps of THIS stream (its «гейт/fps/качество» knobs — the
+     * encode quality stays with the per-source capture loop). Re-announces `page_meta`
+     * immediately when viewers are already waiting for the first frame.
+     */
+    fun configureStream(sourceId: String, width: Int, height: Int, fps: Int) {
+        val entry = streamPumps.getOrPut(sourceId) { StreamPump() }
+        entry.width = width.coerceAtLeast(1)
+        entry.height = height.coerceAtLeast(1)
+        entry.baseFps = fps.coerceIn(1, 60)
+        // §42: the effective rate is the configured one through the current ladder rungs.
+        applyStreamBudget(entry)
+        if (entry.pump.viewers > 0) sendStreamMeta(sourceId, entry)
+    }
+
+    /** What THIS stream announces before its first frame — same defaults as the main one. */
+    private fun sendStreamMeta(sourceId: String, entry: StreamPump) {
+        val sink = p2pPageSink ?: return
+        val payload = Json.stringify(mapOf(
+            "t" to "page_meta",
+            "w" to entry.width,
+            "h" to entry.height,
+            "fps" to entry.pump.fps,
+        ))
+        runCatching { sink.pageSend(payload, P2P_CHANNEL_STREAM_PREFIX + sourceId) }
+    }
+
+    /**
+     * §124: publish one more OWN source as a stream — the server mints the sourceId and it
+     * comes back in the next snapshot. A MEDIA stream is opened by each viewer directly
+     * (no P2P for HTTP video); a PAGE stream is pumped per sourceId by the owner's
+     * capture loop against [streamFrameDue]/[streamFrameReady].
+     */
+    fun startPlaybackStream(
+        url: String,
+        title: String? = null,
+        render: PlaybackRender = PlaybackRender.MEDIA,
+        positionMs: Long? = null,
+    ) {
+        sendRoomCommand(mapOf(
+            "type" to "playback_stream_start",
+            "url" to url,
+            "title" to title,
+            "render" to render.name,
+            "positionMs" to positionMs,
+        ))
+    }
+
+    /** §124: stop one of our own streams (the room owner may stop any stream). */
+    fun stopPlaybackStream(sourceId: String) {
+        sendRoomCommand(mapOf("type" to "playback_stream_stop", "sourceId" to sourceId))
+    }
+
     /** Owner (sharer): true while at least one viewer wants screen frames. */
     fun screenStreamActive(): Boolean = screenPump.viewers > 0
 
@@ -1275,7 +1709,7 @@ class RoomClientController(
      */
     fun playableUrl(source: PlaybackSource): String = playableUrlFor(source, state().activeTransport)
 
-    internal fun playableUrlFor(source: PlaybackSource, transport: ActiveTransport): String {
+    fun playableUrlFor(source: PlaybackSource, transport: ActiveTransport): String {
         if (source.localFile == null) return source.url
         if (transport != ActiveTransport.INTERNET) return source.url
         val server = localMedia ?: return source.url
@@ -1695,6 +2129,13 @@ class RoomClientController(
             "chat_message" -> runCatching { ChatWireCodec.decodeMessagePayload(message.payload) }.onSuccess { chatMessage ->
                 publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, chatMessage)) }
             }
+            // §126 (разрез 2): ephemeral — never enters state, only the overlay draws it.
+            "reaction" -> {
+                val emoji = message.payload["emoji"] as? String
+                if (emoji != null) {
+                    onReaction?.invoke(message.payload["nickname"] as? String ?: "Участник", emoji)
+                }
+            }
             "playback_state" -> runCatching { PlaybackWireCodec.decode(message.payload) }.onSuccess { playback ->
                 onPlaybackState(playback)
                 publish { clearTransientStatus(it.copy(playback = playback)) }
@@ -1739,6 +2180,14 @@ class RoomClientController(
             }
             "chat_message" -> runCatching { ChatWireCodec.decodeMessagePayload(message["payload"].asObject("payload")) }.onSuccess { chatMessage ->
                 publish { it.copy(chatMessages = appendChatMessage(it.chatMessages, chatMessage)) }
+            }
+            // §126 (разрез 2): same ephemeral path over the LAN wire (host echo included).
+            "reaction" -> {
+                val payload = message["payload"].asObject("payload")
+                val emoji = payload["emoji"] as? String
+                if (emoji != null) {
+                    onReaction?.invoke((payload["nickname"] as? String) ?: "Участник", emoji)
+                }
             }
             "playback_state" -> runCatching { PlaybackWireCodec.decode(message["payload"].asObject("payload")) }.onSuccess { playback ->
                 publish { clearTransientStatus(it.copy(playback = playback)) }
@@ -1827,6 +2276,9 @@ class RoomClientController(
         // derived screenShareActive flag). §66 rides the same rule for the audio share.
         onRoomScreenShareChanged(room)
         onRoomAudioShareChanged(room)
+        // §124: a stream that left the snapshot can no longer be watched — drop exactly
+        // those subscriptions (nobody is ever watched INTO the room from here).
+        onRoomStreamsChanged(room)
     }
 
     private fun publishPlayback(playback: PlaybackState?) {
@@ -1952,10 +2404,15 @@ private const val MAX_P2P_WINDOW_BYTES = 128L * 1024
 const val P2P_CHANNEL_MEDIA = Protocol.P2P_CHANNEL_MEDIA
 const val P2P_CHANNEL_SCREEN = Protocol.P2P_CHANNEL_SCREEN
 const val P2P_CHANNEL_AUDIO = Protocol.P2P_CHANNEL_AUDIO
+/** §124: prefix of a multi-view stream's DYNAMIC channel — `src:<sourceId>`. */
+const val P2P_CHANNEL_STREAM_PREFIX = Protocol.P2P_CHANNEL_STREAM_PREFIX
 
 /** §122: control strings of the frame stream, sent verbatim over the direct channel. */
 private const val PAGE_ON_JSON = """{"t":"page_on"}"""
 private const val PAGE_OFF_JSON = """{"t":"page_off"}"""
+
+/** §41 (разрез 7): our class for one watched stream — wire priorities 1|2|3. */
+private fun pagePriorityJson(priority: Int) = """{"t":"page_priority","p":${priority.coerceIn(1, 3)}}"""
 
 /** One screen-share stop goes out at most this often — several callers ask for the same one. */
 private const val STOP_SHARE_DEDUPE_MS = 3_000L
@@ -2055,6 +2512,9 @@ private val SERVER_ERROR_TEXTS = mapOf(
     "PLAYBACK_RATE_INVALID" to "Скорость вне допустимого диапазона",
     "PLAYBACK_POSITION_INVALID" to "Некорректная позиция воспроизведения",
     "PLAYBACK_ACTION_INVALID" to "Некорректная команда плеера",
+    // §124 multi-view streams (map lives in the room snapshot).
+    "STREAM_REQUIRED" to "Поток не найден",
+    "PLAYBACK_STREAMS_FULL" to "Слишком много потоков в комнате",
     // Permission gates are named `<PERMISSION>_REQUIRED`.
     "SERVICE_VIDEO_REQUIRED" to "Нет прав запускать видео",
     "ADD_TO_QUEUE_REQUIRED" to "Нет прав добавлять в очередь",
@@ -2066,6 +2526,8 @@ private val SERVER_ERROR_TEXTS = mapOf(
     "SHARE_APPLICATION_REQUIRED" to "Нет прав показывать приложение",
     "SHARE_REGION_REQUIRED" to "Нет прав показывать область экрана",
     "REACTIONS_REQUIRED" to "Реакции отключены",
+    "REACTIONS_RATE" to "Слишком часто — секунду перерыв",
+    "REACTIONS_INVALID" to "Недопустимая реакция",
     "SOUNDBOARD_REQUIRED" to "Звуковой набор отключён",
     "MICROPHONE_REQUIRED" to "Нет прав включать микрофон",
     // Transport / identity handshake.

@@ -53,6 +53,12 @@ export class RoomRegistry {
     ]));
     state = { ...state, participants, temporaryOwnerInstallationId: null };
 
+    // §124: capsules sealed before multi-view carry no stream map; normalize it so the
+    // engine and every snapshot always see a plain object.
+    if (!state.playbackStreams || typeof state.playbackStreams !== 'object' || Array.isArray(state.playbackStreams)) {
+      state = { ...state, playbackStreams: {} };
+    }
+
     // If the capsule represents an empty room, preserve its exact grace-period timestamp.
     // For a process crash while participants existed, keep ACTIVE and let resume restore sockets.
     if (state.lifecycle === 'EMPTY_GRACE_PERIOD' && state.emptySinceMs != null) {
@@ -431,6 +437,25 @@ function normalizeClientCommand(command, actorInstallationId, atMs) {
       atMs,
     };
     case 'stop_share_audio': return { type: 'stop_share_audio', actorInstallationId, atMs };
+    // §124 multi-view: the wire carries the source description only — the engine mints the
+    // sourceId (like `playback_start`) and runs the full validation in decide, so both
+    // engines reject the same inputs with the same codes.
+    case 'playback_stream_start': return {
+      type: 'playback_stream_start',
+      actorInstallationId,
+      url: typeof command.url === 'string' ? command.url : requireString(command.url),
+      title: typeof command.title === 'string' ? command.title : null,
+      render: command.render ?? null,
+      localFile: command.localFile ?? null,
+      positionMs: command.positionMs ?? null,
+      atMs,
+    };
+    case 'playback_stream_stop': return {
+      type: 'playback_stream_stop',
+      actorInstallationId,
+      sourceId: requireString(command.sourceId),
+      atMs,
+    };
     default: throw new RoomRuleViolation('UNSUPPORTED_ROOM_COMMAND', `Unsupported room command: ${command.type}`);
   }
 }

@@ -19,3 +19,6 @@ hs_err_pid*.log
 # Kotlin compiler session files (local state)
 .kotlin/
 
+# Bundled transcoder binary (133 MB, fetched on packaging — see packaging/windows/ffmpeg/README)
+packaging/windows/ffmpeg/*.exe
+

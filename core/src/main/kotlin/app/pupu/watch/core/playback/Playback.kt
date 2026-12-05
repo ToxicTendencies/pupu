@@ -85,6 +85,8 @@ object PlaybackLimits {
     const val MAX_RATE = 4.0
     const val MAX_LOCAL_FILE_ID = 200
     const val MAX_LOCAL_FILE_MIME = 100
+    /** §124 multi-view: concurrent secondary streams one room may hold (backend mirrors). */
+    const val MAX_PLAYBACK_STREAMS = 16
 }
 
 enum class PlaybackProvider { DIRECT, YOUTUBE, RUTUBE, VK }

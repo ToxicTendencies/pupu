@@ -220,6 +220,8 @@ class InternetRoomSession(
 
     fun sendChatText(text: String): String = requireConnected().sendChatText(roomId, text)
 
+    fun sendReaction(emoji: String): String = requireConnected().sendReaction(roomId, emoji)
+
     fun sendChatImage(imageUrl: String, width: Int? = null, height: Int? = null): String =
         requireConnected().sendChatImage(roomId, imageUrl, width, height)
 

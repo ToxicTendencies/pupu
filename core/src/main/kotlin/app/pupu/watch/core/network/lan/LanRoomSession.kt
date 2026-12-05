@@ -323,6 +323,11 @@ class LanRoomSession(
         else client?.sendChatText(initialRoom.advertisement.roomId, text) ?: error("LAN client is unavailable")
     }
 
+    fun sendReaction(emoji: String) {
+        if (isTransportHost) host?.sendReactionLocal(emoji) ?: error("LAN host is unavailable")
+        else client?.sendReaction(initialRoom.advertisement.roomId, emoji) ?: error("LAN client is unavailable")
+    }
+
     fun sendChatImage(imageUrl: String, width: Int? = null, height: Int? = null) {
         if (isTransportHost) host?.sendChatImageLocal(imageUrl, width, height) ?: error("LAN host is unavailable")
         else client?.sendChatImage(initialRoom.advertisement.roomId, imageUrl, width, height) ?: error("LAN client is unavailable")

@@ -119,7 +119,11 @@ object HlsRelay {
             // variant alone yields WebM without opus, which Chromium refuses to append.
             val variant = HlsPlaylist.pickVariant(variantsOf(target), quality)
             WebmTranscoder.start(variant?.url ?: target, position, variant?.audioUrl)?.let { return it }
-            return text(501, "transcoder unavailable: ffmpeg not found — install ffmpeg or set -Dpupu.ffmpeg=/path/to/ffmpeg")
+            return text(
+                501,
+                "транскодер недоступен: ffmpeg не нашёлся — он лежит рядом с программой " +
+                    "(папка app) либо в ~/.pupu-watch/bin или PATH; можно задать -Dpupu.ffmpeg",
+            )
         }
         return relay(target, range, prefix)
     }

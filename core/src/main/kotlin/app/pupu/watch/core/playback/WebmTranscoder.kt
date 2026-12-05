@@ -13,8 +13,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * the provider's HLS through a system ffmpeg into a WebM byte stream that MSE accepts, keeping the
  * original stream untouched on engines that do support H.264 (Android WebView).
  *
- * ffmpeg is never bundled: located via `-Dpupu.ffmpeg`, `$PUPU_FFMPEG`, `~/.pupu-watch/bin`, then
- * `PATH`; when absent the relay answers 501 and the page shows an actionable message.
+ * ffmpeg search order: `-Dpupu.ffmpeg`, `$PUPU_FFMPEG`, **the copy bundled inside the
+ * package** (next to the launcher / next to pupu-watch.jar — a plain install must work on a
+ * machine with nothing installed, like a normal consumer app), `~/.pupu-watch/bin`, then
+ * `PATH`; when absent entirely the relay answers 501 and the page shows an actionable message.
  */
 object WebmTranscoder {
     const val FMT = "webm"
@@ -43,6 +45,14 @@ object WebmTranscoder {
             .firstOrNull { it.isFile }
             ?.let { return it.absolutePath }
 
+        // The package carries its own ffmpeg (§ "запустил и пользуйся"): prefer that copy so a
+        // fresh machine — no PATH, no winget — still transcodes instead of answering 501.
+        bundledDirs().forEach { dir ->
+            names.forEach { name ->
+                File(dir, name).let { if (it.isFile) return it.absolutePath }
+            }
+        }
+
         val home = System.getProperty("user.home")
         if (!home.isNullOrBlank()) {
             names.map { File(File(home, ".pupu-watch/bin"), it) }
@@ -59,6 +69,31 @@ object WebmTranscoder {
             }
         }
         return null
+    }
+
+    /**
+     * Where the packaged app keeps the bundled binary: beside the launcher (`jpackage.app-path`
+     * → `<image>/PupuWatch.exe`), beside the runtime image (`java.home` → `<image>/runtime`) and
+     * beside the jar itself (the `--input` copy → `<image>/app/ffmpeg.exe`, and the desktop fat
+     * jar's own directory when run from the repo). Relative to the program, never to the CWD.
+     */
+    internal fun bundledDirs(): List<File> {
+        val dirs = mutableListOf<File>()
+        fun addDirOf(path: String?) {
+            if (path.isNullOrBlank()) return
+            val dir = runCatching { File(path).absoluteFile.parentFile }.getOrNull()
+            if (dir != null) dirs.add(dir)
+        }
+        addDirOf(System.getProperty("jpackage.app-path"))
+        addDirOf(System.getProperty("java.home"))
+        val location = runCatching {
+            WebmTranscoder::class.java.protectionDomain?.codeSource?.location
+        }.getOrNull()
+        if (location != null) {
+            val file = runCatching { File(location.toURI()) }.getOrNull()
+            if (file != null) dirs.add(if (file.isFile) file.parentFile else file)
+        }
+        return dirs.distinct()
     }
 
     private fun executableNames(): List<String> =

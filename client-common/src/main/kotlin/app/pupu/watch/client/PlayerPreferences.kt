@@ -21,6 +21,17 @@ data class PlayerPreferences(
     val youtubeCaptions: Boolean = false,
     /** §62: mask passwords/payment inputs in the frames sent from this device's site (on by default). */
     val pageMaskInputs: Boolean = true,
+    /** §80 (Windows floating window): last bounds as `x,y,w,h` — restored on the next entry. */
+    val floatingBounds: String? = null,
+    /** §80: opacity of the floating window in percent (40..100). */
+    val floatingOpacity: Int = 100,
+    /** §77: local reaction settings — включение · плотность (одновременно) · размер ·
+     *  прозрачность · скорость. Nothing here is ever synced (§38-style viewer-local). */
+    val reactionsEnabled: Boolean = true,
+    val reactionsDensity: Int = 8,
+    val reactionsSize: Int = 40,
+    val reactionsOpacity: Int = 100,
+    val reactionsSpeed: Int = 3,
 ) {
     /** Volume is stored 0..100 and always clamped before it reaches a player engine. */
     fun normalizedVolume(): Int = volume.coerceIn(0, 100)
@@ -58,6 +69,19 @@ class FilePlayerPreferencesStore(private val file: File) {
                     ?: defaults.youtubeCaptions,
                 pageMaskInputs = p.getProperty("player.pageMaskInputs")?.toBooleanStrictOrNull()
                     ?: defaults.pageMaskInputs,
+                floatingBounds = p.getProperty("player.floatingBounds"),
+                floatingOpacity = p.getProperty("player.floatingOpacity")?.toIntOrNull()
+                    ?.coerceIn(40, 100) ?: defaults.floatingOpacity,
+                reactionsEnabled = p.getProperty("player.reactionsEnabled")?.toBooleanStrictOrNull()
+                    ?: defaults.reactionsEnabled,
+                reactionsDensity = p.getProperty("player.reactionsDensity")?.toIntOrNull()
+                    ?.coerceIn(2, 20) ?: defaults.reactionsDensity,
+                reactionsSize = p.getProperty("player.reactionsSize")?.toIntOrNull()
+                    ?.coerceIn(24, 72) ?: defaults.reactionsSize,
+                reactionsOpacity = p.getProperty("player.reactionsOpacity")?.toIntOrNull()
+                    ?.coerceIn(30, 100) ?: defaults.reactionsOpacity,
+                reactionsSpeed = p.getProperty("player.reactionsSpeed")?.toIntOrNull()
+                    ?.coerceIn(1, 5) ?: defaults.reactionsSpeed,
             )
         }.getOrDefault(PlayerPreferences())
     }
@@ -79,6 +103,13 @@ class FilePlayerPreferencesStore(private val file: File) {
             setProperty("player.sub.offsetYdp", appearance.offsetYdp.toString())
             setProperty("player.youtubeCaptions", preferences.youtubeCaptions.toString())
             setProperty("player.pageMaskInputs", preferences.pageMaskInputs.toString())
+            preferences.floatingBounds?.let { setProperty("player.floatingBounds", it) }
+            setProperty("player.floatingOpacity", preferences.floatingOpacity.toString())
+            setProperty("player.reactionsEnabled", preferences.reactionsEnabled.toString())
+            setProperty("player.reactionsDensity", preferences.reactionsDensity.toString())
+            setProperty("player.reactionsSize", preferences.reactionsSize.toString())
+            setProperty("player.reactionsOpacity", preferences.reactionsOpacity.toString())
+            setProperty("player.reactionsSpeed", preferences.reactionsSpeed.toString())
         }
         file.parentFile?.mkdirs()
         val temp = File(file.parentFile ?: File("."), "${file.name}.tmp")

@@ -1,5 +1,6 @@
 package app.pupu.watch.desktop
 
+import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -154,9 +155,14 @@ internal class ScreenSharer(
     }
 
     private fun grab(surface: ShareSurface): BufferedImage = when (surface) {
-        ShareSurface.Screen -> capture.screen()
+        is ShareSurface.Screen -> surface.bounds?.let { capture.screen(it) } ?: capture.screen()
         is ShareSurface.Region -> capture.region(surface.rect)
         is ShareSurface.Application -> capture.application(surface)
+    }
+
+    /** §123 «область»: the live overlay moves the region while the share runs. */
+    fun moveRegion(rect: Rectangle) {
+        if (surface is ShareSurface.Region) surface = ShareSurface.Region(rect)
     }
 
     /** A single-colour frame means the source refused to render; a busy page never matches. */
